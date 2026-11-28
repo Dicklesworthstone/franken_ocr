@@ -1,4 +1,8 @@
-//! Native PDF page rasterization in pure, memory-safe Rust (no FFI).
+//! Native PDF text extraction and scanned-page rasterization in pure Rust.
+//!
+//! [`PdfPages::extract_text`] reads embedded text in page content and Form
+//! XObjects without loading an OCR model. [`PdfPages::render`] supplies page
+//! images to the visual OCR pipeline.
 //!
 //! `focr ocr file.pdf` renders each PDF page to an [`image::DynamicImage`] and
 //! feeds it through the same preprocess + OCR pipeline a PNG/JPG would take, so
@@ -36,6 +40,11 @@ use lopdf::xobject::PdfImage;
 use lopdf::{Document, Object, ObjectId};
 
 use crate::error::{FocrError, FocrResult};
+
+#[path = "pdf_digital.rs"]
+mod digital;
+#[path = "pdf_fonts.rs"]
+mod fonts;
 
 /// The 5-byte header every PDF begins with (`%PDF-`).
 const PDF_MAGIC: &[u8] = b"%PDF-";
@@ -110,6 +119,11 @@ impl PdfPages {
     /// reject empty documents. `what` names the input in the error message
     /// (a path for [`Self::open`], `"bytes"` for [`Self::from_bytes`]).
     fn from_document(doc: Document, what: &str) -> FocrResult<Self> {
+        if doc.is_encrypted() {
+            return Err(FocrError::InputDecode(format!(
+                "PDF {what} is encrypted; open a decrypted copy"
+            )));
+        }
         let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
         if pages.is_empty() {
             return Err(FocrError::InputDecode(format!("PDF {what} has no pages")));
@@ -128,6 +142,28 @@ impl PdfPages {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+
+    /// Extract embedded Unicode text from one zero-based page without OCR.
+    ///
+    /// Returns an empty string for a page without text, including image-only
+    /// scans. Lines follow PDF content order. Within a left-to-right line,
+    /// glyph positions determine word order and spacing. Multi-column layout
+    /// may require further processing.
+    ///
+    /// # Errors
+    /// [`FocrError::InputDecode`] on an invalid index, unreadable content or
+    /// font encoding, or a page exceeding the extraction limits.
+    pub fn extract_text(&self, idx: usize) -> FocrResult<String> {
+        let id = *self.pages.get(idx).ok_or_else(|| {
+            FocrError::InputDecode(format!(
+                "PDF page index {idx} out of range ({})",
+                self.len()
+            ))
+        })?;
+        digital::extract(&self.doc, id).map_err(|e| {
+            FocrError::InputDecode(format!("extract text from PDF page {}: {e:#}", idx + 1))
+        })
     }
 
     /// Render page `idx` (0-based) to a [`DynamicImage`], applying the page's
@@ -160,9 +196,8 @@ impl PdfPages {
             .max_by_key(|im| (im.width as i128) * (im.height as i128))
             .ok_or_else(|| {
                 FocrError::InputDecode(format!(
-                    "PDF page {} has no image XObject (vector/text PDFs are not supported by the \
-                     native fast path; rasterize the PDF out of band, e.g. with pdftoppm, and pass \
-                     the page images)",
+                    "PDF page {} has no image XObject; use focr pdf-text for embedded text, or \
+                     rasterize with pdftoppm and pass the page images for visual OCR",
                     idx + 1
                 ))
             })?;
