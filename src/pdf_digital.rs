@@ -589,7 +589,16 @@ impl<'a> Reader<'a> {
             }
         };
         let text = if replacement.is_none() {
-            decoder.decode(bytes).map_err(anyhow::Error::msg)?
+            decoder
+                .decode(bytes)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| {
+                    let name = font
+                        .get(b"BaseFont")
+                        .and_then(Object::as_name)
+                        .unwrap_or(b"(unnamed)");
+                    format!("decode font /{}", String::from_utf8_lossy(name))
+                })?
         } else {
             String::new()
         };

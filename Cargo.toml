@@ -83,13 +83,15 @@ image = { version = "0.25", default-features = false, features = [
     "png",
     "jpeg",
 ] }
-# Native PDF page rasterization (src/pdf.rs): `focr ocr file.pdf` extracts each
-# page's image XObject and decodes it through the same pipeline a PNG takes — no
-# out-of-band poppler/pdftoppm. `lopdf` is the container/xref/object/stream parser
+# Native PDF handling (src/pdf.rs): `focr pdf-text` reads embedded text and
+# `focr ocr` decodes scanned images in-process. `lopdf` is the container parser
 # (pure Rust, no FFI); we write the image-codec dispatch ourselves. default-features
 # are off to drop the date/serde/tokio surface (chrono/jiff/time/rayon) the
 # scanned-image path never touches; the mandatory parser+crypto core stays.
 lopdf = { version = "0.43", default-features = false, optional = true }
+# Read embedded Type1C encodings and glyph names for PDFs without ToUnicode.
+# Already part of lopdf's dependency graph.
+ttf-parser = { version = "0.25.1", default-features = false, features = ["glyph-names"], optional = true }
 # Pure-Rust CCITT Group 4 (T.6) fax decoder for bilevel scanned PDFs (the common
 # black-and-white scan filter). Already in the lock graph; no FFI.
 fax = { version = "0.2", optional = true }
@@ -199,12 +201,12 @@ native = [
 # dependencies an app target does not want. `native` still implies it, so the
 # CLI is unchanged and `FOCR_MMAP` keeps meaning what it always meant.
 mmap = ["dep:memmap2"]
-# PDF rasterization (src/pdf.rs). Separate from `native` so the browser build
+# PDF text extraction and rasterization. Separate from `native` so the browser build
 # can opt in independently: lopdf's `getrandom` pull compiles on
 # wasm32-unknown-unknown via the target-gated `wasm_js`-featured getrandom dep
 # above, so `--no-default-features --features pdf` is a valid wasm core build
 # (focr-wasm enables it for the playground's scanned-PDF path).
-pdf = ["dep:lopdf", "dep:fax", "dep:flate2", "dep:getrandom"]
+pdf = ["dep:lopdf", "dep:ttf-parser", "dep:fax", "dep:flate2", "dep:getrandom"]
 # The engine for a program that links it in process: models, kernels, page
 # sources, PDF pages and mapped weights, and no CLI, async runtime, run store,
 # signal handling or network path. `docs/library-output.md` is the contract and

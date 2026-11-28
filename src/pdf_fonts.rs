@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use lopdf::{Dictionary, Document, Encoding, Object, content::Content, dictionary};
 
 const MAX_CMAP_BYTES: usize = 4 << 20;
+const MAX_FONT_PROGRAM_BYTES: usize = 16 << 20;
 const MAX_STRING_BYTES: usize = 16 << 20;
 
 pub(super) struct TextFont<'a> {
     doc: &'a Document,
     font: &'a Dictionary,
     decoder: OnceCell<Result<Decoder<'a>, String>>,
+    simple_fallback: OnceCell<Result<Vec<Option<String>>, String>>,
     widths: Option<FontWidths<'a>>,
 }
 
@@ -26,6 +28,7 @@ impl<'a> TextFont<'a> {
             doc,
             font,
             decoder: OnceCell::new(),
+            simple_fallback: OnceCell::new(),
             widths: FontWidths::load(doc, font),
         }
     }
@@ -42,17 +45,24 @@ impl<'a> TextFont<'a> {
                 return Err("inherited ToUnicode CMaps are unsupported".into());
             }
             let bytes = super::digital::stream_bytes(stream, MAX_CMAP_BYTES)?;
-            return Ok(Decoder::Unicode(UnicodeMap::parse(&bytes)?));
+            let map = UnicodeMap::parse(&bytes)?;
+            if font.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0") {
+                return Ok(Decoder::Unicode(map));
+            }
+            // Simple fonts consume exactly one byte per character. Keep the
+            // valid mappings here and consult the rendering encoding only
+            // when an actually used code lacks a valid Unicode destination.
+            return Ok(Decoder::Simple(
+                (0..=255).map(|b| map.decode(&[b]).ok()).collect(),
+            ));
         }
-        let encoding = font
-            .get(b"Encoding")
-            .ok()
-            .map(|object| doc.dereference(object).map(|(_, enc)| enc))
-            .transpose()
-            .map_err(|e| format!("invalid font Encoding reference: {e}"))?;
         if font.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0") {
             // Identity-H/V glyph CIDs are not Unicode code points.
-            return match encoding.and_then(|obj| obj.as_name().ok()) {
+            return match font
+                .get_deref(b"Encoding", doc)
+                .and_then(Object::as_name)
+                .ok()
+            {
                 Some(name @ (b"UniGB-UCS2-H" | b"UniGB-UTF16-H")) => {
                     Ok(Decoder::Named(Encoding::SimpleEncoding(name)))
                 }
@@ -60,6 +70,16 @@ impl<'a> TextFont<'a> {
             };
         }
 
+        Ok(Decoder::Simple(Self::simple_table(doc, font)?))
+    }
+
+    fn simple_table(doc: &Document, font: &Dictionary) -> Result<Vec<Option<String>>, String> {
+        let encoding = font
+            .get(b"Encoding")
+            .ok()
+            .map(|object| doc.dereference(object).map(|(_, enc)| enc))
+            .transpose()
+            .map_err(|e| format!("invalid font Encoding reference: {e}"))?;
         let (base, differences) = match encoding {
             None => (None, None),
             Some(Object::Name(name)) => (Some(name.as_slice()), None),
@@ -86,21 +106,9 @@ impl<'a> TextFont<'a> {
             }
             _ => return Err("invalid simple font Encoding".into()),
         };
-        let base_font = font.get(b"BaseFont").and_then(Object::as_name).ok();
-        let symbolic = font
-            .get_deref(b"FontDescriptor", doc)
-            .and_then(Object::as_dict)
-            .and_then(|d| d.get(b"Flags"))
-            .and_then(Object::as_i64)
-            .is_ok_and(|flags| flags & 4 != 0);
-        let mut table = match (base, base_font) {
-            (Some(name), _) => simple_encoding(doc, name)?,
-            (None, Some(b"Symbol")) => symbol_encoding(SYMBOL),
-            (None, Some(b"ZapfDingbats")) => symbol_encoding(DINGBATS),
-            // The embedded symbolic font program supplies its own glyphs.
-            // Explicit Differences can still map individual slots.
-            (None, _) if symbolic => vec![None; 256],
-            _ => simple_encoding(doc, b"StandardEncoding")?,
+        let mut table = match base {
+            Some(name) => simple_encoding(doc, name)?,
+            None => builtin_encoding(doc, font)?,
         };
         if let Some(items) = differences {
             let mut index = None;
@@ -118,7 +126,7 @@ impl<'a> TextFont<'a> {
                 }
             }
         }
-        Ok(Decoder::Simple(table))
+        Ok(table)
     }
 
     /// The horizontal advance in ems, number of encoded characters, and
@@ -138,7 +146,17 @@ impl<'a> TextFont<'a> {
             Decoder::Simple(table) => {
                 let mut text = String::new();
                 for &byte in bytes {
-                    let glyph = table[usize::from(byte)].as_deref().ok_or_else(|| {
+                    let index = usize::from(byte);
+                    let glyph = match table[index].as_deref() {
+                        None if self.font.has(b"ToUnicode") => self
+                            .simple_fallback
+                            .get_or_init(|| Self::simple_table(self.doc, self.font))
+                            .as_ref()
+                            .map_err(Clone::clone)?[index]
+                            .as_deref(),
+                        mapped => mapped,
+                    }
+                    .ok_or_else(|| {
                         format!("font has no Unicode mapping for character code {byte:#04x}")
                     })?;
                     append(&mut text, glyph)?;
@@ -351,6 +369,51 @@ fn symbol_encoding(codes: &str) -> Vec<Option<String>> {
     table
 }
 
+/// A simple font without a PDF base encoding uses its built-in encoding.
+/// A Type1C program supplies code → glyph ID → PostScript name; converting
+/// those names through the same glyph list as Differences recovers subsets
+/// whose codes bear no relation to ASCII (ISO 32000-1 §9.6.6).
+fn builtin_encoding(doc: &Document, font: &Dictionary) -> Result<Vec<Option<String>>, String> {
+    let descriptor = font
+        .get_deref(b"FontDescriptor", doc)
+        .and_then(Object::as_dict)
+        .ok();
+    if let Some(program) = descriptor
+        .and_then(|d| {
+            d.get_deref(b"FontFile3", doc)
+                .and_then(Object::as_stream)
+                .ok()
+        })
+        .filter(|s| s.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type1C"))
+    {
+        let bytes = super::digital::stream_bytes(program, MAX_FONT_PROGRAM_BYTES)?;
+        let cff =
+            ttf_parser::cff::Table::parse(&bytes).ok_or("invalid embedded Type1C font program")?;
+        return Ok((0..=255)
+            .map(|code| {
+                let gid = cff.glyph_index(code)?;
+                if gid.0 == 0 || gid.0 >= cff.number_of_glyphs() {
+                    return None;
+                }
+                glyph_text(doc, cff.glyph_name(gid)?.as_bytes())
+            })
+            .collect());
+    }
+    match font.get(b"BaseFont").and_then(Object::as_name).ok() {
+        Some(b"Symbol") => Ok(symbol_encoding(SYMBOL)),
+        Some(b"ZapfDingbats") => Ok(symbol_encoding(DINGBATS)),
+        // Other symbolic font programs supply their own glyphs. Explicit
+        // Differences can still map individual slots.
+        _ if descriptor
+            .and_then(|d| d.get(b"Flags").and_then(Object::as_i64).ok())
+            .is_some_and(|flags| flags & 4 != 0) =>
+        {
+            Ok(vec![None; 256])
+        }
+        _ => simple_encoding(doc, b"StandardEncoding"),
+    }
+}
+
 fn simple_encoding(doc: &Document, name: &[u8]) -> Result<Vec<Option<String>>, String> {
     if !matches!(
         name,
@@ -424,9 +487,9 @@ struct UnicodeMap {
 }
 
 enum Destination {
-    Text(String),
+    Text(Option<String>),
     Sequence(Vec<u8>),
-    Array(Vec<String>),
+    Array(Vec<Option<String>>),
 }
 
 fn source(obj: &Object) -> Result<(usize, u32), String> {
@@ -484,7 +547,7 @@ impl UnicodeMap {
                     return Err("invalid code range in ToUnicode CMap".into());
                 }
                 let destination = match &row[stride - 1] {
-                    Object::String(bytes, _) if lo == hi => Destination::Text(unicode(bytes)?),
+                    Object::String(bytes, _) if lo == hi => Destination::Text(unicode(bytes).ok()),
                     Object::String(bytes, _)
                         if !bytes.is_empty()
                             && bytes.len() <= 512
@@ -496,7 +559,9 @@ impl UnicodeMap {
                         let values = values
                             .iter()
                             .map(|s| {
-                                unicode(s.as_str().map_err(|_| "invalid ToUnicode array element")?)
+                                s.as_str()
+                                    .map(|bytes| unicode(bytes).ok())
+                                    .map_err(|_| "invalid ToUnicode array element")
                             })
                             .collect::<Result<_, _>>()?;
                         Destination::Array(values)
@@ -530,8 +595,16 @@ impl UnicodeMap {
                 }
                 let offset = code - lo;
                 match target {
-                    Destination::Text(value) => append(&mut text, value)?,
-                    Destination::Array(values) => append(&mut text, &values[offset as usize])?,
+                    Destination::Text(value) => append(
+                        &mut text,
+                        value.as_deref().ok_or("invalid ToUnicode destination")?,
+                    )?,
+                    Destination::Array(values) => append(
+                        &mut text,
+                        values[offset as usize]
+                            .as_deref()
+                            .ok_or("invalid ToUnicode destination")?,
+                    )?,
                     Destination::Sequence(start) => {
                         // Increment the big-endian destination byte string.
                         let mut glyph = start.clone();
@@ -611,6 +684,23 @@ mod tests {
     }
 
     #[test]
+    fn partial_simple_unicode_map_falls_back_per_code_and_preserves_valid_entries() {
+        let mut doc = Document::new();
+        let cmap = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"3 beginbfchar
+            <41> <03A9> <42> <D800> <43> <00660069> endbfchar"
+                .to_vec(),
+        ));
+        let font = dictionary! { "Subtype" => "Type1", "ToUnicode" => cmap,
+        "Encoding" => dictionary! { "BaseEncoding" => "WinAnsiEncoding",
+            "Differences" => vec![66.into(), "eacute".into(), 88.into(), "UnknownGlyph".into()] } };
+        let font = TextFont::new(&doc, &font);
+        assert_eq!(font.decode(b"ABCD").unwrap(), "ΩéfiD");
+        assert!(font.decode(b"X").is_err());
+    }
+
+    #[test]
     fn range_arrays_and_supplementary_characters() {
         let map = UnicodeMap::parse(
             b"2 beginbfrange
@@ -621,6 +711,34 @@ mod tests {
         assert_eq!(map.decode(&[1, 1, 2, 1, 2, 0]).unwrap(), "😁文中");
         assert!(map.decode(&[2]).is_err());
         assert!(UnicodeMap::parse(b"1 beginbfrange <02> <00> <0066> endbfrange").is_err());
+    }
+
+    #[test]
+    fn custom_type1c_encoding_supplies_base_for_pdf_differences() {
+        // Minimal CFF1 program with explicit charset and format-0 Encoding.
+        // Source codes 0x73 and 0x0b map to glyphs A and B respectively.
+        let program = vec![
+            1, 0, 4, 1, // header
+            0, 1, 1, 1, 2, b'F', // Name INDEX
+            0, 1, 1, 1, 7, // Top DICT INDEX
+            164, 15, 169, 16, 173, 17, // charset=25, Encoding=30, CharStrings=34
+            0, 0, 0, 0, // empty String and Global Subr INDEXes
+            0, 0, 34, 0, 35, // charset SIDs A=34 and B=35
+            0, 2, 0x73, 0x0b, // encoding codes for GIDs 1 and 2
+            0, 3, 1, 1, 2, 3, 4, 14, 14, 14, // three endchar programs
+        ];
+        let mut doc = Document::new();
+        let file = doc.add_object(Stream::new(dictionary! { "Subtype" => "Type1C" }, program));
+        let desc = doc.add_object(dictionary! { "FontFile3" => file, "Flags" => 4 });
+        let mut font = dictionary! { "Subtype" => "Type1", "FontDescriptor" => desc };
+        assert_eq!(TextFont::new(&doc, &font).decode(b"s\x0b").unwrap(), "AB");
+        font.set(
+            "Encoding",
+            dictionary! { "Differences" => vec![11.into(), "eacute".into()] },
+        );
+        assert_eq!(TextFont::new(&doc, &font).decode(b"s\x0b").unwrap(), "Aé");
+        font.set("Encoding", "WinAnsiEncoding");
+        assert_eq!(TextFont::new(&doc, &font).decode(b"s").unwrap(), "s");
     }
 
     #[test]

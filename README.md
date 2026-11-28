@@ -398,11 +398,14 @@ By default, the command reads all pages. `--pages` accepts 1-based page numbers
 and inclusive ranges. Selected pages appear once each in document order, with
 one form feed (U+000C) between pages. Blank and image-only pages contribute an
 empty string, preserving their place. Use `focr ocr` for text in scanned images.
+
+The extractor reads Unicode mappings, including ligatures, from PDF fonts.
+It can also read an embedded Type1C font's character encoding and glyph names.
 Lines follow the PDF's drawing order. Within a horizontal left-to-right line,
 glyph positions help order text fragments and recover word spacing. Multi-column
-documents and tables may need further layout processing. A font without a supported Unicode mapping
-produces a page-specific error. If a later page fails, the command exits with
-an error and the text from previously completed pages is already on stdout.
+documents and tables may need further layout processing. An undecodable
+character produces a page-specific error. If a later page fails, the command
+exits with an error and text from previously completed pages is already on stdout.
 
 In Rust, open the document with `franken_ocr::pdf::PdfPages::open(path)` or
 `PdfPages::from_bytes(bytes)`, then call `extract_text(index)` with a zero-based
