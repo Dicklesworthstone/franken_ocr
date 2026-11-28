@@ -30,9 +30,9 @@ Two enumerated populations: the **FeatureUniverse** (numbered modeling-feature /
 
 | Metric | FeatureUniverse (§1–§11, numbered #1–#128) | SurfaceMatrix (§12–§15) | Total |
 |--------|-------------------------------------------:|------------------------:|------:|
-| Total enumerated rows | **128** | **94** | **222** |
+| Total enumerated rows | **128** | **95** | **223** |
 | `present` | 115 † | 81 | 196 |
-| `partial` | 7 † | 10 | 17 |
+| `partial` | 7 † | 11 | 18 |
 | `missing` | 2 † | 3 | 5 |
 | `excluded` (coverage debt, reasoned) | 4 | 0 (`pdf` re-scored `partial` — scanned path shipped v0.2.0) | 4 |
 | `n/a` | 0 | 0 | 0 |
@@ -296,6 +296,7 @@ Two enumerated populations: the **FeatureUniverse** (numbered modeling-feature /
 | `--page-window N\|auto\|off` on an Unlimited-OCR-2 `--multi-page` document | §7.2 | MUST | present | SURF | bd-uocr2-epic-cgux.28 | `N` above 102 exits 2 naming the limit; `auto` sizes to `FOCR_MEMORY_BUDGET` (bd-uocr2-epic-cgux.26); `off` is one pass with no checkpoint, and refuses `--resume` |
 | `--version` carries Baidu MIT attribution | §11 | MUST | present | SURF | bd-223.14 | license compliance |
 | `pdf` input (native scanned fast path) | §7.7 | SHOULD | partial | SURF | bd-0a7.4 | **moved from `excluded`**: scanned-PDF native path shipped v0.2.0 (lopdf, decompress-bomb bounded bd-2zpu); vector-page rasterization deferred |
+| `focr pdf-text <path> [--pages SPEC]` | §7.7 | SHOULD | partial | SURF | — | `pdf_text_extracts_selected_pages_without_weights` in `tests/cli_robot_golden.rs` covers path/stdin, page boundaries and range errors. |
 | Directory input (`focr ocr <dir>`: page images as one document, natural order) + lazy page source | §7.7 | SHOULD | present | SURF | bd-uocr2-epic-cgux.23 | `page_source::PageSource` reads PDF, directory and image-list pages one at a time; `--pages`/`--split-spreads`/`--multi-page` apply as to a PDF; `e2e_recognize::directory_input_is_a_document_and_keeps_its_refusals_without_a_model` + the model-gated `v1_directory_input_matches_the_image_list_when_armed`; memory gate `tests/page_source_memory.rs` (Flate/JPEG/PNG walks flat vs 546 MiB eager); watchdog `multi_page_page_source_completes_within_budget` |
 | 5-target single-binary cross-platform build | §7.6 | MUST | present | SURF | bd-wp8.5 | v0.1.0–v0.3.0 released: darwin×2, linux×2, win-msvc; local cross-build runbook |
 | aarch64-windows target | §7.6 | MAY | missing | SURF | bd-3u97 | open; win-msvc x86_64 ships today |

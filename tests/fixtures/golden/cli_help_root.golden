@@ -5,6 +5,7 @@ Usage: focr <COMMAND>
 Commands:
   ocr        Parse a document image into structured markdown (or `--json`)
   ocr-batch  OCR many images in ONE process — load the 6.2 GB weights + build the int8 decoder cache ONCE, then stream a result per image (the throughput path)
+  pdf-text   Extract embedded PDF text as UTF-8 without loading an OCR model
   convert    Offline weight transformation: safetensors → `.focrq` (plan §5)
   pull       Download the model weights (int8 `.focrq` + tokenizer) into the cache
   models     List the models this build can run (the "model zoo"): id, tasks, status

@@ -44,6 +44,9 @@ focr ocr-batch --multi-page SetTrue
 focr ocr-batch --progress-events Set value=PATH
 focr ocr-batch --threads Set value=N
 focr ocr-batch --timing SetTrue
+focr pdf-text
+focr pdf-text <path> Set value=PATH required
+focr pdf-text --pages Set value=PAGES
 focr convert
 focr convert <input> Set value=INPUT required
 focr convert -o --output Set value=OUTPUT required

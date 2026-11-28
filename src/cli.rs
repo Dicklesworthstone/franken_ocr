@@ -8,6 +8,7 @@
 //! plan phase that lands it. PDF input is handled natively:
 //! `focr ocr file.pdf` rasterizes each page (the pure-Rust [`crate::pdf`] scanned-
 //! image fast path) and feeds it through the same pipeline an image takes.
+//! `focr pdf-text` reads a digital PDF's embedded text without loading a model.
 //!
 //! This module lives in the **library** so the single CLI entrypoint
 //! ([`cli_main`]) is shared by both binaries (`focr` and `franken_ocr`) without
@@ -143,6 +144,17 @@ pub enum Command {
     /// OCR many images in ONE process — load the 6.2 GB weights + build the int8
     /// decoder cache ONCE, then stream a result per image (the throughput path).
     OcrBatch(OcrBatchArgs),
+    /// Extract embedded PDF text as UTF-8 without loading an OCR model.
+    ///
+    /// Selected pages are separated by a form feed (U+000C). Blank pages and
+    /// image-only scans produce empty page text. Use `focr ocr` to read scans.
+    PdfText {
+        /// PDF file path, or `-` to read a PDF from stdin.
+        path: PathBuf,
+        /// Select 1-based pages and inclusive ranges (e.g. 1,3-5).
+        #[arg(long)]
+        pages: Option<String>,
+    },
     /// Offline weight transformation: safetensors → `.focrq` (plan §5).
     Convert(ConvertArgs),
     /// Download the model weights (int8 `.focrq` + tokenizer) into the cache.
@@ -1242,6 +1254,7 @@ pub fn run(cli: Cli) -> FocrResult<()> {
         }
         Command::Ocr(args) => run_ocr(args, false),
         Command::OcrBatch(args) => run_ocr_batch(args),
+        Command::PdfText { path, pages } => run_pdf_text(&path, pages.as_deref()),
         Command::Convert(args) => run_convert(&args),
         Command::Pull(args) => run_pull(&args),
         Command::Models(args) => run_models(&args),
@@ -1783,7 +1796,12 @@ fn run_ocr(args: OcrArgs, robot_mode: bool) -> FocrResult<()> {
 /// The input path that means stdin.
 const STDIN_INPUT: &str = "-";
 
-/// `focr ocr -`: the input copied from stdin into a private directory, which
+enum StdinCommand {
+    Ocr,
+    PdfText,
+}
+
+/// The input copied from stdin into a private directory, which
 /// goes when the run ends. Every reader takes a path, the resident daemon's
 /// among them, and takes an image's format from the file's extension.
 struct StdinInput {
@@ -1792,12 +1810,16 @@ struct StdinInput {
 }
 
 impl StdinInput {
-    fn capture() -> FocrResult<Self> {
+    fn capture(command: StdinCommand) -> FocrResult<Self> {
+        let (name, formats) = match command {
+            StdinCommand::Ocr => ("ocr", "an image or a PDF"),
+            StdinCommand::PdfText => ("pdf-text", "a PDF"),
+        };
         let stdin = std::io::stdin();
         if stdin.is_terminal() {
-            return Err(FocrError::Usage(
-                "`focr ocr -` reads an image or a PDF from stdin, and nothing is piped in".into(),
-            ));
+            return Err(FocrError::Usage(format!(
+                "`focr {name} -` reads {formats} from stdin, and nothing is piped in"
+            )));
         }
         let dir =
             std::env::temp_dir().join(format!("focr-stdin-{}", uuid::Uuid::new_v4().simple()));
@@ -1816,9 +1838,13 @@ impl StdinInput {
         let bytes = std::io::copy(&mut stdin.lock(), &mut file).map_err(unwritable)?;
         drop(file);
         if bytes == 0 {
-            return Err(FocrError::InputDecode(
-                "stdin is empty: pipe an image or a PDF into `focr ocr -`".into(),
-            ));
+            return Err(FocrError::InputDecode(format!(
+                "stdin is empty: pipe {formats} into `focr {name} -`"
+            )));
+        }
+        if matches!(command, StdinCommand::PdfText) {
+            // The PDF reader checks the file contents and accepts any suffix.
+            return Ok(input);
         }
         let mut head = [0u8; 64];
         let read = std::fs::File::open(&input.file)
@@ -1847,6 +1873,33 @@ impl Drop for StdinInput {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn run_pdf_text(path: &Path, pages: Option<&str>) -> FocrResult<()> {
+    use std::io::Write as _;
+
+    let stdin_input = (path.as_os_str() == STDIN_INPUT)
+        .then(|| StdinInput::capture(StdinCommand::PdfText))
+        .transpose()?;
+    let path = stdin_input
+        .as_ref()
+        .map_or(path, |input| input.file.as_path());
+    let pdf = pdf::PdfPages::open(path)?;
+    let selected = crate::page_source::select_pages(pages, pdf.len())?;
+    let mut stdout = std::io::stdout().lock();
+    let write_error = |e| FocrError::Other(anyhow::anyhow!("write PDF text to stdout: {e}"));
+    for (position, index) in selected.into_iter().enumerate() {
+        if crate::shutdown_requested() {
+            return Err(FocrError::Cancelled);
+        }
+        let text = pdf.extract_text(index)?;
+        if position > 0 {
+            stdout.write_all(b"\x0c").map_err(write_error)?;
+        }
+        stdout.write_all(text.as_bytes()).map_err(write_error)?;
+        stdout.flush().map_err(write_error)?;
+    }
+    Ok(())
 }
 
 /// What `focr ocr --check` says about the input: a single image from its
@@ -1963,7 +2016,7 @@ fn run_ocr_inner(
     }
     let mut request = args.to_request()?;
     let stdin_input = (request.image.as_os_str() == STDIN_INPUT)
-        .then(StdinInput::capture)
+        .then(|| StdinInput::capture(StdinCommand::Ocr))
         .transpose()?;
     if let Some(input) = &stdin_input {
         request.image.clone_from(&input.file);
@@ -4784,6 +4837,7 @@ fn robot_triage_payload() -> serde_json::Value {
         "quick_ref": {
             "ocr": "parse a document image/PDF into markdown (--json for boxes; -o FILE to write)",
             "ocr-batch": "many images in one process (weights load once)",
+            "pdf-text": "extract embedded PDF text as UTF-8 without model weights",
             "pull": "download a manifest-compatible model into the cache; defaults to the conservative Unlimited-OCR artifact",
             "models": "list model ids, tasks, and compatible or blocked pull status",
             "convert": "offline safetensors -> .focrq quantization",
@@ -4796,6 +4850,7 @@ fn robot_triage_payload() -> serde_json::Value {
         "recommendations": recommendations,
         "commands": {
             "first_ocr": "focr ocr page.png -o page.md",
+            "digital_pdf_text": "focr pdf-text report.pdf > report.txt",
             "structured": "focr ocr page.png --json",
             "stream_events": "focr robot run page.png",
             "contract": "focr robot schema",

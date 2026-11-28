@@ -2679,6 +2679,69 @@ fn ocr_check_counts_the_pages_a_document_would_read() {
     assert!(pass, "{report}\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
+#[test]
+fn pdf_text_extracts_selected_pages_without_weights() {
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+    });
+    let mut kids = Vec::new();
+    for content in [
+        r"BT /F1 12 Tf 10 50 Td (Premi\350re) Tj ET",
+        "",
+        "BT /F1 12 Tf 10 50 Td (Third) Tj ET",
+    ] {
+        let stream = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => stream,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        });
+        kids.push(Object::Reference(page));
+    }
+    doc.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! { "Type" => "Pages", "Count" => 3, "Kids" => kids }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", catalog);
+    let path = fresh_run_store_path().with_extension("pdf");
+    doc.save(&path).expect("save three-page digital PDF");
+
+    let named = path.to_str().expect("fixture path");
+    let all = run_focr(&["pdf-text", named]);
+    let selected = hermetic_focr(&["pdf-text", "-", "--pages", "3,2-3"])
+        .stdin(std::fs::File::open(&path).expect("open PDF for stdin"))
+        .output()
+        .expect("run focr pdf-text on stdin");
+    for (case, output, expected) in [
+        ("path", all, &["Première", "", "Third"][..]),
+        ("stdin", selected, &["", "Third"][..]),
+    ] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = std::str::from_utf8(&output.stdout).expect("UTF-8 stdout");
+        let pages: Vec<_> = text.split('\x0c').map(str::trim_end).collect();
+        assert_eq!(pages, expected);
+        tlog!("pdf_text_extracts_selected_pages_without_weights",
+            "case": case, "event": "result", "pages": pages, "result": "pass",
+        );
+    }
+    let range = run_focr(&["pdf-text", named, "--pages", "4"]);
+    assert_eq!(range.status.code(), Some(2));
+    assert!(range.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&range.stderr).contains("3 page(s)"));
+    let invalid = run_focr(&["pdf-text", sample_image().to_str().expect("image path")]);
+    assert_eq!(invalid.status.code(), Some(4));
+    assert!(invalid.stdout.is_empty());
+}
+
 /// `focr ocr -` with `input` on stdin, under its own temp directory so a test
 /// can see what the run leaves there.
 fn run_focr_on_stdin(input: &[u8], model: &Path, tmp: &Path, extra: &[&str]) -> Output {

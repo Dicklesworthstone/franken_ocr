@@ -80,7 +80,7 @@ The exact-recipe artifact emits EOS on `page0590` and passes the complete 20-pag
 
 | Layer | What is live today |
 |---|---|
-| **Inputs** | PNG/JPG-style images, scanned PDFs, selected PDF page ranges, split book spreads, image batches, full sheet-music pages, and single staff crops. |
+| **Inputs** | Digital PDFs with embedded text, PNG/JPG-style images, scanned PDFs, selected PDF page ranges, split book spreads, image batches, full sheet-music pages, and single staff crops. |
 | **Model routing** | Unlimited-OCR for general documents, GOT-OCR2 for structured OCR modes, SmolVLM2 for describe/VQA, OneChart for chart data, and TrOMR for MusicXML. |
 | **Runtime core** | `OcrEngine` owns one asupersync runtime, caches one model per process, exposes blocking Rust calls, and records best-effort run telemetry through fsqlite. |
 | **CPU execution** | Fixed-shape Rust forwards call scalar-or-proven SIMD kernels. Apple Silicon advertises SDOT/SMMLA hardware but uses measured-faster LLVM autovec for ordinary dense int8 by default; Intel/AMD selects AVX-512-VNNI, AVX-VNNI, AVX2, or scalar. |
@@ -125,6 +125,9 @@ focr ocr --model tromr.focrq --task music score-page-or-staff.png -o score.music
 
 # 7. OCR only the pages you need from a scanned PDF; optionally split two-page spreads.
 focr ocr book.pdf --pages 3,5-9 --split-spreads -o excerpt.md
+
+# Extract the existing text layer of a digital PDF without installing weights.
+focr pdf-text report.pdf --pages 3,5-9 > excerpt.txt
 
 # 8. Stream NDJSON pipeline events for an agent (music runs also emit `staff` events).
 focr ocr page.png --robot
@@ -380,6 +383,30 @@ single process can reuse weights without fanning out concurrent model forwards.
 ## Command Reference
 
 Both `focr ocr` and `focr robot run` accept the same image plus inference-tuning flags. The default crop mode is `base` (the certified single 1024-pixel global view); `--crop-mode gundam` selects the reference dynamic-resolution tiling, whose end-to-end certification is still pending.
+
+### `focr pdf-text <path>`
+
+Read the embedded text of a digital PDF and write UTF-8 plain text to stdout.
+This command runs locally and requires no model weights.
+
+```bash
+focr pdf-text report.pdf > report.txt
+focr pdf-text - --pages 1,3-5 < report.pdf
+```
+
+By default, the command reads all pages. `--pages` accepts 1-based page numbers
+and inclusive ranges. Selected pages appear once each in document order, with
+one form feed (U+000C) between pages. Blank and image-only pages contribute an
+empty string, preserving their place. Use `focr ocr` for text in scanned images.
+Lines follow the PDF's drawing order. Within a horizontal left-to-right line,
+glyph positions help order text fragments and recover word spacing. Multi-column
+documents and tables may need further layout processing. A font without a supported Unicode mapping
+produces a page-specific error. If a later page fails, the command exits with
+an error and the text from previously completed pages is already on stdout.
+
+In Rust, open the document with `franken_ocr::pdf::PdfPages::open(path)` or
+`PdfPages::from_bytes(bytes)`, then call `extract_text(index)` with a zero-based
+page index. The library exposes this API through the `pdf` feature.
 
 ### `focr ocr <image>`
 
@@ -1146,7 +1173,7 @@ What this is and is not:
 
 - **Unlimited-OCR has a documented hard-page tail.** The v0.7.0 exact-recipe artifact keeps attention and `lm_head` high precision, emits EOS on `page0590`, and passes the complete 20-page CER budget, but `page0590` remains high at normalized CER 0.6164886. The release is hash-verified and does not claim the unavailable three-party OpenPGP certificate. For the slow native all-high-precision diagnostic, combine raw BF16 with `FOCR_DECODE_STATELESS=1`; raw storage alone still takes the conservative cached int8 FFN/expert route.
 - **TrOMR int8 is default, with a documented fallback.** `focr pull tromr` fetches the smaller `tromr.int8.focrq` artifact. The corpus gate stays green, but the discrepancy ledger records one degraded public-domain Spohr page where int8 and f32 diverge into different bad token streams. Use `focr pull tromr --quant f32` and `--model tromr.focrq` when you need bit-exact reference behavior.
-- **Image and PDF input.** PNG, JPG, and similar, plus native PDF: `focr ocr file.pdf` rasterizes pages in process (pure Rust, no FFI, no out-of-band `pdftoppm`) and OCRs the document. The renderer applies page-level and image-placement rotations before OCR, so common scanned-book PDFs that display a rotated image through the content stream are not fed sideways to the model. `--pages` lets you run only the source pages you need, and `--split-spreads` can split common two-page book scans when the gutter is clear enough. The fast path covers common scanned-PDF codecs: JPEG (`DCTDecode`), CCITT Group 4 fax, and `FlateDecode`/LZW raw rasters. Two image codecs with no production-quality pure-Rust decoder, `JPXDecode` (JPEG 2000) and `JBIG2Decode`, plus born-digital vector/text pages, are reported with a precise error naming what was unsupported. Rasterize that PDF out of band and retry.
+- **Image and PDF input.** Use `focr pdf-text file.pdf` to extract embedded text from digital pages. Use `focr ocr` for PNG, JPG, and similar images or for native scanned-PDF OCR. The scan renderer applies page-level and image-placement rotations before OCR. `--pages` selects source pages, and `--split-spreads` can split two-page book scans when the gutter is clear enough. The scan path covers JPEG (`DCTDecode`), CCITT Group 4 fax, and `FlateDecode`/LZW raw rasters. Rasterize pages externally for OCR of `JPXDecode` (JPEG 2000), `JBIG2Decode`, or vector outlines.
 - **Native Windows x86_64 is proven end-to-end; ARM64 has a narrower proof.** The `x86_64-pc-windows-msvc` binary runs full OCR on real Windows 10 with the same model, vision tower, and DeepSeek-V2 decoder as macOS and Linux. The ARM64 MSVC binary builds and passes the no-weights CLI/robot smoke suite on a native hosted Windows 11 ARM runner (dist run `29048523156`), and the PowerShell installer selects its stable asset name. Full model OCR and installer e2e on an ARM64 Windows machine remain release-verification obligations. `focr.exe robot selftest` covers the int8 GEMM scalar-oracle contract, including K=6848. `focr pull` performs native multi-part download, reassembly, and SHA-256 verification. The model cache resolves to `%LOCALAPPDATA%\franken_ocr\models`, falling back to `%USERPROFILE%\.cache\franken_ocr\models`; on macOS and Linux it stays at `~/.cache/franken_ocr/models`.
 - **A few models, not any model.** Generality is a deliberate non-goal. `franken_ocr` runs a small family of hand-ported models: Unlimited-OCR by default, GOT-OCR2 for structured formats, SmolVLM2 for image description/VQA, OneChart for chart-to-data extraction, and TrOMR for sheet-music OMR on full printed/scanned pages or staff crops. TrOCR and pix2tex remain descriptor-only roadmap items. Each ready model is transformed offline, distributed through the manifest with required sidecars, and certified against its reference before it ships. It will not become a generic inference runtime that loads arbitrary checkpoints.
 - **Not benchmark SOTA.** Unlimited-OCR is strong but not the OmniDocBench leader. The aim is fidelity to this model, bounded generated-token KV for long-document parsing on CPU, and speed on commodity hardware, not topping a benchmark.
