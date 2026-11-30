@@ -198,7 +198,7 @@ pub(super) fn decode_filter(filter: &[u8], bytes: &[u8], limit: usize) -> Result
 /// Prefix/suffix storage bounds dictionary memory independently of expansion;
 /// every output phrase is checked before appending. Corruption or a missing
 /// EOD is an error, never a successfully decoded partial content stream.
-fn lzw(input: &[u8], limit: usize, early_change: bool) -> Result<Vec<u8>> {
+pub(super) fn lzw(input: &[u8], limit: usize, early_change: bool) -> Result<Vec<u8>> {
     const CLEAR: usize = 256;
     const END: usize = 257;
     const FIRST: usize = 258;

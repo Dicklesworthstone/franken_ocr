@@ -49,6 +49,8 @@ use crate::error::{FocrError, FocrResult};
 mod digital;
 #[path = "pdf_fonts.rs"]
 mod fonts;
+#[path = "pdf_predict.rs"]
+mod predict;
 #[path = "pdf_samples.rs"]
 mod samples;
 #[path = "pdf_scan.rs"]
@@ -261,8 +263,6 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
     let filters = img.filters.clone().unwrap_or_default();
     let terminal = filters.last().map(String::as_str).unwrap_or("");
 
-    let chained = filters.len() > 1;
-
     match terminal {
         "DCTDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
@@ -294,20 +294,11 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
             samples::map_decoded_image(image, color_space, &ranges)
         }
 
-        // Raw samples behind a stream-compression filter (or none): inflate and
-        // pack into an image buffer per the color space / bit depth.
-        // `decompressed_content` handles Flate/LZW/ASCII85; ASCIIHexDecode is NOT
-        // among them, so it falls through to the honest "unsupported" arm.
-        "FlateDecode" | "LZWDecode" | "ASCII85Decode" | "" => {
-            // Bound the inflate at 4x the samples the (already MAX_PIXELS-bounded)
-            // declared dimensions could legitimately decode to, so a highly
-            // compressed "zip bomb" stream cannot inflate to GBs before any length
-            // check. Only a sole FlateDecode is inflated under this cap directly
-            // (see `decompressed_stream`); LZW/ASCII85/chains keep lopdf's decoder.
+        "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "ASCII85Decode" | "A85"
+        | "ASCIIHexDecode" | "AHx" | "RunLengthDecode" | "RL" | "" => {
             let cap = expected_sample_cap(width, height, bpc, color_space);
             let sized = expected_sample_bytes(width, height, bpc, color_space);
-            let sole_flate = !chained && terminal == "FlateDecode";
-            let samples = decompressed_stream(doc, img.id, img.content, sole_flate, cap, sized)?;
+            let samples = sample_stream(doc, img, &filters, cap, sized)?;
             // /Indexed samples are palette indices, not color components: expand
             // them through the palette in the color-space array (GH#4 — lopdf's
             // `color_space` keeps only the array's first name, so the base +
@@ -381,65 +372,67 @@ fn filter_params<'a>(
     result.map_err(|e| format!("invalid image DecodeParms: {e}"))
 }
 
-/// Re-fetch the image XObject as a stream and return its decompressed bytes,
-/// bounding the inflate so a decompression bomb cannot OOM the process.
-///
-/// `raw` is `PdfImage::content`, the *raw* stream slice (still deflate/LZW/ASCII
-/// encoded for those filters). lopdf's `Stream::decompressed_content` un-applies
-/// the whole filter chain (including PNG/TIFF predictors) but materializes the
-/// FULL inflated output before any length check — so a tiny, highly-compressed
-/// FlateDecode stream (a "zip bomb", ~1000:1) inflates to GBs regardless of the
-/// declared dimensions. For the common case — a SOLE FlateDecode with no predictor
-/// — we inflate `raw` ourselves under `cap` and reject an overrun, allocating at
-/// most `cap + 1` bytes. Everything else (LZW, ASCII85, filter chains, or a
-/// `/Predictor > 1` that needs un-applying) falls back to `decompressed_content`;
-/// those paths keep lopdf's residual unbounded-inflate risk.
-///
-/// `sized` is the byte count the declared dimensions decode to
-/// ([`expected_sample_bytes`]); the bounded path allocates it up front.
-fn decompressed_stream(
+/// Apply byte filters in PDF order. Predictors belong to the Flate or LZW
+/// stage whose DecodeParms declare them. Intermediate compressed data can
+/// exceed the final sample size (a zlib header on a tiny image, for example).
+fn sample_stream(
     doc: &Document,
-    id: ObjectId,
-    raw: &[u8],
-    sole_flate: bool,
+    img: &PdfImage<'_>,
+    filters: &[String],
     cap: u64,
     sized: u64,
 ) -> Result<Vec<u8>, String> {
-    let stream = doc
-        .get_object(id)
-        .and_then(Object::as_stream)
-        .map_err(|e| format!("read image stream: {e}"))?;
-    // Bounded fast path only when nothing downstream of the inflate is needed: a
-    // single FlateDecode with no PNG/TIFF predictor. A predictor (>1) or any chain
-    // would need lopdf's post-processing, so those keep the unbounded decoder. The
-    // `?` still propagates a cap overrun (the bomb signal) before the `let Some`.
-    if sole_flate
-        && stream_predictor(stream) <= 1
-        && let Some(out) = bounded_inflate(raw, cap, sized)?
-    {
-        return Ok(out);
+    use std::borrow::Cow;
+    if filters.len() > 8 {
+        return Err("too many image stream filters".into());
     }
-    // The bounded path did not apply, or `raw` was not decodable as standalone zlib
-    // (e.g. a headerless raw-deflate stream some producers emit); fall back to
-    // lopdf's framing-tolerant decoder.
-    stream
-        .decompressed_content()
-        .map_err(|e| format!("inflate image stream: {e}"))
-}
-
-/// The `/Predictor` in a stream's `/DecodeParms` (or its `/DP` abbreviation), or
-/// `1` (no predictor) when absent. A sole-filter stream carries `DecodeParms` as a
-/// single dict; the array form (filter chains) is never routed to the bounded path.
-fn stream_predictor(stream: &lopdf::Stream) -> i64 {
-    stream
-        .dict
-        .get(b"DecodeParms")
-        .or_else(|_| stream.dict.get(b"DP"))
-        .and_then(Object::as_dict)
-        .ok()
-        .and_then(|p| p.get(b"Predictor").ok())
-        .and_then(|o| o.as_i64().ok())
-        .unwrap_or(1)
+    let mut bytes = Cow::Borrowed(img.content);
+    for (i, filter) in filters.iter().enumerate() {
+        let last = i + 1 == filters.len();
+        let params = filter_params(doc, img.origin_dict, i)?;
+        let limit = if last { cap } else { cap.max(64 * 1024) };
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX - 1).min(usize::MAX - 1);
+        let mut decoded = match filter.as_str() {
+            "FlateDecode" | "Fl" => {
+                let hint = if last { sized } else { 0 };
+                match bounded_inflate(&bytes, limit as u64, hint)? {
+                    Some(output) => output,
+                    None => {
+                        // Keep the existing framing tolerance for PDF producers
+                        // with a damaged zlib checksum, under the same byte cap.
+                        use std::io::Read;
+                        let raw = bytes.get(2..).ok_or("invalid Flate image stream")?;
+                        let mut output = Vec::new();
+                        flate2::read::DeflateDecoder::new(raw)
+                            .take(limit as u64 + 1)
+                            .read_to_end(&mut output)
+                            .map_err(|e| format!("invalid Flate image stream: {e}"))?;
+                        if output.len() > limit {
+                            return Err("decompressed image exceeds byte cap".into());
+                        }
+                        output
+                    }
+                }
+            }
+            "LZWDecode" | "LZW" => {
+                let early = predict::integer(doc, params, b"EarlyChange", 1)?;
+                if !matches!(early, 0 | 1) {
+                    return Err(format!("invalid LZW EarlyChange {early}"));
+                }
+                digital::lzw(&bytes, limit, early == 1).map_err(|e| e.to_string())?
+            }
+            other => digital::decode_filter(other.as_bytes(), &bytes, limit)
+                .map_err(|e| format!("image {other}: {e}"))?,
+        };
+        if matches!(filter.as_str(), "FlateDecode" | "Fl" | "LZWDecode" | "LZW") {
+            predict::undo(&mut decoded, doc, params)?;
+        }
+        bytes = Cow::Owned(decoded);
+    }
+    if bytes.len() as u64 > cap {
+        return Err("image sample stream exceeds the declared dimensions' byte cap".into());
+    }
+    Ok(bytes.into_owned())
 }
 
 /// Inflate a sole-FlateDecode (zlib) stream, refusing to allocate past `cap`.
@@ -447,19 +440,20 @@ fn stream_predictor(stream: &lopdf::Stream) -> i64 {
 /// PDF `/FlateDecode` is the zlib data format (RFC 1950), so `ZlibDecoder` is the
 /// right reader. Reading just one byte past `cap` distinguishes "fits" from
 /// "overruns" without buffering the whole bomb. Returns `Ok(None)` — *not* an error
-/// — when `raw` is not valid standalone zlib, so the caller can fall back to lopdf's
-/// framing-tolerant decoder; a clean inflate that overruns `cap` is the bomb signal
+/// — when `raw` is not valid standalone zlib, so the caller can try bounded raw
+/// deflate; a clean inflate that overruns `cap` is the bomb signal
 /// and is the only `Err`.
 ///
-/// The output starts at `sized` bytes (at most `cap`), the size a well-formed
-/// stream inflates to. On an exact fit `read_to_end` probes for the end instead
+/// For ordinary pages, reserve the expected sample size. Limit the initial
+/// reservation when a small source claims implausibly large dimensions. On an exact fit `read_to_end` probes for the end instead
 /// of doubling, so the raster is one allocation. A buffer grown by doubling
 /// leaves its freed blocks in the macOS allocator: walking 100 Flate pages
 /// grew the process footprint by about one raster per page, though no raster
 /// was kept (U2-D0).
 fn bounded_inflate(raw: &[u8], cap: u64, sized: u64) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
-    let mut out = Vec::with_capacity(usize::try_from(sized.min(cap)).unwrap_or(0));
+    let reserve = sized.min(cap).min((raw.len() as u64).saturating_mul(1024)).min(32 << 20);
+    let mut out = Vec::with_capacity(usize::try_from(reserve).unwrap_or(0));
     if flate2::read::ZlibDecoder::new(raw)
         .take(cap.saturating_add(1))
         .read_to_end(&mut out)
@@ -936,6 +930,28 @@ pub(crate) mod tests {
             panic!("junk must error");
         };
         assert!(err.to_string().contains("parse PDF bytes"), "got: {err}");
+    }
+
+    #[test]
+    fn painted_flate_and_lzw_scans_reconstruct_predictor_rows() {
+        let pages = PdfPages::from_bytes(include_bytes!(
+            "../tests/fixtures/scan_predictors.pdf"
+        ))
+        .unwrap();
+        assert_eq!(pages.len(), 6);
+        let gray = |i| pages.render(i).unwrap().into_luma8().into_raw();
+        let rgb = |i| pages.render(i).unwrap().into_rgb8().into_raw();
+        assert_eq!(gray(0), [0, 1, 2]); // TIFF differences carry across bytes.
+        assert_eq!(gray(1), [17, 34, 51, 68, 85, 102]); // Hex + Flate + packed PNG.
+        assert_eq!(rgb(2), [255, 0, 85, 85, 170, 0, 0, 85, 255]); // packed TIFF + LZW
+        assert_eq!(rgb(3), [
+            20, 100, 70, 30, 90, 110, 11, 99, 89, 25, 81, 120,
+            22, 11, 99, 33, 55, 77, 19, 9, 88, 34, 54, 72, 200, 0, 1, 22, 220, 78,
+        ]); // all five PNG tags, three bytes per pixel
+        let err = pages.render(4).unwrap_err();
+        assert!(err.to_string().contains("invalid PNG predictor tag 7"), "{err}");
+        let err = pages.render(5).unwrap_err();
+        assert!(err.to_string().contains("truncated TIFF predictor row"), "{err}");
     }
 
     #[test]
@@ -1532,7 +1548,7 @@ pub(crate) mod tests {
         let err = bounded_inflate(&bomb, 4096, u64::MAX).expect_err("bomb must be rejected");
         assert!(err.contains("cap"), "got: {err}");
 
-        // Not standalone zlib → Ok(None) so the caller falls back to lopdf.
+        // Not standalone zlib -> Ok(None) so the caller can try bounded raw deflate.
         assert!(
             bounded_inflate(b"not a zlib stream", 4096, 0)
                 .expect("no error")
