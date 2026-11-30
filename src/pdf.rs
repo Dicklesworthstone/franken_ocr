@@ -14,7 +14,7 @@
 //! XObject per page. This module extracts that image and decodes it to RGB/gray
 //! with the codecs the project already trusts ([`image`]'s JPEG via `zune-jpeg`,
 //! `flate2`/`miniz_oxide` for `FlateDecode`, the pure-Rust [`fax`] crate for
-//! CCITT Group 4). Everything here is pure Rust with no C/C++ FFI, matching the
+//! CCITT Group 3 and Group 4). Everything here is pure Rust with no C/C++ FFI, matching the
 //! project's no-FFI doctrine. `lopdf` (with `default-features` off) is the new
 //! container parser; `fax` is already in the lock graph. We own the image-codec
 //! decode dispatch below, so the parser is the only borrowed piece.
@@ -45,6 +45,8 @@ use crate::error::{FocrError, FocrResult};
 
 #[path = "pdf_digital.rs"]
 mod digital;
+#[path = "pdf_fax.rs"]
+mod fax_scan;
 #[path = "pdf_fonts.rs"]
 mod fonts;
 #[path = "pdf_icc.rs"]
@@ -299,7 +301,12 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
         "CCITTFaxDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
             let params = filter_params(doc, img.origin_dict, filters.len() - 1)?;
-            let image = decode_ccitt_g4(&bytes, params, width, height)?;
+            let k = predict::integer(doc, params, b"K", 0)?;
+            let image = if k >= 0 {
+                fax_scan::group3(&bytes, doc, params, width, height, k > 0)?
+            } else {
+                decode_ccitt_g4(&bytes, params, width, height)?
+            };
             samples::map_decoded_image(image, color_space, &ranges)
         }
 
@@ -777,7 +784,7 @@ fn unpack_indices(samples: &[u8], width: u32, height: u32, bpc: i64) -> Result<V
 
 /// Decode a CCITT Group 4 (T.6) fax image XObject to an 8-bpc gray image.
 ///
-/// Group 4 is `/K < 0`; G3 (`/K >= 0`) is reported unsupported. `/BlackIs1`
+/// The dispatcher selects Group 4 for `/K < 0`. `/BlackIs1`
 /// flips the 0=black / 255=white convention.
 fn decode_ccitt_g4(
     bytes: &[u8],
@@ -794,18 +801,12 @@ fn decode_ccitt_g4(
             .and_then(|o| o.as_i64().ok())
             .unwrap_or(default)
     };
-    let k = param_i64(b"K", 0);
     let columns = u16::try_from(param_i64(b"Columns", 1728)).unwrap_or(1728);
     let black_is_1 = parms
         .and_then(|p| p.get(b"BlackIs1").ok())
         .and_then(|o| o.as_bool().ok())
         .unwrap_or(false);
 
-    if k >= 0 {
-        return Err(
-            "CCITTFaxDecode K>=0 (Group 3) is not supported; only Group 4 (K<0)".to_string(),
-        );
-    }
     let cols = if columns == 0 {
         u16::try_from(width).unwrap_or(1728)
     } else {
