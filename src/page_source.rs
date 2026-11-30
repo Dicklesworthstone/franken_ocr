@@ -260,6 +260,20 @@ pub enum PageEvent<'a> {
     Skipped(PageStep, &'a FocrError),
 }
 
+/// A decoder may stop before producing a body or after producing a partial
+/// one. These are independent decisions at a page boundary.
+pub(crate) struct PageDecision {
+    pub include: bool,
+    pub keep_reading: bool,
+}
+
+impl PageDecision {
+    pub const COMPLETE: Self = Self {
+        include: true,
+        keep_reading: true,
+    };
+}
+
 /// One page a [`PageSource::read_pages`] walk read.
 #[derive(Debug, Clone)]
 pub struct PageRead<T> {
@@ -662,13 +676,28 @@ impl PageSource {
     /// As [`Self::read_pages`].
     pub fn read_pages_with_results<T>(
         &mut self,
-        mut read: impl FnMut(DynamicImage) -> FocrResult<T>,
+        read: impl FnMut(DynamicImage) -> FocrResult<T>,
         observer: &mut dyn FnMut(PageEvent<'_>),
         mut on_result: impl FnMut(PageStep, &T),
+    ) -> FocrResult<PagesRead<T>> {
+        self.read_pages_while(read, observer, |step, value| {
+            on_result(step, value);
+            PageDecision::COMPLETE
+        })
+    }
+
+    /// A reader whose decode returned a final partial page can stop here
+    /// and still publish that page and its predecessors.
+    pub(crate) fn read_pages_while<T>(
+        &mut self,
+        mut read: impl FnMut(DynamicImage) -> FocrResult<T>,
+        observer: &mut dyn FnMut(PageEvent<'_>),
+        mut decide: impl FnMut(PageStep, &T) -> PageDecision,
     ) -> FocrResult<PagesRead<T>> {
         let mut pages = Vec::new();
         let mut skipped = Vec::new();
         let mut first_error = None;
+        let mut any_read = false;
         loop {
             let started = Instant::now();
             let Some(item) = self.next() else { break };
@@ -681,14 +710,20 @@ impl PageSource {
             match item.raster.and_then(&mut read) {
                 Ok(value) => {
                     let duration = started.elapsed();
-                    on_result(step, &value);
-                    pages.push(PageRead {
-                        source_page: step.source_page,
-                        half: step.half,
-                        value,
-                        duration,
-                    });
+                    any_read = true;
+                    let decision = decide(step, &value);
+                    if decision.include {
+                        pages.push(PageRead {
+                            source_page: step.source_page,
+                            half: step.half,
+                            value,
+                            duration,
+                        });
+                    }
                     observer(PageEvent::Done(step));
+                    if !decision.keep_reading {
+                        break;
+                    }
                 }
                 Err(error) if is_fatal_to_document(&error) => return Err(error),
                 Err(error) => {
@@ -701,7 +736,7 @@ impl PageSource {
                 }
             }
         }
-        if pages.is_empty() {
+        if !any_read {
             return Err(first_error.unwrap_or_else(|| {
                 FocrError::InputDecode("the page source has no pages left to read".to_owned())
             }));

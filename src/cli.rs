@@ -18,7 +18,7 @@
 
 use crate::batch_events::{BatchEvents, BatchMode, BatchRun};
 use crate::native_engine::Half;
-use crate::page_source::{PageEvent, PageItem, PageSource, PageStep};
+use crate::page_source::{PageDecision, PageEvent, PageItem, PageSource, PageStep};
 use crate::{
     FOCR_MODEL_LICENSE_NOTICE, FOCR_PROJECT_LICENSE_NOTICE, FocrError, FocrResult, OcrEngine, dist,
     native_engine, pdf, progress, quant, robot, simd,
@@ -2160,7 +2160,7 @@ fn run_ocr_inner(
             (Recognition::Document(document), figs)
         }
         (plan, Some(source)) => {
-            let (pages, figs) = recognize_document_pages(
+            let (pages, figs, ends) = recognize_document_pages(
                 &engine,
                 &request,
                 source,
@@ -2171,6 +2171,7 @@ fn run_ocr_inner(
                 },
                 plan.as_ref(),
             )?;
+            document_outcome.independent = ends;
             (Recognition::Document(pages), figs)
         }
         (Some(plan), None) => {
@@ -2228,9 +2229,12 @@ fn run_ocr_inner(
     // own warnings. Absent when the model's arm records no decode report (the
     // zoo models).
     let decode_report = resident_report.or_else(|| engine.take_last_decode_report());
-    let finish_reason = decode_report
-        .as_ref()
-        .map(native_engine::DecodeReport::run_finish_reason);
+    let mut ends = document_outcome.independent;
+    let finish_reason = ends.finish_reason().or_else(|| {
+        decode_report
+            .as_ref()
+            .map(native_engine::DecodeReport::run_finish_reason)
+    });
     let model = resident_model.or_else(|| engine.loaded_model_identity());
     ran.clone_from(&model);
     let mut run_warnings = early_warnings;
@@ -2241,6 +2245,7 @@ fn run_ocr_inner(
             .unwrap_or_default(),
     );
     run_warnings.extend(document_outcome.warnings);
+    run_warnings.append(&mut ends.warnings);
     let chart_meta = resident_chart.or_else(|| engine.take_chart_page_meta());
     run_warnings.extend(chart_meta.as_ref().and_then(native_engine::chart_warning));
     let resumed_from = document_outcome.resumed_from;
@@ -2253,6 +2258,7 @@ fn run_ocr_inner(
         .as_ref()
         .zip(model.as_ref())
         .and_then(|(report, model)| native_engine::partial_output(report, &run_warnings, model))
+        .or_else(|| ends.partial(model.as_ref()?, &run_warnings))
         .map(|stopped| with_resume_fields(stopped, run_files.as_ref(), resumed_from));
     if !robot_mode {
         print_run_warnings(&run_warnings);
@@ -2990,6 +2996,7 @@ struct DocumentPageLayout {
 /// What a document's run adds to its report (U2-D4, U2-D5).
 #[derive(Debug, Default)]
 struct DocumentOutcome {
+    independent: IndependentPageEnds,
     /// The run page decoding started at, when the run picked up an
     /// interrupted one.
     resumed_from: Option<usize>,
@@ -2999,7 +3006,90 @@ struct DocumentOutcome {
     counts: Option<DocumentCounts>,
 }
 
-/// How an Unlimited-OCR-2 document went (U2-D5).
+/// Outcomes from independent one-page Unlimited-OCR-2 decodes.
+#[derive(Debug, Default)]
+struct IndependentPageEnds {
+    bodies: Option<usize>,
+    stopped: Option<(native_engine::FinishReason, PageStep)>,
+    warnings: Vec<native_engine::RunWarning>,
+}
+
+impl IndependentPageEnds {
+    /// A v2 independent page is a document of one. Its budget, page-cap
+    /// warning and body count belong to this source page, even when the
+    /// following page reaches EOS. Never retain the page's token IDs.
+    fn record(&mut self, step: PageStep, mut report: native_engine::DecodeReport) -> PageDecision {
+        use native_engine::FinishReason;
+        if self.bodies.is_none() {
+            self.warnings.append(&mut report.admission_warnings);
+        } else {
+            report.admission_warnings.clear();
+        }
+        let bodies = report.pages.map_or(0, |pages| pages.bodies);
+        *self.bodies.get_or_insert(0) += bodies;
+        for mut warning in native_engine::decode_warnings(&report) {
+            warning
+                .fields
+                .insert("source_page".into(), step.source_page.into());
+            if let Some(half) = step.half {
+                warning.fields.insert("half".into(), half.as_str().into());
+            }
+            warning.message = format!("{}: {}", Self::source_name(step), warning.message);
+            self.warnings.push(warning);
+        }
+        let finish = report.finish_reason;
+        if finish != FinishReason::Stop
+            && (self.stopped.is_none() || finish == FinishReason::Cancelled)
+        {
+            self.stopped = Some((finish, step));
+        }
+        PageDecision {
+            include: bodies > 0,
+            keep_reading: finish != FinishReason::Cancelled,
+        }
+    }
+
+    fn source_name(step: PageStep) -> String {
+        match step.half {
+            Some(half) => format!("source page {} ({})", step.source_page, half.as_str()),
+            None => format!("source page {}", step.source_page),
+        }
+    }
+
+    fn finish_reason(&self) -> Option<native_engine::FinishReason> {
+        self.bodies.map(|_| {
+            self.stopped
+                .map_or(native_engine::FinishReason::Stop, |s| s.0)
+        })
+    }
+
+    fn partial(
+        &self,
+        model: &native_engine::ModelIdentity,
+        warnings: &[native_engine::RunWarning],
+    ) -> Option<FocrError> {
+        let (finish, step) = self.stopped?;
+        Some(FocrError::Partial(Box::new(crate::error::PartialOutput {
+            finish_reason: finish.as_str(),
+            pages_out: self.bodies.unwrap_or_default(),
+            message: format!(
+                "{} stopped early ({}); the page text produced was written",
+                Self::source_name(step),
+                finish.as_str()
+            ),
+            warnings: warnings
+                .iter()
+                .map(native_engine::RunWarning::to_json)
+                .collect(),
+            model_id: model.model_id,
+            source_sha256: model.source_sha256.clone(),
+            checkpoint: None,
+            resumed_from: None,
+        })))
+    }
+}
+
+/// How an Unlimited-OCR-2 cross-page document went (U2-D5).
 #[derive(Debug)]
 struct DocumentCounts {
     pages_out: usize,
@@ -3292,6 +3382,7 @@ fn recognize_document_multi_page(
                 })
                 .collect(),
             counts,
+            ..Default::default()
         },
     ))
 }
@@ -3358,14 +3449,15 @@ fn recognize_document_pages(
     source: PageSource,
     run: DocumentRun,
     figures: Option<&FigurePlan>,
-) -> FocrResult<(DocumentRecognition, Vec<WrittenFigure>)> {
+) -> FocrResult<(DocumentRecognition, Vec<WrittenFigure>, IndependentPageEnds)> {
     let opened = std::cell::Cell::new(Some(source));
     let noun = page_noun(request);
-    let (source, read) = recognize_with_autodownload(request, run.robot_mode, |model| {
+    let (source, read, ends) = recognize_with_autodownload(request, run.robot_mode, |model| {
         let mut source = attempt_source(&opened, request)?;
         let page_count = source.source_len();
         let bar = progress::Progress::new("ocr", source.len(), run.show_progress);
-        let read = source.read_pages_with_results(
+        let mut ends = IndependentPageEnds::default();
+        let read = source.read_pages_while(
             |image| {
                 let size = (image.width(), image.height());
                 let doc = match model {
@@ -3376,16 +3468,25 @@ fn recognize_document_pages(
             },
             &mut page_progress(run, &bar, noun, page_count),
             |step, (doc, _)| {
-                if run.robot_mode {
+                let decision = if run.paged_model.is_some()
+                    && let Some(report) = engine.take_last_decode_report()
+                {
+                    ends.record(step, report)
+                } else {
+                    PageDecision::COMPLETE
+                };
+                if run.robot_mode && decision.include {
                     emit(&decoded_source_page(step, &doc.raw));
                 }
+                decision
             },
         )?;
         bar.finish();
-        Ok((source, read))
+        Ok((source, read, ends))
     })?;
 
-    assemble_independent_pages(&source, read, figures)
+    let (document, figures) = assemble_independent_pages(&source, read, figures)?;
+    Ok((document, figures, ends))
 }
 
 fn assemble_independent_pages(
@@ -6155,6 +6256,78 @@ mod tests {
             assert_eq!(event["page"], 4);
             assert_eq!(event["half"], half.as_str());
         }
+    }
+
+    #[test]
+    fn independent_v2_pages_keep_warnings_budgets_and_the_cancelled_prefix() {
+        use native_engine::{DecodeReport, DocumentStats, FinishReason, PageBodies, PageFinish};
+
+        let report = |finish: FinishReason, page_finish: PageFinish, bodies: usize| DecodeReport {
+            ids: Vec::new(),
+            finish_reason: finish,
+            cap: None,
+            pages: Some(PageBodies {
+                expected: 1,
+                bodies,
+            }),
+            max_length: 128,
+            max_positions: 1024,
+            decodes: 1,
+            length_stops: usize::from(finish != FinishReason::Stop),
+            runaway_stops: 0,
+            document: Some(DocumentStats {
+                page_finish: vec![page_finish],
+                ..Default::default()
+            }),
+            admission_warnings: Vec::new(),
+        };
+        let model = native_engine::ModelIdentity {
+            model_id: "unlimited-ocr-2",
+            source_sha256: None,
+        };
+        let mut ends = IndependentPageEnds::default();
+        let read = PageSource::rasters(
+            (0..6)
+                .map(|_| image::DynamicImage::new_luma8(2, 2))
+                .collect(),
+        )
+        .unwrap()
+        .select(Some("2-6"))
+        .unwrap()
+        .read_pages_while(
+            |_| Ok(()),
+            &mut |_| {},
+            |step, ()| {
+                let r = match step.source_page {
+                    2 => report(FinishReason::Stop, PageFinish::PageCap, 1),
+                    3 => report(FinishReason::Budget, PageFinish::Budget, 1),
+                    4 => report(FinishReason::Stop, PageFinish::Eos, 1),
+                    5 => {
+                        assert_eq!(ends.finish_reason(), Some(FinishReason::Budget));
+                        let Some(FocrError::Partial(p)) = ends.partial(&model, &ends.warnings)
+                        else {
+                            panic!("the budget remains partial after the next page reaches EOS");
+                        };
+                        assert_eq!((p.finish_reason, p.pages_out), ("budget", 3));
+                        assert_eq!(p.warnings[0]["kind"], "v2_page_cap");
+                        assert_eq!(p.warnings[0]["source_page"], 2);
+                        assert_eq!(p.warnings[1]["kind"], "v2_budget");
+                        assert_eq!(p.warnings[1]["source_page"], 3);
+                        report(FinishReason::Cancelled, PageFinish::Cancelled, 0)
+                    }
+                    _ => panic!("a later raster must not be decoded after cancellation"),
+                };
+                ends.record(step, r)
+            },
+        )
+        .expect("retain the text before cancellation");
+        assert_eq!(read.pages.len(), 3);
+        let err = ends.partial(&model, &ends.warnings).expect("cancelled");
+        assert_eq!(err.exit_code(), 6);
+        let FocrError::Partial(p) = err else {
+            panic!("partial")
+        };
+        assert_eq!((p.finish_reason, p.pages_out), ("cancelled", 3));
     }
 
     /// U2-E3b: the resident daemon's wire carries a span whole, `level` and
