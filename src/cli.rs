@@ -155,6 +155,10 @@ pub enum Command {
         /// Select 1-based pages and inclusive ranges (e.g. 1,3-5).
         #[arg(long)]
         pages: Option<String>,
+        /// Write one JSON record per page with embedded glyph codes, Unicode mappings and text positions.
+        /// Supports embedded Type0/Identity-H and Type1C/WinAnsi font subsets.
+        #[arg(long, conflicts_with = "ocr_fallback")]
+        glyphs_jsonl: bool,
         /// Use visual OCR for a painted scan when its text layer is missing or unreadable.
         #[arg(long)]
         ocr_fallback: bool,
@@ -1269,8 +1273,9 @@ pub fn run(cli: Cli) -> FocrResult<()> {
             path,
             pages,
             ocr_fallback,
+            glyphs_jsonl,
             model,
-        } => run_pdf_text(&path, pages.as_deref(), ocr_fallback, model.as_deref()),
+        } => run_pdf_text(&path, pages.as_deref(), ocr_fallback, glyphs_jsonl, model.as_deref()),
         Command::Convert(args) => run_convert(&args),
         Command::Pull(args) => run_pull(&args),
         Command::Models(args) => run_models(&args),
@@ -1891,6 +1896,7 @@ fn run_pdf_text(
     path: &Path,
     pages: Option<&str>,
     ocr_fallback: bool,
+    glyphs_jsonl: bool,
     model: Option<&Path>,
 ) -> FocrResult<()> {
     use std::io::Write as _;
@@ -1909,6 +1915,16 @@ fn run_pdf_text(
     for (position, index) in selected.into_iter().enumerate() {
         if crate::shutdown_requested() {
             return Err(FocrError::Cancelled);
+        }
+        if glyphs_jsonl {
+            let record = pdf.selectable_text(index)
+                .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e}", index + 1)))?;
+            serde_json::to_writer(&mut stdout, &record)
+                .map_err(|e| write_error(std::io::Error::other(e)))?;
+            stdout.write_all(b"\n").map_err(write_error)?;
+            stdout.flush().map_err(write_error)?;
+            crate::cancel_checkpoint()?;
+            continue;
         }
         let mut partial = None;
         let text = if ocr_fallback {

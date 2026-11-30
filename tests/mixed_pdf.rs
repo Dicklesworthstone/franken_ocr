@@ -80,6 +80,47 @@ mod cli {
     const ABSENT_MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/absent-hybrid-model.focrq");
 
     #[test]
+    fn glyphs_jsonl_emits_the_same_versioned_record_as_the_library() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/lilypond_selectable_text.pdf"
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_focr"))
+            .args(["pdf-text", "-", "--pages", "1", "--glyphs-jsonl"])
+            .stdin(File::open(path).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+        let record: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let doc =
+            super::PdfPages::from_bytes(include_bytes!("fixtures/lilypond_selectable_text.pdf"))
+                .unwrap();
+        assert_eq!(
+            record,
+            serde_json::to_value(doc.selectable_text(0).unwrap()).unwrap()
+        );
+        assert!(
+            record["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|run| run["unicode_complete"] == false)
+        );
+
+        let conflict = Command::new(env!("CARGO_BIN_EXE_focr"))
+            .args(["pdf-text", path, "--glyphs-jsonl", "--ocr-fallback"])
+            .output()
+            .unwrap();
+        assert_eq!(conflict.status.code(), Some(2));
+        assert!(conflict.stdout.is_empty());
+    }
+
+    #[test]
     fn selected_digital_and_blank_pages_from_stdin_need_no_weights() {
         let output = Command::new(env!("CARGO_BIN_EXE_focr"))
             .args(["pdf-text", "-", "--pages", "1,3-4", "--ocr-fallback", "--model", ABSENT_MODEL])

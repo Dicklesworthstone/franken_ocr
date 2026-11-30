@@ -411,6 +411,15 @@ selection of digital and blank pages can run with no weights installed. If
 recognition fails, already-emitted pages remain on stdout. To force visual OCR
 on a scan that already has a caption or a text layer, use `focr ocr`.
 
+For programs that need the original glyph codes and positions, use
+`focr pdf-text score.pdf --glyphs-jsonl > glyphs.jsonl`. Each selected page
+produces one `franken_ocr.pdf.selectable_text.v2` record in document order.
+The zero-based `page_index` identifies the source page. Each run preserves its
+font, glyph codes, Unicode mappings where available, and declared PDF text
+matrix. Unmapped music symbols retain their glyph identity. This mode reads
+the supported embedded Identity-H/CIDFontType2 and WinAnsi/Type1C font subsets
+without model weights. A refusal identifies the page and its unsupported feature.
+
 The extractor reads unfiltered, Flate, ASCII85, ASCIIHex, LZW and RunLength
 content streams under explicit byte limits. LZW supports both PDF `EarlyChange`
 settings, and malformed or truncated streams fail with a page-specific error.
