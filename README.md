@@ -399,6 +399,9 @@ and inclusive ranges. Selected pages appear once each in document order, with
 one form feed (U+000C) between pages. Blank and image-only pages contribute an
 empty string, preserving their place. Use `focr ocr` for text in scanned images.
 
+The extractor reads unfiltered, Flate, ASCII85, ASCIIHex, LZW and RunLength
+content streams under explicit byte limits. LZW supports both PDF `EarlyChange`
+settings, and malformed or truncated streams fail with a page-specific error.
 The extractor reads Unicode mappings, including ligatures, from PDF fonts.
 Embedded `ToUnicode` maps can inherit another embedded map through `UseCMap`;
 later character mappings override earlier ones while preserving the surrounding

@@ -91,7 +91,7 @@ impl ContentBudget {
 }
 
 /// Decode filters in PDF order. Each intermediate obeys the byte limit,
-/// including ASCII85's four-byte zero shorthand and the output of zlib.
+/// including ASCII85's zero shorthand and compressed LZW/RunLength output.
 pub(super) fn stream_bytes(stream: &Stream, limit: usize) -> Result<Vec<u8>, String> {
     decode_stream(stream, limit).map_err(|err| err.to_string())
 }
@@ -116,22 +116,40 @@ fn decode_stream(stream: &Stream, limit: usize) -> Result<Vec<u8>> {
             .and_then(|params| match params {
                 Object::Array(items) => items.get(i),
                 other => Some(other),
-            });
-        if let Some(params) = params.filter(|p| !p.is_null())
-            && let Ok(predictor) = params.as_dict()?.get(b"Predictor")
+            })
+            .filter(|p| !p.is_null())
+            .map(Object::as_dict)
+            .transpose()?;
+        if let Some(params) = params
+            && let Ok(predictor) = params.get(b"Predictor")
         {
             ensure!(
                 predictor.as_i64()? == 1,
                 "unsupported predictor on a PDF text stream"
             );
         }
-        bytes = Cow::Owned(decode_filter(filter, &bytes, limit)?);
+        bytes = Cow::Owned(match *filter {
+            b"LZWDecode" | b"LZW" => {
+                let early_change = params
+                    .and_then(|p| p.get(b"EarlyChange").ok())
+                    .map(Object::as_i64)
+                    .transpose()?
+                    .unwrap_or(1);
+                ensure!(
+                    matches!(early_change, 0 | 1),
+                    "LZW EarlyChange must be 0 or 1"
+                );
+                lzw(&bytes, limit, early_change == 1)?
+            }
+            _ => decode_filter(filter, &bytes, limit)?,
+        });
     }
     ensure!(bytes.len() <= limit, "decoded stream exceeds byte limit");
     Ok(bytes.into_owned())
 }
 
 /// Decode one byte-stream filter with a cap on its output.
+/// LZW needs its DecodeParms and is handled by decode_stream instead.
 pub(super) fn decode_filter(filter: &[u8], bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
     Ok(match filter {
         b"FlateDecode" | b"Fl" => {
@@ -142,6 +160,7 @@ pub(super) fn decode_filter(filter: &[u8], bytes: &[u8], limit: usize) -> Result
             ensure!(out.len() <= limit, "decoded stream exceeds byte limit");
             out
         }
+        b"RunLengthDecode" | b"RL" => run_length(bytes, limit)?,
         b"ASCII85Decode" | b"A85" => ascii85(bytes, limit)?,
         b"ASCIIHexDecode" | b"AHx" => {
             let mut out = Vec::new();
@@ -172,6 +191,127 @@ pub(super) fn decode_filter(filter: &[u8], bytes: &[u8], limit: usize) -> Result
             String::from_utf8_lossy(other)
         ),
     })
+}
+
+/// PDF LZW (ISO 32000-1 §7.4.4): MSB-first codes, a 9-to-12-bit dictionary,
+/// and either the default early width transition or `/EarlyChange 0`.
+/// Prefix/suffix storage bounds dictionary memory independently of expansion;
+/// every output phrase is checked before appending. Corruption or a missing
+/// EOD is an error, never a successfully decoded partial content stream.
+fn lzw(input: &[u8], limit: usize, early_change: bool) -> Result<Vec<u8>> {
+    const CLEAR: usize = 256;
+    const END: usize = 257;
+    const FIRST: usize = 258;
+    const CAPACITY: usize = 4096;
+
+    let mut prefixes = [0u16; CAPACITY];
+    let mut suffixes = [0u8; CAPACITY];
+    let mut phrase = [0u8; CAPACITY];
+    let mut next = FIRST;
+    let mut previous = None;
+    let mut width = 9;
+    let mut pending = 0u32;
+    let mut bits = 0;
+    let mut input = input.iter().copied();
+    let mut out = Vec::new();
+
+    loop {
+        while bits < width {
+            let byte = input
+                .next()
+                .context("truncated LZW stream (missing end marker)")?;
+            pending = (pending << 8) | u32::from(byte);
+            bits += 8;
+        }
+        bits -= width;
+        let code = (pending >> bits) as usize;
+        pending &= (1 << bits) - 1;
+        match code {
+            CLEAR => {
+                next = FIRST;
+                previous = None;
+                width = 9;
+                continue;
+            }
+            END => return Ok(out),
+            _ => {}
+        }
+        ensure!(code <= next, "invalid LZW dictionary code {code}");
+        // The only not-yet-defined code allowed is the previous phrase
+        // followed by its first byte (the LZW KwKwK case).
+        let repeated = code == next;
+        let mut cursor = if repeated {
+            previous.context("LZW dictionary code without a previous phrase")?
+        } else {
+            code
+        };
+        let mut len = 0;
+        // Each prefix was an older code when inserted, so this chain strictly
+        // decreases to a literal and fits in the fixed dictionary-size buffer.
+        while cursor >= FIRST {
+            phrase[len] = suffixes[cursor];
+            len += 1;
+            cursor = usize::from(prefixes[cursor]);
+        }
+        phrase[len] = cursor as u8;
+        len += 1;
+        let first = phrase[len - 1];
+        ensure!(
+            len + usize::from(repeated) <= limit.saturating_sub(out.len()),
+            "decoded stream exceeds byte limit"
+        );
+        out.extend(phrase[..len].iter().rev().copied());
+        if repeated {
+            out.push(first);
+        }
+        if let Some(previous) = previous
+            && next < CAPACITY
+        {
+            prefixes[next] = previous as u16;
+            suffixes[next] = first;
+            next += 1;
+            if width < 12 && next + usize::from(early_change) == 1 << width {
+                width += 1;
+            }
+        }
+        previous = Some(code);
+    }
+}
+
+/// PDF RunLength (ISO 32000-1 §7.4.5), including its mandatory 128 EOD byte.
+fn run_length(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some((&length, rest)) = input.split_first() {
+        input = rest;
+        match length {
+            128 => return Ok(out),
+            0..=127 => {
+                let count = usize::from(length) + 1;
+                let (literal, rest) = input
+                    .split_at_checked(count)
+                    .context("truncated RunLength literal run")?;
+                ensure!(
+                    count <= limit.saturating_sub(out.len()),
+                    "decoded stream exceeds byte limit"
+                );
+                out.extend_from_slice(literal);
+                input = rest;
+            }
+            _ => {
+                let (&byte, rest) = input
+                    .split_first()
+                    .context("truncated RunLength repeated run")?;
+                let count = 257 - usize::from(length);
+                ensure!(
+                    count <= limit.saturating_sub(out.len()),
+                    "decoded stream exceeds byte limit"
+                );
+                out.resize(out.len() + count, byte);
+                input = rest;
+            }
+        }
+    }
+    bail!("RunLength stream is missing its end marker")
 }
 
 fn ascii85(input: &[u8], limit: usize) -> Result<Vec<u8>> {
@@ -668,6 +808,212 @@ mod tests {
 
     fn font(encoding: &str) -> Dictionary {
         dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => encoding }
+    }
+
+    /// Pack explicit code/width pairs; this does not implement LZW encoding or
+    /// share its dictionary and width-transition logic with the decoder.
+    fn pack_lzw_codes(codes: impl IntoIterator<Item = (u16, u8)>) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut pending = 0u32;
+        let mut bits = 0;
+        for (code, width) in codes {
+            assert!(u32::from(code) < 1 << width);
+            pending = (pending << width) | u32::from(code);
+            bits += width;
+            while bits >= 8 {
+                bits -= 8;
+                output.push((pending >> bits) as u8);
+                pending &= (1 << bits) - 1;
+            }
+        }
+        if bits > 0 {
+            output.push((pending << (8 - bits)) as u8);
+        }
+        output
+    }
+
+    fn run_length_literals(bytes: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        for chunk in bytes.chunks(128) {
+            output.push((chunk.len() - 1) as u8);
+            output.extend_from_slice(chunk);
+        }
+        output.push(128);
+        output
+    }
+
+    #[test]
+    fn lzw_decodes_adobe_example_and_self_referencing_codes() {
+        // Adobe PDF Reference 1.6 §3.3.3, Table 3.6 and its packed bytes:
+        // https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/pdfreference1.6.pdf
+        let reference = Stream::new(
+            dictionary! { "Filter" => "LZWDecode" },
+            vec![0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01],
+        );
+        assert_eq!(stream_bytes(&reference, 10).unwrap(), b"-----A---B");
+        // Parameter-free image wrapper decoding must not guess EarlyChange.
+        assert!(decode_filter(b"LZW", &reference.content, 10).is_err());
+
+        let repeated = Stream::new(
+            dictionary! { "Filter" => "LZW" },
+            pack_lzw_codes([(256, 9), (65, 9), (258, 9), (259, 9), (257, 9)]),
+        );
+        assert_eq!(stream_bytes(&repeated, 6).unwrap(), b"AAAAAA");
+        assert!(stream_bytes(&repeated, 5).unwrap_err().contains("byte limit"));
+        let empty = Stream::new(
+            dictionary! { "Filter" => "LZW" },
+            pack_lzw_codes([(256, 9), (257, 9)]),
+        );
+        assert!(stream_bytes(&empty, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lzw_width_transitions_and_clear_match_the_independent_decoder() {
+        // With literal-only input, these are the counts of 9-, 9/10-, and
+        // 9/10/11-bit data codes before the next wider code. The oracle below
+        // is lopdf/weezl, independent of our bounded dictionary implementation.
+        for (early_change, boundaries) in [
+            (None, [254, 766, 1790]),
+            (Some(0), [255, 767, 1791]),
+            (Some(1), [254, 766, 1790]),
+        ] {
+            let mut codes = vec![(256, 9)];
+            let mut expected = Vec::new();
+            for i in 0..3839 {
+                let width = if i < boundaries[0] {
+                    9
+                } else if i < boundaries[1] {
+                    10
+                } else if i < boundaries[2] {
+                    11
+                } else {
+                    12
+                };
+                let byte = (i % 251) as u8;
+                codes.push((u16::from(byte), width));
+                expected.push(byte);
+            }
+            // A full table resets at the current width, without byte alignment.
+            codes.extend([(256, 12), (90, 9), (258, 9), (257, 9)]);
+            expected.extend_from_slice(b"ZZZ");
+            let encoded = pack_lzw_codes(codes);
+            let params = early_change.map_or_else(Dictionary::new, |n| {
+                dictionary! { "EarlyChange" => n }
+            });
+            let oracle = Stream::new(
+                dictionary! { "Filter" => "LZWDecode", "DecodeParms" => params.clone() },
+                encoded.clone(),
+            );
+            assert_eq!(oracle.decompressed_content().unwrap(), expected);
+            assert_eq!(stream_bytes(&oracle, 8192).unwrap(), expected);
+
+            let hex = encoded
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                + ">";
+            let chained = Stream::new(
+                dictionary! {
+                    "Filter" => vec![Object::Name(b"AHx".to_vec()), Object::Name(b"LZW".to_vec())],
+                    "DecodeParms" => vec![Object::Null, params.into()],
+                },
+                hex.into_bytes(),
+            );
+            assert_eq!(stream_bytes(&chained, 8192).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn lzw_refuses_bad_codes_parameters_and_missing_end_markers() {
+        for codes in [
+            vec![(256, 9), (258, 9), (257, 9)],
+            vec![(256, 9), (65, 9), (300, 9), (257, 9)],
+            vec![(256, 9), (65, 9), (258, 9), (256, 9), (258, 9)],
+            vec![(256, 9), (65, 9)],
+            Vec::new(),
+        ] {
+            let stream = Stream::new(
+                dictionary! { "Filter" => "LZWDecode" },
+                pack_lzw_codes(codes),
+            );
+            assert!(stream_bytes(&stream, 1024).is_err());
+        }
+        for parameter in [Object::Integer(-1), Object::Integer(2), Object::Real(1.)] {
+            let stream = Stream::new(
+                dictionary! { "Filter" => "LZWDecode", "DecodeParms" => dictionary! { "EarlyChange" => parameter } },
+                pack_lzw_codes([(256, 9), (257, 9)]),
+            );
+            assert!(stream_bytes(&stream, 1024).is_err());
+        }
+    }
+
+    #[test]
+    fn run_length_decodes_extreme_run_lengths_and_literal_end_bytes() {
+        let mut encoded = vec![127];
+        encoded.extend(0..128);
+        encoded.extend([129, b'x', 255, b'y', 0, 128, 128]);
+        let mut expected: Vec<u8> = (0..128).collect();
+        expected.extend([b'x'; 128]);
+        expected.extend([b'y', b'y', 128]);
+        let stream = Stream::new(dictionary! { "Filter" => "RunLengthDecode" }, encoded);
+        assert_eq!(stream_bytes(&stream, expected.len()).unwrap(), expected);
+        assert_eq!(
+            decode_filter(b"RL", &stream.content, expected.len()).unwrap(),
+            expected
+        );
+        assert!(stream_bytes(&stream, expected.len() - 1).is_err());
+        let empty = Stream::new(dictionary! { "Filter" => "RL" }, vec![128]);
+        assert!(stream_bytes(&empty, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn run_length_refuses_truncation_and_limits_intermediate_expansion() {
+        for bytes in [vec![], vec![0], vec![2, b'a', b'b'], vec![129], vec![0, b'a']] {
+            let stream = Stream::new(dictionary! { "Filter" => "RL" }, bytes);
+            assert!(stream_bytes(&stream, 1024).is_err());
+        }
+        let repeated = Stream::new(dictionary! { "Filter" => "RL" }, vec![129, b'x', 128]);
+        assert!(stream_bytes(&repeated, 1).unwrap_err().contains("byte limit"));
+        let chain = Stream::new(
+            dictionary! {
+                "Filter" => vec![Object::Name(b"RunLengthDecode".to_vec()), Object::Name(b"ASCIIHexDecode".to_vec())]
+            },
+            run_length_literals(b"6162>"),
+        );
+        assert_eq!(stream_bytes(&chain, 5).unwrap(), b"ab");
+        assert!(stream_bytes(&chain, 2).unwrap_err().contains("byte limit"));
+    }
+
+    #[test]
+    fn compressed_page_form_and_unicode_map_extract_text_without_a_model() {
+        let mut doc = Document::new();
+        let cmap = doc.add_object(Stream::new(
+            dictionary! { "Filter" => "RunLengthDecode" },
+            run_length_literals(
+                b"begincmap 1 begincodespacerange <00> <ff> endcodespacerange \
+                  1 beginbfchar <01> <03a9> endbfchar endcmap",
+            ),
+        ));
+        let mut text_font = font("WinAnsiEncoding");
+        text_font.set("ToUnicode", cmap);
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form", "Filter" => "RL",
+                "Resources" => dictionary! { "Font" => dictionary! { "F" => text_font } },
+            },
+            run_length_literals(b"BT /F 12 Tf <01> Tj ET"),
+        ));
+        let mut codes = vec![(256, 9)];
+        codes.extend(b"/Stamp Do".iter().map(|&b| (u16::from(b), 9)));
+        codes.push((257, 9));
+        let body = doc.add_object(Stream::new(
+            dictionary! { "Filter" => "LZWDecode" },
+            pack_lzw_codes(codes),
+        ));
+        let page = doc.add_object(dictionary! {
+            "Contents" => body, "Resources" => dictionary! { "XObject" => dictionary! { "Stamp" => form } }
+        });
+        assert_eq!(extract(&doc, page).unwrap(), "Ω");
     }
 
     #[test]
