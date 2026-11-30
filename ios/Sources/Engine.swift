@@ -465,6 +465,24 @@ final class PdfDocument: @unchecked Sendable {
         try await Task.detached(priority: .userInitiated) { try self.renderPage(page) }.value
     }
 
+    /// Extract on a worker while serializing all native access to this parse.
+    func embeddedText(on page: Int) async throws -> String {
+        guard page > 0, let number = UInt32(exactly: page) else {
+            throw EngineError(kind: .usage, message: "Invalid PDF page number.")
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            try self.withHandle { handle in
+                var bytes: UnsafeMutablePointer<UInt8>?
+                var count = 0
+                let code = focr_pdf_extract_text(handle, number, &bytes, &count)
+                guard code == 0 else { throw EngineError.fromNative(code: code) }
+                guard let bytes else { return "" }
+                defer { focr_bytes_free(bytes, count) }
+                return String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)
+            }
+        }.value
+    }
+
     /// Returns nil if the bytes are not a PDF this build can parse.
     init?(data: Data) {
         let opened = data.withUnsafeBytes { raw -> OpaquePointer? in

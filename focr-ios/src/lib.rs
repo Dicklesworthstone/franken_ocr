@@ -1033,6 +1033,53 @@ pub unsafe extern "C" fn focr_pdf_page_count(pdf: *const FocrPdf) -> u32 {
     })
 }
 
+/// Read the embedded Unicode text of a 1-based PDF page without loading a model.
+///
+/// # Safety
+/// `pdf` must be NULL or a live handle from [`focr_pdf_open`]. Each output
+/// pointer must be NULL or aligned and writable, and the two slots must not
+/// overlap. Release a nonempty result with [`focr_bytes_free`] and its length.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn focr_pdf_extract_text(
+    pdf: *const FocrPdf,
+    page: u32,
+    out_text: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    guarded(EXIT_GENERIC, || {
+        clear_error();
+        // SAFETY: the caller supplies writable output slots or NULL.
+        let has_text = unsafe { ptr_island::write_out(out_text, std::ptr::null_mut()) };
+        let has_len = unsafe { ptr_island::write_out(out_len, 0) };
+        if !has_text || !has_len || pdf.is_null() {
+            set_error("focr_pdf_extract_text: missing PDF handle or output slot");
+            return EXIT_USAGE;
+        }
+        // SAFETY: the caller supplies a live handle, checked non-NULL above.
+        let pdf = unsafe { &*pdf };
+        let Some(index) = page.checked_sub(1) else {
+            set_error("focr_pdf_extract_text: PDF pages are 1-based");
+            return EXIT_USAGE;
+        };
+        let text = match pdf.pages.extract_text(index as usize) {
+            Ok(text) => text,
+            Err(err) => return fail("focr_pdf_extract_text", &err),
+        };
+        if !text.is_empty() {
+            let bytes = text.into_bytes().into_boxed_slice();
+            let len = bytes.len();
+            // SAFETY: both slots were validated above, and ownership of the
+            // boxed slice transfers to the caller together with its length.
+            unsafe {
+                out_text.write(Box::into_raw(bytes).cast::<u8>());
+                out_len.write(len);
+            }
+        }
+        0
+    })
+}
+
 /// See `focr_ios.h`.
 ///
 /// # Safety
@@ -1426,6 +1473,38 @@ mod tests {
             focr_figure_result_free(std::ptr::null_mut());
             focr_string_free(std::ptr::null_mut());
             focr_bytes_free(std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[test]
+    fn pdf_text_abi_returns_unicode_empty_pages_and_range_errors_without_a_model() {
+        let fixture = include_bytes!("../tests/fixtures/embedded-text.pdf");
+        // SAFETY: the immutable fixture lives through open, the handle stays
+        // live until close, and each returned buffer is freed with its length.
+        unsafe {
+            let pdf = focr_pdf_open(fixture.as_ptr(), fixture.len());
+            assert!(!pdf.is_null());
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0;
+            assert_eq!(focr_pdf_extract_text(pdf, 1, &mut ptr, &mut len), 0);
+            assert!(!ptr.is_null());
+            assert_eq!(std::slice::from_raw_parts(ptr, len), "Café".as_bytes());
+            focr_bytes_free(ptr, len);
+            assert_eq!(focr_pdf_extract_text(pdf, 2, &mut ptr, &mut len), 0);
+            assert!(ptr.is_null());
+            assert_eq!(len, 0);
+            assert_ne!(focr_pdf_extract_text(pdf, 3, &mut ptr, &mut len), 0);
+            assert!(ptr.is_null());
+            assert_eq!(len, 0);
+            assert_eq!(
+                focr_pdf_extract_text(pdf, 0, &mut ptr, &mut len),
+                EXIT_USAGE
+            );
+            assert_eq!(
+                focr_pdf_extract_text(pdf, 1, std::ptr::null_mut(), &mut len),
+                EXIT_USAGE
+            );
+            focr_pdf_close(pdf);
         }
     }
 

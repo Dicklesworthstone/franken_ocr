@@ -181,6 +181,13 @@ void focr_pdf_close(FocrPdf *pdf);
 // Number of pages. Returns 0 for a NULL handle.
 uint32_t focr_pdf_page_count(const FocrPdf *pdf);
 
+// Read the page's embedded text without a model or rasterization. Pages are
+// 1-based. On success, release the UTF-8 buffer with focr_bytes_free using
+// exactly *out_len (text can contain NUL). A page without text succeeds with
+// NULL and zero bytes. On error valid output slots are left empty.
+int32_t focr_pdf_extract_text(const FocrPdf *pdf, uint32_t page,
+                              uint8_t **out_text, size_t *out_len);
+
 // Rasterize one 1-based page to PNG bytes (caller frees with focr_bytes_free).
 // Pages whose codec has no pure-Rust decoder (JPEG 2000, JBIG2) and born-digital
 // vector pages fail with a message naming exactly what was unsupported, rather
