@@ -1686,6 +1686,24 @@ impl FigureWriter {
         Ok(md)
     }
 
+    /// Re-fetch only figure-bearing pages, after the retryable OCR pass.
+    /// The raster and its crops drop before another page is fetched.
+    fn write_refs(
+        &mut self,
+        source: &PageSource,
+        page: usize,
+        half: Option<Half>,
+        markdown: &mut String,
+        figures: &[native_engine::postprocess::FigureRef],
+    ) -> FocrResult<()> {
+        if !figures.is_empty() {
+            let raster = source.fetch(page, half)?;
+            let crops = native_engine::crop_figure_refs(figures, &raster);
+            *markdown = self.process_page(page, half, markdown, crops)?;
+        }
+        Ok(())
+    }
+
     fn into_written(self) -> Vec<WrittenFigure> {
         self.written
     }
@@ -2064,15 +2082,6 @@ fn run_ocr_inner(
                 .into(),
         ));
     }
-    if request.split_spreads && figure_plan.is_some() && !paged_document {
-        return Err(FocrError::Usage(
-            "--split-spreads does not compose with --extract-figures yet (figure \
-             naming is per source page; splitting would collide the indices) — \
-             run the passes separately, or with --model unlimited-ocr-2 add \
-             --multi-page"
-                .into(),
-        ));
-    }
     if request.page_window.is_some() && !request.multi_page {
         return Err(FocrError::Usage(
             "--page-window splits a document read as one: pass --multi-page".into(),
@@ -2150,8 +2159,8 @@ fn run_ocr_inner(
             document_outcome = outcome;
             (Recognition::Document(document), figs)
         }
-        (Some(plan), Some(source)) => {
-            let (pages, figs) = recognize_document_pages_with_figures(
+        (plan, Some(source)) => {
+            let (pages, figs) = recognize_document_pages(
                 &engine,
                 &request,
                 source,
@@ -2160,7 +2169,7 @@ fn run_ocr_inner(
                     show_progress,
                     paged_model,
                 },
-                plan,
+                plan.as_ref(),
             )?;
             (Recognition::Document(pages), figs)
         }
@@ -2174,19 +2183,6 @@ fn run_ocr_inner(
             doc.markdown = writer.process_page(1, None, &doc.markdown, raw)?;
             (Recognition::Single(doc), writer.into_written())
         }
-        (None, Some(source)) => (
-            Recognition::Document(recognize_document_pages(
-                &engine,
-                &request,
-                source,
-                DocumentRun {
-                    robot_mode,
-                    show_progress,
-                    paged_model,
-                },
-            )?),
-            Vec::new(),
-        ),
         (None, None) => {
             // Tall-capture routing (GH #15): a single pass over an
             // extreme-aspect image squashes glyphs below legibility and
@@ -3318,10 +3314,14 @@ fn write_page_figures(
     }
     let rasters = open_page_source(request)?;
     let mut writer = plan.writer();
-    for page in pages.iter_mut().filter(|p| !p.figures.is_empty()) {
-        let raster = rasters.fetch(page.source_page, page.half)?;
-        let crops = native_engine::crop_figure_refs(&page.figures, &raster);
-        page.text = writer.process_page(page.source_page, page.half, &page.text, crops)?;
+    for page in pages {
+        writer.write_refs(
+            &rasters,
+            page.source_page,
+            page.half,
+            &mut page.text,
+            &page.figures,
+        )?;
     }
     Ok(writer.into_written())
 }
@@ -3357,127 +3357,80 @@ fn recognize_document_pages(
     request: &OcrRequest,
     source: PageSource,
     run: DocumentRun,
-) -> FocrResult<DocumentRecognition> {
-    let DocumentRun {
-        robot_mode,
-        show_progress,
-        ..
-    } = run;
-    let opened = std::cell::Cell::new(Some(source));
-    let noun = page_noun(request);
-    recognize_with_autodownload(request, robot_mode, |model| {
-        let mut source = attempt_source(&opened, request)?;
-        let page_count = source.source_len();
-        // Per-page progress bar (GH #2): stderr-only, never in robot/--json
-        // mode, self-disabled off-TTY (see `progress`). Built per ATTEMPT so a
-        // ModelNotFound retires it without waiting; the autodownload wrapper
-        // synchronizes the terminal line before its first-run prompt renders.
-        let bar = progress::Progress::new("ocr", source.len(), show_progress);
-        let read = source.read_pages_with_results(
-            |image| match model {
-                Some(m) => engine.recognize_dynamic_with_layout_model(m, image),
-                None => engine.recognize_dynamic_with_layout(image),
-            },
-            &mut page_progress(run, &bar, noun, page_count),
-            |step, doc| {
-                if robot_mode {
-                    emit(&decoded_source_page(step, &doc.raw));
-                }
-            },
-        )?;
-        bar.finish();
-        Ok(DocumentRecognition {
-            markdown: read.markdown(),
-            raw: read.raw(),
-            pages: DocumentPageList::Layouts(
-                read.pages
-                    .into_iter()
-                    .map(|page| DocumentPageLayout {
-                        page: page.source_page,
-                        half: page.half.map(Half::as_str),
-                        raw: page.value.raw,
-                        layout: page.value.layout,
-                    })
-                    .collect(),
-            ),
-        })
-    })
-}
-
-/// [`recognize_document_pages`] + figure extraction — the `--extract-figures`
-/// document path. Same per-page resilience and whole-run abort rules, but each
-/// page is recognized WITH its figure crops. The recognition pass is retryable
-/// (first-run model download), so it does NO file I/O — it only collects each
-/// decodable page's number, doc, and crops; the figures are written ONCE
-/// afterward and every page's markdown references are rewritten to the saved
-/// files (page-namespaced so per-page `images/0.jpg` tokens never collide
-/// across pages).
-fn recognize_document_pages_with_figures(
-    engine: &OcrEngine,
-    request: &OcrRequest,
-    source: PageSource,
-    run: DocumentRun,
-    plan: &FigurePlan,
+    figures: Option<&FigurePlan>,
 ) -> FocrResult<(DocumentRecognition, Vec<WrittenFigure>)> {
-    let DocumentRun {
-        robot_mode,
-        show_progress,
-        ..
-    } = run;
     let opened = std::cell::Cell::new(Some(source));
     let noun = page_noun(request);
-    let read = recognize_with_autodownload(request, robot_mode, |model| {
+    let (source, read) = recognize_with_autodownload(request, run.robot_mode, |model| {
         let mut source = attempt_source(&opened, request)?;
         let page_count = source.source_len();
-        // Same per-page progress bar as `recognize_document_pages` (GH #2):
-        // stderr-only, disabled in robot mode and off-TTY, per-attempt lifetime.
-        // `--split-spreads` is refused with figures, so every item is a page.
-        let bar = progress::Progress::new("ocr", source.len(), show_progress);
+        let bar = progress::Progress::new("ocr", source.len(), run.show_progress);
         let read = source.read_pages_with_results(
-            |image| match model {
-                Some(m) => engine.recognize_dynamic_with_figures_model(m, image),
-                None => engine.recognize_dynamic_with_figures(image),
+            |image| {
+                let size = (image.width(), image.height());
+                let doc = match model {
+                    Some(m) => engine.recognize_dynamic_with_layout_model(m, image),
+                    None => engine.recognize_dynamic_with_layout(image),
+                }?;
+                Ok((doc, size))
             },
             &mut page_progress(run, &bar, noun, page_count),
             |step, (doc, _)| {
-                if robot_mode {
+                if run.robot_mode {
                     emit(&decoded_source_page(step, &doc.raw));
                 }
             },
         )?;
         bar.finish();
-        Ok(read)
+        Ok((source, read))
     })?;
 
-    // Write pass — runs ONCE: write each page's figures and rewrite its markdown,
-    // then concatenate exactly as `recognize_document_pages` does (trim_end +
-    // blank-line join).
-    let mut writer = plan.writer();
-    let mut document = String::new();
-    let mut raws: Vec<String> = Vec::new();
-    let mut page_layouts: Vec<DocumentPageLayout> = Vec::new();
-    for (i, page) in read.pages.into_iter().enumerate() {
-        let (doc, figs) = page.value;
-        let md = writer.process_page(page.source_page, None, &doc.markdown, figs)?;
-        if i > 0 {
-            document.push_str("\n\n");
+    assemble_independent_pages(&source, read, figures)
+}
+
+fn assemble_independent_pages(
+    source: &PageSource,
+    read: crate::page_source::PagesRead<(native_engine::RecognizedDocument, (u32, u32))>,
+    figures: Option<&FigurePlan>,
+) -> FocrResult<(DocumentRecognition, Vec<WrittenFigure>)> {
+    // Keep only the decode and its source dimensions through the retryable
+    // pass. Re-fetch and crop one figure-bearing page at a time afterwards.
+    let mut writer = figures.map(FigurePlan::writer);
+    let mut markdown = String::new();
+    let mut raw = String::new();
+    let mut pages = Vec::with_capacity(read.pages.len());
+    for page in read.pages {
+        let (mut doc, (w, h)) = page.value;
+        if let Some(writer) = &mut writer {
+            let refs = native_engine::postprocess::figure_refs(&doc.raw, w, h, "");
+            writer.write_refs(
+                source,
+                page.source_page,
+                page.half,
+                &mut doc.markdown,
+                &refs,
+            )?;
         }
-        document.push_str(md.trim_end());
-        raws.push(doc.raw.clone());
-        page_layouts.push(DocumentPageLayout {
+        if !pages.is_empty() {
+            markdown.push_str("\n\n");
+            raw.push_str("\n\n");
+        }
+        markdown.push_str(doc.markdown.trim_end());
+        raw.push_str(&doc.raw);
+        pages.push(DocumentPageLayout {
             page: page.source_page,
-            half: None,
+            half: page.half.map(Half::as_str),
             raw: doc.raw,
             layout: doc.layout,
         });
     }
     Ok((
         DocumentRecognition {
-            markdown: document,
-            raw: raws.join("\n\n"),
-            pages: DocumentPageList::Layouts(page_layouts),
+            markdown,
+            raw,
+            pages: DocumentPageList::Layouts(pages),
         },
-        writer.into_written(),
+        writer.map(FigureWriter::into_written).unwrap_or_default(),
     ))
 }
 
@@ -6394,6 +6347,63 @@ mod tests {
         }
         assert_eq!(pages[3].text, "before\n![](images/page_3_0.jpg)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_figure_pages_keep_distinct_spread_crops_and_layouts() {
+        let synth = crate::page_source::tests::synth_page;
+        let spread = synth(800, 500, &[(50, 350), (450, 750)]);
+        let mut source = PageSource::rasters(vec![spread])
+            .expect("source")
+            .split_spreads(true);
+        let mut expected = Vec::new();
+        let read = source
+            .read_pages(
+                |raster| {
+                    let (w, h) = (raster.width(), raster.height());
+                    expected.push(raster.to_luma8());
+                    let raw = "<|ref|>image<|/ref|><|det|>[[0, 0, 999, 999]]<|/det|>";
+                    let doc = native_engine::RecognizedDocument {
+                        markdown: native_engine::postprocess::finalize(raw, w, h)?,
+                        raw: raw.into(),
+                        layout: native_engine::postprocess::parse_layout(raw, w, h),
+                    };
+                    Ok((doc, (w, h)))
+                },
+                &mut |_| {},
+            )
+            .expect("read spread");
+        let dir =
+            std::env::temp_dir().join(format!("focr_independent_figs_{}", std::process::id()));
+        let plan = FigurePlan {
+            dir: dir.clone(),
+            ref_prefix: "figs/".to_string(),
+        };
+        let (doc, figures) = assemble_independent_pages(&source, read, Some(&plan)).expect("write");
+        assert_eq!(figures.len(), 2);
+        let DocumentPageList::Layouts(pages) = doc.pages else {
+            panic!("expected independent page layouts");
+        };
+        for (((figure, page), pixels), half) in figures
+            .iter()
+            .zip(pages)
+            .zip(expected)
+            .zip([Half::Left, Half::Right])
+        {
+            assert_eq!(page.page, 1);
+            assert_eq!(page.half, Some(half.as_str()));
+            assert_eq!(figure.half, Some(half));
+            let name = format!("page1{}_figure_1.png", half.initial());
+            assert_eq!(figure.path, format!("figs/{name}"));
+            assert!(doc.markdown.contains(&format!("![figure 1](figs/{name})")));
+            assert_eq!(
+                image::open(dir.join(name))
+                    .expect("lossless crop")
+                    .to_luma8(),
+                pixels
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// U2-D0: a first-run download re-runs the recognition attempt, and the

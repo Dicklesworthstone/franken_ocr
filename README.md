@@ -482,8 +482,11 @@ source image and saved into a subfolder (default `<output-stem>_figures/`, or se
 JSON gains a `figures` array of `{label, page, bbox, path}`. Each figure's format is
 chosen by content: JPG (quality 85) for photographic regions, lossless PNG for
 line-art / charts / screenshots. Requires `-o` (or `--figures-dir` for a stdout run).
-PDFs name figures per page (`page{N}_figure_{M}`); an Unlimited-OCR-2 document
-with `--split-spreads` names a half's figures `page{N}l_…` / `page{N}r_…`.
+PDFs and page directories name figures by source page (`page{N}_figure_{M}`).
+Page-by-page OCR and Unlimited-OCR-2 cross-page parsing both support
+`--split-spreads --extract-figures`. Each half has its own filenames
+(`page{N}l_…` and `page{N}r_…`) and a `half` field in JSON. Only pages with
+grounded figures are rasterized again for extraction, one at a time.
 
 **Directory input.** `focr ocr ./scans/` reads a directory of page images
 (`.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.webp`, `.bmp`, `.gif`, `.pnm` and
