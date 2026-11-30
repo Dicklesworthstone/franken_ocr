@@ -282,7 +282,7 @@ pub fn safetensors_to_focrq_calibrated(
     calib: Option<&CalibStats>,
 ) -> FocrResult<Vec<u8>> {
     if quant == ConvertQuant::Int4 {
-        return wasm_int4_to_focrq(weights, arch_target, source_sha256, arch, calib);
+        return Ok(prepare_wasm_int4(weights, arch_target, source_sha256, arch, calib)?.build());
     }
     let mut conversion = Int8Conversion::new(arch, arch_target);
     conversion.add_shard(weights)?;
@@ -409,6 +409,14 @@ impl<'a> Int8Conversion<'a> {
         source_sha256: [u8; 32],
         provenance: Option<String>,
     ) -> FocrResult<Vec<u8>> {
+        Ok(self.finish_builder(source_sha256, provenance)?.build())
+    }
+
+    pub(crate) fn finish_builder(
+        self,
+        source_sha256: [u8; 32],
+        provenance: Option<String>,
+    ) -> FocrResult<FocrqBuilder> {
         if let Some(evidence) = &self.tie_check {
             verify_lm_head_tie(evidence, self.arch)?;
         }
@@ -416,7 +424,7 @@ impl<'a> Int8Conversion<'a> {
         if let Some(provenance) = provenance {
             builder = builder.with_provenance_json(provenance);
         }
-        Ok(builder.build())
+        Ok(builder)
     }
 }
 
@@ -496,13 +504,13 @@ fn parse_group_override(raw: Option<&str>) -> Option<usize> {
 /// census) and the artifact targets the browser, so only the generic
 /// `arch_target` (0) is accepted — offline SMMLA/VNNI/AMX prepacking is a
 /// native-host concern the wasm runtime never consumes.
-fn wasm_int4_to_focrq(
+pub(crate) fn prepare_wasm_int4(
     weights: &Weights,
     arch_target: u8,
     source_sha256: [u8; 32],
     arch: &dyn ModelArch,
     calib: Option<&CalibStats>,
-) -> FocrResult<Vec<u8>> {
+) -> FocrResult<FocrqBuilder> {
     ensure_int4_recipe(arch)?;
     if arch_target != 0 {
         return Err(FocrError::Usage(format!(
@@ -554,7 +562,7 @@ fn wasm_int4_to_focrq(
             }
         }
     }
-    Ok(builder.build())
+    Ok(builder)
 }
 
 // ── Stage C: the AWQ channel-scale fold (bd-50wo) ───────────────────────────

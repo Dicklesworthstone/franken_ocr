@@ -4068,6 +4068,42 @@ fn run_batch_images(
     }
 }
 
+/// Publish only a completely written artifact. Named pipes, devices and
+/// symbolic links retain their ordinary write-through semantics.
+fn write_conversion_output<T>(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use std::fs::{self, File};
+    let permissions = match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return write(&mut File::create(path)?),
+        Ok(meta) => {
+            // Honor the caller's write access even when the directory would
+            // permit replacing a read-only destination.
+            File::options().write(true).open(path)?;
+            Some(meta.permissions())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let staging = path.with_file_name(format!(".focr-convert-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = File::create_new(&staging)?;
+    let result = (|| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        let receipt = write(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staging, path)?;
+        Ok(receipt)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staging);
+    }
+    result
+}
+
 /// Offline weight transform: raw bf16 safetensors → a self-contained `.focrq`
 /// (plan §5). `--quant int8` is the validated conservative recipe (decoder
 /// FFN/expert GEMMs int8; attention q/k/v/o, `lm_head`, vision, projector,
@@ -4168,7 +4204,7 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
     let omit_lm_head = arch.tie_word_embeddings();
     let mut int8 = (convert_quant == quant::convert::ConvertQuant::Int8)
         .then(|| quant::convert::Int8Conversion::new(arch, args.arch.packing_byte()));
-    let mut int4_blob = None;
+    let mut int4_builder = None;
     let mut digests = Vec::with_capacity(shard_count);
     let mut tensor_count = 0usize;
     // `tensors_quantized` counts every LOSSY record the artifact will carry:
@@ -4221,9 +4257,8 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
             Some(conversion) => conversion.add_shard(&weights)?,
             // int4 is single-shard (checked above), so this shard is the source.
             None => {
-                int4_blob = Some(quant::convert::safetensors_to_focrq_calibrated(
+                int4_builder = Some(quant::convert::prepare_wasm_int4(
                     &weights,
-                    convert_quant,
                     args.arch.packing_byte(),
                     digest.sha256,
                     arch,
@@ -4236,12 +4271,12 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
     let source_sha256 = native_engine::shards::source_sha256(&digests);
     let input_bytes: u64 = digests.iter().map(|digest| digest.size).sum();
     let quantized = quantized_int8 + quantized_int4;
-    let blob = match (int8, int4_blob) {
-        (Some(conversion), _) => conversion.finish(
+    let builder = match (int8, int4_builder) {
+        (Some(conversion), _) => conversion.finish_builder(
             source_sha256,
             native_engine::shards::provenance_json(&digests),
         )?,
-        (None, Some(blob)) => blob,
+        (None, Some(builder)) => builder,
         (None, None) => {
             return Err(FocrError::Other(anyhow::anyhow!(
                 "convert produced no artifact for {}",
@@ -4249,14 +4284,11 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
             )));
         }
     };
-    let output_bytes = blob.len();
-    let output_sha256 = hex_encode32(&quant::convert::sha256_of_bytes(&blob));
-    std::fs::write(&args.output, &blob).map_err(|e| {
-        FocrError::Other(anyhow::anyhow!(
-            "writing .focrq to {}: {e}",
-            args.output.display()
-        ))
-    })?;
+    let (output_bytes, digest) =
+        write_conversion_output(&args.output, |file| builder.write_hashed_to(file)).map_err(
+            |e| FocrError::Other(anyhow::anyhow!("writing .focrq to {}: {e}", args.output.display())),
+        )?;
+    let output_sha256 = hex_encode32(&digest);
 
     let sha_hex = hex_encode32(&source_sha256);
     let quant_recipe = quant::convert::stamped_quant_recipe(arch, convert_quant);
@@ -7400,6 +7432,27 @@ mod tests {
         )
         .expect("write index");
         dir
+    }
+
+    #[test]
+    fn interrupted_conversion_preserves_the_existing_artifact() {
+        use std::io::{Error, Write};
+        let dir = std::env::temp_dir().join(format!("focr-convert-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let output = dir.join("model.focrq");
+        std::fs::write(&output, b"previous model").unwrap();
+        let failure = write_conversion_output(&output, |file| {
+            file.write_all(b"partial header")?;
+            Err::<(), _>(Error::other("simulated disk failure"))
+        });
+        assert!(failure.is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous model");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        write_conversion_output(&output, |file| file.write_all(b"new model")).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"new model");
+        std::fs::remove_file(output).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     fn convert_args(input: &Path, output: &Path, quant: QuantTarget) -> ConvertArgs {

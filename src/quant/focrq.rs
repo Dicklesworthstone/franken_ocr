@@ -47,6 +47,7 @@
 //! `validate_directory` requires).
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::Path;
 
 use crate::FOCR_MODEL_LICENSE_NOTICE;
@@ -163,6 +164,20 @@ impl PendingTensor {
             .iter()
             .copied()
             .fold(1usize, usize::saturating_mul)
+    }
+}
+
+/// The prefix owns the header. The payload borrows the staged tensors and
+/// static zero padding, so writing a file needs no output-sized allocation.
+struct EncodedFocrq<'a> {
+    prefix: Vec<u8>,
+    payload: Vec<&'a [u8]>,
+    len: usize,
+}
+
+impl EncodedFocrq<'_> {
+    fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(self.prefix.as_slice()).chain(self.payload.iter().copied())
     }
 }
 
@@ -485,55 +500,37 @@ impl FocrqBuilder {
     /// + payload), byte-exactly readable by the committed reader.
     #[must_use]
     pub fn build(&self) -> Vec<u8> {
-        // ── Pass 1: lay out the payload, recording each tensor's payload-relative
-        // data/scale offsets. ──
-        let mut payload: Vec<u8> = Vec::new();
-        let mut records: Vec<(String, TensorLayout)> = Vec::with_capacity(self.tensors.len());
-
-        for (name, t) in &self.tensors {
-            self.maybe_align(&mut payload);
-            let byte_offset = payload.len();
-            payload.extend_from_slice(&t.data);
-            let byte_len = t.data.len();
-
-            let (scales_offset, scales_len) = if t.dtype.is_quantized() {
-                self.maybe_align(&mut payload);
-                let so = payload.len();
-                payload.extend_from_slice(&t.scales);
-                (so, t.scales.len())
-            } else {
-                (0usize, 0usize)
-            };
-
-            records.push((
-                name.clone(),
-                TensorLayout {
-                    dtype: t.dtype,
-                    shape: t.shape.clone(),
-                    byte_offset,
-                    byte_len,
-                    scales_offset,
-                    scales_len,
-                    group_size: t.group_size,
-                    tier: t.tier,
-                },
-            ));
+        let encoded = self.encoded();
+        let mut blob = Vec::with_capacity(encoded.len);
+        for chunk in encoded.chunks() {
+            blob.extend_from_slice(chunk);
         }
-
-        // ── Pass 2: build the canonical header JSON. ──
-        let header = self.build_header_json(&records);
-        let header_bytes = header.into_bytes();
-
-        // ── Pass 3: assemble preamble + header + payload. ──
-        let mut blob = Vec::with_capacity(51 + header_bytes.len() + payload.len());
-        blob.extend_from_slice(FOCRQ_MAGIC);
-        blob.extend_from_slice(&FOCRQ_FORMAT_VERSION.to_le_bytes());
-        blob.push(self.arch_target);
-        blob.extend_from_slice(&self.source_sha256);
-        blob.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-        blob.extend_from_slice(&header_bytes);
-        blob.extend_from_slice(&payload);
         blob
+    }
+
+    /// Write the artifact directly from its staged tensor slices.
+    ///
+    /// # Errors
+    /// Returns the first write error from the sink.
+    pub fn write_to(&self, mut writer: impl Write) -> io::Result<usize> {
+        let encoded = self.encoded();
+        for chunk in encoded.chunks() {
+            writer.write_all(chunk)?;
+        }
+        Ok(encoded.len)
+    }
+
+    /// Return the receipt for the same bytes written, in one pass over the tensors.
+    #[cfg(feature = "native")]
+    pub(crate) fn write_hashed_to(&self, mut writer: impl Write) -> io::Result<(usize, [u8; 32])> {
+        use sha2::{Digest, Sha256};
+        let encoded = self.encoded();
+        let mut hasher = Sha256::new();
+        for chunk in encoded.chunks() {
+            writer.write_all(chunk)?;
+            hasher.update(chunk);
+        }
+        Ok((encoded.len, hasher.finalize().into()))
     }
 
     /// Serialize and write the `.focrq` blob to `path`.
@@ -541,21 +538,66 @@ impl FocrqBuilder {
     /// # Errors
     /// [`FocrError::Other`] if the file write fails.
     pub fn write(&self, path: &Path) -> FocrResult<()> {
-        let blob = self.build();
-        std::fs::write(path, &blob).map_err(|e| {
-            FocrError::Other(anyhow::anyhow!("writing .focrq to {}: {e}", path.display()))
-        })
+        std::fs::File::create(path)
+            .and_then(|file| self.write_to(file))
+            .map(|_| ())
+            .map_err(|e| {
+                FocrError::Other(anyhow::anyhow!("writing .focrq to {}: {e}", path.display()))
+            })
     }
 
-    /// Pad the payload to the next 64-byte boundary with zeros (no-op unless
-    /// alignment is enabled).
-    fn maybe_align(&self, payload: &mut Vec<u8>) {
-        if !self.align {
-            return;
+    /// Directory offsets and on-disk padding are derived from the same slices.
+    fn encoded<'a>(&'a self) -> EncodedFocrq<'a> {
+        let mut payload = Vec::new();
+        let mut payload_len = 0usize;
+        let mut append = |bytes: &'a [u8]| {
+            if self.align {
+                let padding = payload_len.next_multiple_of(ALIGN) - payload_len;
+                if padding != 0 {
+                    payload.push(&[0; ALIGN][..padding]);
+                    payload_len += padding;
+                }
+            }
+            let offset = payload_len;
+            payload.push(bytes);
+            payload_len += bytes.len();
+            offset
+        };
+        let mut records = Vec::with_capacity(self.tensors.len());
+        for (name, tensor) in &self.tensors {
+            let byte_offset = append(&tensor.data);
+            let scales_offset = if tensor.dtype.is_quantized() {
+                append(&tensor.scales)
+            } else {
+                0
+            };
+            records.push((
+                name.clone(),
+                TensorLayout {
+                    dtype: tensor.dtype,
+                    shape: tensor.shape.clone(),
+                    byte_offset,
+                    byte_len: tensor.data.len(),
+                    scales_offset,
+                    scales_len: tensor.scales.len(),
+                    group_size: tensor.group_size,
+                    tier: tensor.tier,
+                },
+            ));
         }
-        let rem = payload.len() % ALIGN;
-        if rem != 0 {
-            payload.resize(payload.len() + (ALIGN - rem), 0);
+
+        let header = self.build_header_json(&records);
+        let mut prefix = Vec::with_capacity(51 + header.len());
+        prefix.extend_from_slice(FOCRQ_MAGIC);
+        prefix.extend_from_slice(&FOCRQ_FORMAT_VERSION.to_le_bytes());
+        prefix.push(self.arch_target);
+        prefix.extend_from_slice(&self.source_sha256);
+        prefix.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        prefix.extend_from_slice(header.as_bytes());
+        EncodedFocrq {
+            len: prefix.len() + payload_len,
+            prefix,
+            payload,
         }
     }
 
@@ -1094,6 +1136,60 @@ mod tests {
         let w = Weights::from_bytes(blob).unwrap();
         assert_eq!(w.mat("a").unwrap().data, vec![1.0, 2.0, 3.0]);
         assert_eq!(w.mat("b").unwrap().data, vec![9.0]);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn streamed_receipt_covers_aligned_weights_and_scales() {
+        use sha2::{Digest, Sha256};
+        for aligned in [false, true] {
+            let mut builder = FocrqBuilder::new().with_alignment(aligned);
+            builder
+                .add_tensor("z", WriteDType::Bf16, vec![1], vec![7, 9])
+                .unwrap();
+            builder
+                .add_quantized(
+                    "m",
+                    WriteDType::QInt8PerChan,
+                    vec![1, 3],
+                    vec![1, 2, 3],
+                    1.0f32.to_le_bytes().to_vec(),
+                    0,
+                    0,
+                )
+                .unwrap();
+            builder
+                .add_quantized(
+                    "b",
+                    WriteDType::QInt4PerGroup,
+                    vec![1, 16],
+                    vec![0x12; 8],
+                    0.5f32.to_le_bytes().to_vec(),
+                    16,
+                    4,
+                )
+                .unwrap();
+
+            let mut bytes = Vec::new();
+            let (size, digest) = builder.write_hashed_to(&mut bytes).unwrap();
+            assert_eq!(size, bytes.len());
+            assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&bytes)));
+            assert_eq!(bytes, builder.build());
+            let header_len = u64::from_le_bytes(bytes[43..51].try_into().unwrap()) as usize;
+            let payload = &bytes[51 + header_len..];
+            let (int4_scales, int8_data, int8_scales, bf16) = if aligned {
+                (64, 128, 192, 256)
+            } else {
+                (8, 12, 15, 19)
+            };
+            let mut expected = vec![0; bf16 + 2];
+            expected[..8].fill(0x12);
+            expected[int4_scales..int4_scales + 4].copy_from_slice(&0.5f32.to_le_bytes());
+            expected[int8_data..int8_data + 3].copy_from_slice(&[1, 2, 3]);
+            expected[int8_scales..int8_scales + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            expected[bf16..].copy_from_slice(&[7, 9]);
+            assert_eq!(payload, expected);
+        }
     }
 
     // ── end-to-end with the quantizers ──────────────────────────────────────
