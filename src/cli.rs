@@ -1296,28 +1296,6 @@ impl Recognition {
         if raw { self.raw() } else { self.markdown() }
     }
 
-    /// The robot `page` events that carry a run's text when its pages did not
-    /// stream: a single image is page 1, and a page-by-page document has one
-    /// per page. A cross-page parse streamed its pages as it read them.
-    fn unstreamed_page_events(&self) -> Vec<serde_json::Value> {
-        match self {
-            Recognition::Single(doc) => vec![robot::page_decoded_event(1, doc.raw.trim())],
-            Recognition::Document(document) => match &document.pages {
-                DocumentPageList::Layouts(pages) => pages
-                    .iter()
-                    .map(|page| {
-                        let mut event = robot::page_decoded_event(page.page, page.raw.trim());
-                        if let Some(half) = page.half {
-                            event["half"] = half.into();
-                        }
-                        event
-                    })
-                    .collect(),
-                DocumentPageList::Read(_) => Vec::new(),
-            },
-        }
-    }
-
     /// The structured JSON form. Always carries `schema_version` + `markdown`; a
     /// single image adds a top-level `layout` array, a document adds a `pages`
     /// array of `{page, layout}` (plus `half` on a split spread's halves). A
@@ -2412,13 +2390,12 @@ fn run_ocr_inner(
                 event["extra_markers"] = counts.extra_markers.into();
             }
             emit(&event);
-        } else if matches!(&partial, Some(FocrError::Partial(p)) if p.finish_reason == "runaway") {
-            // A v1 decode the runaway guard stopped streamed no page, so the
-            // text before the stop goes out as `page` events before the
-            // run_error (bd-gftg).
-            for event in recognition.unstreamed_page_events() {
-                emit(&event);
-            }
+        } else if let Recognition::Single(doc) = &recognition
+            && matches!(&partial, Some(FocrError::Partial(p)) if p.finish_reason == "runaway")
+        {
+            // Documents have already delivered their pages. Preserve the
+            // partial text of a stopped single-image decode as well (bd-gftg).
+            emit(&robot::page_decoded_event(1, doc.raw.trim()));
         }
     } else if let Some(path) = args.output.as_deref() {
         // Result already went to the file; don't also echo it to stdout. Confirm
@@ -2944,6 +2921,16 @@ struct DocumentRun {
     paged_model: Option<&'static str>,
 }
 
+/// An independent page read has an exact source page, even when a selection
+/// omits earlier pages. A spread's two results share that page number.
+fn decoded_source_page(step: PageStep, raw: &str) -> serde_json::Value {
+    let mut event = robot::page_decoded_event(step.source_page, raw.trim());
+    if let Some(half) = step.half {
+        event["half"] = half.as_str().into();
+    }
+    event
+}
+
 /// Surface a skipped page where the caller reads: a robot `page` event with
 /// `status: "skipped"`, else a human stderr line that does not tear `bar`.
 fn report_skipped_page(
@@ -3386,12 +3373,17 @@ fn recognize_document_pages(
         // ModelNotFound retires it without waiting; the autodownload wrapper
         // synchronizes the terminal line before its first-run prompt renders.
         let bar = progress::Progress::new("ocr", source.len(), show_progress);
-        let read = source.read_pages(
+        let read = source.read_pages_with_results(
             |image| match model {
                 Some(m) => engine.recognize_dynamic_with_layout_model(m, image),
                 None => engine.recognize_dynamic_with_layout(image),
             },
             &mut page_progress(run, &bar, noun, page_count),
+            |step, doc| {
+                if robot_mode {
+                    emit(&decoded_source_page(step, &doc.raw));
+                }
+            },
         )?;
         bar.finish();
         Ok(DocumentRecognition {
@@ -3441,12 +3433,17 @@ fn recognize_document_pages_with_figures(
         // stderr-only, disabled in robot mode and off-TTY, per-attempt lifetime.
         // `--split-spreads` is refused with figures, so every item is a page.
         let bar = progress::Progress::new("ocr", source.len(), show_progress);
-        let read = source.read_pages(
+        let read = source.read_pages_with_results(
             |image| match model {
                 Some(m) => engine.recognize_dynamic_with_figures_model(m, image),
                 None => engine.recognize_dynamic_with_figures(image),
             },
             &mut page_progress(run, &bar, noun, page_count),
+            |step, (doc, _)| {
+                if robot_mode {
+                    emit(&decoded_source_page(step, &doc.raw));
+                }
+            },
         )?;
         bar.finish();
         Ok(read)
@@ -6145,51 +6142,66 @@ mod tests {
         assert_eq!(json["pages"][0]["raw"], "page one");
     }
 
-    /// bd-gftg: a run whose pages did not stream hands its text to a robot
-    /// consumer as decoded `page` events: page 1 for an image, one per page
-    /// (with its half) for a page-by-page document, none for a cross-page parse.
+    /// Page events precede the next decode, so a robot gets the successful
+    /// prefix even when a later page cancels the entire document walk.
     #[test]
-    fn unstreamed_pages_become_decoded_page_events() {
-        let single = Recognition::Single(native_engine::RecognizedDocument {
-            markdown: "so far".to_string(),
-            raw: " so far \n".to_string(),
-            layout: vec![],
-        });
-        let events = single.unstreamed_page_events();
-        assert_eq!(events, [robot::page_decoded_event(1, "so far")]);
-        assert_eq!(events[0]["status"], "decoded");
+    fn independent_pages_stream_before_a_later_failure() {
+        use std::cell::RefCell;
 
-        let pages = Recognition::Document(DocumentRecognition {
-            markdown: "md".to_string(),
-            raw: "whole".to_string(),
-            pages: DocumentPageList::Layouts(vec![
-                DocumentPageLayout {
-                    page: 3,
-                    half: None,
-                    raw: "page three".to_string(),
-                    layout: vec![],
-                },
-                DocumentPageLayout {
-                    page: 4,
-                    half: Some("left"),
-                    raw: "left half\n".to_string(),
-                    layout: vec![],
-                },
-            ]),
-        });
-        let mut left = robot::page_decoded_event(4, "left half");
-        left["half"] = "left".into();
-        assert_eq!(
-            pages.unstreamed_page_events(),
-            [robot::page_decoded_event(3, "page three"), left]
+        let mut source = PageSource::rasters(
+            (0..5)
+                .map(|_| image::DynamicImage::new_rgb8(2, 2))
+                .collect(),
+        )
+        .expect("page source")
+        .select(Some("2-5"))
+        .expect("selected pages");
+        let events = RefCell::new(Vec::new());
+        let mut calls = 0;
+        let result = source.read_pages_with_results(
+            |_| {
+                calls += 1;
+                match calls {
+                    1 => Ok(" first \n"),
+                    2 => {
+                        assert_eq!(events.borrow()[0], robot::page_decoded_event(2, "first"));
+                        Err(FocrError::InputDecode("unreadable".into()))
+                    }
+                    3 => Ok("last"),
+                    _ => {
+                        assert_eq!(events.borrow()[2], robot::page_decoded_event(4, "last"));
+                        Err(FocrError::Cancelled)
+                    }
+                }
+            },
+            &mut |event| {
+                if let PageEvent::Skipped(step, err) = event {
+                    events
+                        .borrow_mut()
+                        .push(robot::page_skipped_event(step.source_page, err));
+                }
+            },
+            |step, raw| events.borrow_mut().push(decoded_source_page(step, raw)),
         );
+        assert!(matches!(result, Err(FocrError::Cancelled)));
+        let events = events.into_inner();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["status"], "skipped");
+        assert_eq!(events[1]["page"], 3);
+    }
 
-        let read = Recognition::Document(DocumentRecognition {
-            markdown: "md".to_string(),
-            raw: "whole".to_string(),
-            pages: DocumentPageList::Read(Vec::new()),
-        });
-        assert!(read.unstreamed_page_events().is_empty());
+    #[test]
+    fn each_decoded_spread_half_names_its_source() {
+        for (index, half) in [Half::Left, Half::Right].into_iter().enumerate() {
+            let step = PageStep {
+                index,
+                source_page: 4,
+                half: Some(half),
+            };
+            let event = decoded_source_page(step, "text");
+            assert_eq!(event["page"], 4);
+            assert_eq!(event["half"], half.as_str());
+        }
     }
 
     /// U2-E3b: the resident daemon's wire carries a span whole, `level` and

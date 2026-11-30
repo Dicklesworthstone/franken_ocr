@@ -648,8 +648,23 @@ impl PageSource {
     /// "nothing worked" still says why.
     pub fn read_pages<T>(
         &mut self,
+        read: impl FnMut(DynamicImage) -> FocrResult<T>,
+        observer: &mut dyn FnMut(PageEvent<'_>),
+    ) -> FocrResult<PagesRead<T>> {
+        self.read_pages_with_results(read, observer, |_, _| {})
+    }
+
+    /// Read pages as in [`Self::read_pages`], delivering each successful
+    /// result before the next raster is requested. A slow sink backpressures
+    /// the walk, and results already delivered survive a later fatal error.
+    ///
+    /// # Errors
+    /// As [`Self::read_pages`].
+    pub fn read_pages_with_results<T>(
+        &mut self,
         mut read: impl FnMut(DynamicImage) -> FocrResult<T>,
         observer: &mut dyn FnMut(PageEvent<'_>),
+        mut on_result: impl FnMut(PageStep, &T),
     ) -> FocrResult<PagesRead<T>> {
         let mut pages = Vec::new();
         let mut skipped = Vec::new();
@@ -665,11 +680,13 @@ impl PageSource {
             observer(PageEvent::Started(step));
             match item.raster.and_then(&mut read) {
                 Ok(value) => {
+                    let duration = started.elapsed();
+                    on_result(step, &value);
                     pages.push(PageRead {
                         source_page: step.source_page,
                         half: step.half,
                         value,
-                        duration: started.elapsed(),
+                        duration,
                     });
                     observer(PageEvent::Done(step));
                 }
