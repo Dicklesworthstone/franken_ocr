@@ -32,6 +32,45 @@ fn recognition_errors_keep_their_category_and_invalid_indices_do_not_invoke_ocr(
     assert!(matches!(invalid, Err(FocrError::InputDecode(_))));
 }
 
+
+#[test]
+fn unreadable_text_recovers_only_if_the_page_has_a_painted_scan() {
+    // Break the shared font resource without changing any xref offsets.
+    let mut bytes = MIXED.to_vec();
+    let font = b"/F1 7 0 R";
+    let at = bytes.windows(font.len()).position(|window| window == font).unwrap();
+    bytes[at + 2] = b'9';
+    let doc = PdfPages::from_bytes(&bytes).unwrap();
+    let err = doc.extract_text(0).unwrap_err().to_string();
+    let missing = doc.extract_text_or_ocr(0, |_| panic!("text-only page has no scan"));
+    assert_eq!(missing.unwrap_err().to_string(), err);
+
+    assert!(doc.extract_text(3).is_err());
+    let recovered = doc.extract_text_or_ocr(3, |scan| {
+        assert_eq!(scan.into_luma8().into_raw(), b"AzzA");
+        Ok("Recovered from scan".to_owned())
+    });
+    assert_eq!(recovered.unwrap(), "Recovered from scan");
+}
+
+
+#[test]
+fn a_uniform_scan_skips_the_model_but_one_faint_pixel_reaches_it() {
+    let sample = MIXED.windows(4).position(|window| window == b"AzzA").unwrap();
+    let mut bytes = MIXED.to_vec();
+    bytes[sample..sample + 4].fill(250);
+    let blank = PdfPages::from_bytes(&bytes).unwrap();
+    assert_eq!(blank.extract_text_or_ocr(1, |_| panic!("uniform page")).unwrap(), "");
+
+    bytes[sample + 3] -= 1;
+    let faint = PdfPages::from_bytes(&bytes).unwrap();
+    let text = faint.extract_text_or_ocr(1, |scan| {
+        assert_eq!(scan.into_luma8().into_raw(), [250, 250, 250, 249]);
+        Ok("pencil mark".into())
+    });
+    assert_eq!(text.unwrap(), "pencil mark");
+}
+
 #[cfg(feature = "native")]
 mod cli {
     use std::fs::File;

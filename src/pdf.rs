@@ -185,7 +185,7 @@ impl PdfPages {
     /// usable text layer. The callback receives one oriented raster and is
     /// never called for a page containing non-whitespace embedded text.
     ///
-    /// A page without either source keeps its empty extracted text. An
+    /// A blank page or uniformly colored scan keeps its extracted text. An
     /// unreadable text layer can be recovered from a painted scan.
     ///
     /// # Errors
@@ -201,7 +201,8 @@ impl PdfPages {
             return embedded;
         }
         match self.render_scan(idx)? {
-            Some(image) => recognize(image),
+            Some(image) if !solid_raster(&image) => recognize(image),
+            Some(_) => embedded,
             None => embedded,
         }
     }
@@ -242,6 +243,15 @@ impl PdfPages {
         scan::render(&self.doc, page_id)
             .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e:#}", idx + 1)))
     }
+}
+
+/// Uniform pixels across the entire raster cannot contain visible glyphs.
+fn solid_raster(image: &DynamicImage) -> bool {
+    let stride = usize::from(image.color().bytes_per_pixel());
+    let mut pixels = image.as_bytes().chunks_exact(stride);
+    pixels
+        .next()
+        .is_none_or(|first| pixels.all(|pixel| pixel == first))
 }
 
 /// Decode one image XObject to RGB/gray, dispatching on its terminal `/Filter`.

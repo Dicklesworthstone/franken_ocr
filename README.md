@@ -404,7 +404,9 @@ Add `--ocr-fallback` to recognize scans in the same document. Each page keeps
 its embedded text when it contains any non-whitespace text. For a page with
 missing or unreadable text, the command looks for a painted scan and sends it
 to the OCR model. Scanned pages contribute the model’s Markdown transcription.
-Blank pages keep their place. The first selected scan loads the model, so a
+Blank pages and scans whose pixels are all the same color keep their place
+without inference. Even a one-level change in a single pixel qualifies a scan
+for OCR. The first selected scan with visible variation loads the model, so a
 selection of digital and blank pages can run with no weights installed. If
 recognition fails, already-emitted pages remain on stdout. To force visual OCR
 on a scan that already has a caption or a text layer, use `focr ocr`.
