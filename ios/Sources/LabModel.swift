@@ -813,7 +813,7 @@ final class LabModel {
             guard let n = Int(text), String(n) == text else {
                 throw bad("unparseable page \"\(text)\"")
             }
-            if n == 0 { throw bad("page 0 (pages are 1-based)") }
+            if n <= 0 { throw bad("page \(n) (pages are 1-based)") }
             if n > total { throw bad("page \(n) is out of range") }
             return n
         }

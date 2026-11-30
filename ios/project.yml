@@ -145,6 +145,8 @@ targets:
         GENERATE_INFOPLIST_FILE: true
     sources:
       - path: Tests
+      - path: ../focr-ios/tests/fixtures/embedded-text.pdf
+        buildPhase: resources
     dependencies:
       - target: FrankenOCR
 

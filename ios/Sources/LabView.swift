@@ -76,6 +76,8 @@ struct LabView: View {
     @State private var showCamera = false
     @State private var showLiveCamera = false
     @State private var showHistory = false
+    @State private var embeddedTextRequest: EmbeddedPDFTextRequest?
+    @State private var embeddedTextSelectionError: String?
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
     @State private var textEntryFrames: [LabTextEntry: CGRect] = [:]
@@ -251,6 +253,17 @@ struct LabView: View {
         .sheet(isPresented: $model.showSelftest) { selftestSheet }
         .sheet(isPresented: $showHistory) {
             RecognitionHistorySheet(history: model.history)
+        }
+        .alert("Check the page range", isPresented: Binding(
+            get: { embeddedTextSelectionError != nil },
+            set: { if !$0 { embeddedTextSelectionError = nil } }
+        )) {
+            Button("OK") { embeddedTextSelectionError = nil }
+        } message: {
+            Text(embeddedTextSelectionError ?? "")
+        }
+        .sheet(item: $embeddedTextRequest) { request in
+            EmbeddedPDFTextSheet(request: request, history: model.history)
         }
         .fullScreenCover(isPresented: $showLiveCamera) {
             LiveCameraView(model: model)
@@ -796,6 +809,26 @@ struct LabView: View {
                             .foregroundStyle(Lab.textFaint)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                }
+
+                if let pdf = model.pdf {
+                    Button {
+                        do {
+                            let pages = try model.selectedPages()
+                            embeddedTextRequest = EmbeddedPDFTextRequest(
+                                pdf: pdf, pages: pages, filename: model.imageName ?? "Document.pdf"
+                            )
+                        } catch {
+                            embeddedTextSelectionError = error.localizedDescription
+                        }
+                    } label: {
+                        Label("Extract embedded text", systemImage: "doc.plaintext")
+                    }
+                    .buttonStyle(GhostButtonStyle())
+                    .disabled(model.isRecognizing)
+                    Text("Read selectable PDF text on this device without downloading a model.")
+                        .font(.system(size: Lab.typeSize(11)))
+                        .foregroundStyle(Lab.textDim)
                 }
 
                 if !model.spec.producesMusicXML {
