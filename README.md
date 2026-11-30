@@ -386,18 +386,28 @@ Both `focr ocr` and `focr robot run` accept the same image plus inference-tuning
 
 ### `focr pdf-text <path>`
 
-Read the embedded text of a digital PDF and write UTF-8 plain text to stdout.
-This command runs locally and requires no model weights.
+Write a PDF’s embedded text to stdout as UTF-8. The default extraction runs
+locally without model weights.
 
 ```bash
 focr pdf-text report.pdf > report.txt
 focr pdf-text - --pages 1,3-5 < report.pdf
+focr pdf-text mixed.pdf --ocr-fallback --model unlimited-ocr > mixed.txt
 ```
 
 By default, the command reads all pages. `--pages` accepts 1-based page numbers
 and inclusive ranges. Selected pages appear once each in document order, with
 one form feed (U+000C) between pages. Blank and image-only pages contribute an
-empty string, preserving their place. Use `focr ocr` for text in scanned images.
+empty string, preserving their place.
+
+Add `--ocr-fallback` to recognize scans in the same document. Each page keeps
+its embedded text when it contains any non-whitespace text. For a page with
+missing or unreadable text, the command looks for a painted scan and sends it
+to the OCR model. Scanned pages contribute the model’s Markdown transcription.
+Blank pages keep their place. The first selected scan loads the model, so a
+selection of digital and blank pages can run with no weights installed. If
+recognition fails, already-emitted pages remain on stdout. To force visual OCR
+on a scan that already has a caption or a text layer, use `focr ocr`.
 
 The extractor reads unfiltered, Flate, ASCII85, ASCIIHex, LZW and RunLength
 content streams under explicit byte limits. LZW supports both PDF `EarlyChange`

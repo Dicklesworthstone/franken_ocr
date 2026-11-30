@@ -144,16 +144,23 @@ pub enum Command {
     /// OCR many images in ONE process — load the 6.2 GB weights + build the int8
     /// decoder cache ONCE, then stream a result per image (the throughput path).
     OcrBatch(OcrBatchArgs),
-    /// Extract embedded PDF text as UTF-8 without loading an OCR model.
+    /// Extract PDF pages as UTF-8, optionally recognizing scans.
     ///
     /// Selected pages are separated by a form feed (U+000C). Blank pages and
-    /// image-only scans produce empty page text. Use `focr ocr` to read scans.
+    /// image-only scans produce empty page text by default. With --ocr-fallback
+    /// a page lacking usable embedded text is recognized if it contains a scan.
     PdfText {
         /// PDF file path, or `-` to read a PDF from stdin.
         path: PathBuf,
         /// Select 1-based pages and inclusive ranges (e.g. 1,3-5).
         #[arg(long)]
         pages: Option<String>,
+        /// Use visual OCR for a painted scan when its text layer is missing or unreadable.
+        #[arg(long)]
+        ocr_fallback: bool,
+        /// Model id or artifact path for scan recognition. Loaded on the first scan.
+        #[arg(long, requires = "ocr_fallback")]
+        model: Option<PathBuf>,
     },
     /// Offline weight transformation: safetensors → `.focrq` (plan §5).
     Convert(ConvertArgs),
@@ -1254,7 +1261,12 @@ pub fn run(cli: Cli) -> FocrResult<()> {
         }
         Command::Ocr(args) => run_ocr(args, false),
         Command::OcrBatch(args) => run_ocr_batch(args),
-        Command::PdfText { path, pages } => run_pdf_text(&path, pages.as_deref()),
+        Command::PdfText {
+            path,
+            pages,
+            ocr_fallback,
+            model,
+        } => run_pdf_text(&path, pages.as_deref(), ocr_fallback, model.as_deref()),
         Command::Convert(args) => run_convert(&args),
         Command::Pull(args) => run_pull(&args),
         Command::Models(args) => run_models(&args),
@@ -1871,7 +1883,12 @@ impl Drop for StdinInput {
     }
 }
 
-fn run_pdf_text(path: &Path, pages: Option<&str>) -> FocrResult<()> {
+fn run_pdf_text(
+    path: &Path,
+    pages: Option<&str>,
+    ocr_fallback: bool,
+    model: Option<&Path>,
+) -> FocrResult<()> {
     use std::io::Write as _;
 
     let stdin_input = (path.as_os_str() == STDIN_INPUT)
@@ -1884,16 +1901,54 @@ fn run_pdf_text(path: &Path, pages: Option<&str>) -> FocrResult<()> {
     let selected = crate::page_source::select_pages(pages, pdf.len())?;
     let mut stdout = std::io::stdout().lock();
     let write_error = |e| FocrError::Other(anyhow::anyhow!("write PDF text to stdout: {e}"));
+    let mut engine: Option<OcrEngine> = None;
     for (position, index) in selected.into_iter().enumerate() {
         if crate::shutdown_requested() {
             return Err(FocrError::Cancelled);
         }
-        let text = pdf.extract_text(index)?;
+        let mut partial = None;
+        let text = if ocr_fallback {
+            pdf.extract_text_or_ocr(index, |image| {
+                crate::cancel_checkpoint()?;
+                let engine = match &mut engine {
+                    Some(loaded) => loaded,
+                    empty => empty.insert(OcrEngine::new()?),
+                };
+                let text = match model {
+                    Some(path) => engine.recognize_dynamic_with_model(path, image),
+                    None => engine.recognize_dynamic(image),
+                }
+                .map_err(|error| match error {
+                    FocrError::ModelNotFound(msg) => FocrError::ModelNotFound(format!(
+                        "PDF page {}: {}", index + 1, with_pull_hint(&msg, model)
+                    )),
+                    other => other,
+                })?;
+                let end = PageEnd::take(engine);
+                print_run_warnings(&end.warnings);
+                partial = end.partial;
+                Ok(text)
+            })?
+        } else {
+            pdf.extract_text(index)?
+        };
+        if let Some(FocrError::Partial(stopped)) = &mut partial {
+            let produced = stopped.pages_out > 0;
+            stopped.pages_out = position + usize::from(produced);
+            stopped.message = format!("PDF page {}: {}", index + 1, stopped.message);
+            if !produced {
+                return Err(partial.expect("partial decode"));
+            }
+        }
         if position > 0 {
             stdout.write_all(b"\x0c").map_err(write_error)?;
         }
         stdout.write_all(text.as_bytes()).map_err(write_error)?;
         stdout.flush().map_err(write_error)?;
+        if let Some(error) = partial {
+            return Err(error);
+        }
+        crate::cancel_checkpoint()?;
     }
     Ok(())
 }
