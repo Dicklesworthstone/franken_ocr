@@ -377,6 +377,7 @@ impl CidWidths {
 enum EmbeddedFont {
     IdentityHTrueType {
         bytes: Vec<u8>,
+        glyph_map: Option<Vec<u8>>,
         widths: CidWidths,
     },
     SimpleType1C {
@@ -1434,8 +1435,9 @@ fn render_embedded_font_bytes(
     match font {
         EmbeddedFont::IdentityHTrueType {
             bytes: font_bytes,
+            glyph_map,
             widths,
-        } => render_identity_h_true_type(bytes, font_bytes, widths, context),
+        } => render_identity_h_true_type(bytes, font_bytes, glyph_map.as_deref(), widths, context),
         EmbeddedFont::SimpleType1C {
             bytes: font_bytes,
             glyph_names,
@@ -1447,6 +1449,7 @@ fn render_embedded_font_bytes(
 fn render_identity_h_true_type(
     bytes: &[u8],
     font_bytes: &[u8],
+    glyph_map: Option<&[u8]>,
     widths: &CidWidths,
     context: &mut TextRenderContext<'_>,
 ) -> Result<(), String> {
@@ -1466,7 +1469,18 @@ fn render_identity_h_true_type(
     for code in codes {
         context.budget.charge_glyph()?;
         let cid = u16::from_be_bytes([code[0], code[1]]);
-        let glyph_id = GlyphId(cid);
+        // A stream maps each two-byte CID to a big-endian glyph ID. Missing
+        // entries select glyph zero (.notdef), as in a PDF reader.
+        let glyph_id = match glyph_map {
+            Some(map) => {
+                let offset = usize::from(cid) * 2;
+                GlyphId(
+                    map.get(offset..offset + 2)
+                        .map_or(0, |pair| u16::from_be_bytes([pair[0], pair[1]])),
+                )
+            }
+            None => GlyphId(cid),
+        };
         let scale = context.text.font_size / units_per_em;
         let glyph_to_page = context
             .graphics
@@ -1634,7 +1648,25 @@ fn load_identity_h_font(doc: &Document, type0: &Dictionary) -> Result<EmbeddedFo
     };
     let descendant = dereference_dict(doc, descendant, "CIDFont descendant")?;
     require_name(descendant, b"Subtype", b"CIDFontType2", "descendant font")?;
-    require_name(descendant, b"CIDToGIDMap", b"Identity", "CIDFontType2")?;
+    let glyph_map = if descendant.has(b"CIDToGIDMap") {
+        let map = descendant
+            .get_deref(b"CIDToGIDMap", doc)
+            .map_err(|e| e.to_string())?;
+        match map {
+            Object::Name(name) if name == b"Identity" => None,
+            Object::Stream(stream) => {
+                let bytes = super::digital::stream_bytes(stream, 2 * 65536)
+                    .map_err(|e| format!("decode CIDToGIDMap: {e}"))?;
+                if bytes.len() % 2 != 0 {
+                    return Err("CIDToGIDMap has an incomplete glyph entry".into());
+                }
+                Some(bytes)
+            }
+            _ => return Err("invalid CIDFontType2 /CIDToGIDMap".into()),
+        }
+    } else {
+        None
+    };
     let widths = parse_cid_widths(doc, descendant)?;
     let descriptor_object = descendant
         .get(b"FontDescriptor")
@@ -1649,19 +1681,13 @@ fn load_identity_h_font(doc: &Document, type0: &Dictionary) -> Result<EmbeddedFo
     let stream = font_file_object
         .as_stream()
         .map_err(|error| format!("FontFile2 is not a stream: {error}"))?;
-    if stream.dict.has(b"Filter") {
-        return Err("compressed FontFile2 is outside the admitted MTDT subset".to_owned());
-    }
-    if stream.content.len() > MAX_VECTOR_FONT_BYTES {
-        return Err(format!(
-            "FontFile2 has {} bytes, exceeding the {MAX_VECTOR_FONT_BYTES}-byte limit",
-            stream.content.len()
-        ));
-    }
-    Face::parse(&stream.content, 0)
+    let bytes = super::digital::stream_bytes(stream, MAX_VECTOR_FONT_BYTES)
+        .map_err(|e| format!("decode FontFile2: {e}"))?;
+    Face::parse(&bytes, 0)
         .map_err(|error| format!("FontFile2 is not a valid bounded TrueType font: {error:?}"))?;
     Ok(EmbeddedFont::IdentityHTrueType {
-        bytes: stream.content.clone(),
+        bytes,
+        glyph_map,
         widths,
     })
 }
@@ -3000,6 +3026,20 @@ mod tests {
                     > 500
             );
         }
+    }
+
+    #[test]
+    fn compressed_truetype_and_cid_maps_render_at_declared_pdf_widths() {
+        let bytes = include_bytes!("../tests/fixtures/mapped_truetype.pdf");
+        let pages = PdfPages::from_bytes(bytes).unwrap();
+        let mapped = pages.render(0).unwrap().into_luma8();
+        let identity = pages.render(1).unwrap().into_luma8();
+        assert_eq!(mapped, identity);
+        assert_eq!(mapped.dimensions(), (80, 40));
+        assert_eq!(mapped.get_pixel(12, 22).0, [0]);
+        assert_eq!(mapped.get_pixel(32, 27).0, [0]);
+        assert_eq!(mapped.get_pixel(32, 15).0, [255]);
+        assert_eq!(mapped.get_pixel(25, 26).0, [255]);
     }
 
     #[test]
