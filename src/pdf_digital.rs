@@ -13,8 +13,8 @@ use super::fonts::TextFont;
 
 const PAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OPERATIONS: usize = 500_000;
-const MAX_FORMS_DEEP: usize = 32;
-const MAX_STATE_DEPTH: usize = 256;
+pub(super) const MAX_FORMS_DEEP: usize = 32;
+pub(super) const MAX_STATE_DEPTH: usize = 256;
 
 pub(super) fn extract(doc: &Document, page_id: ObjectId) -> Result<String> {
     let page = doc.get_dictionary(page_id)?;
@@ -28,32 +28,66 @@ pub(super) fn extract(doc: &Document, page_id: ObjectId) -> Result<String> {
         doc,
         fonts: HashMap::new(),
         forms: Vec::new(),
-        remaining_bytes: PAGE_BYTES,
-        remaining_ops: MAX_OPERATIONS,
+        budget: ContentBudget::default(),
         output: TextOutput::default(),
     };
-    // A /Contents array is one logical stream. Operands, the graphics stack,
-    // font selections and marked-content spans may cross its boundaries.
-    let content = match doc.dereference(contents)?.1 {
-        Object::Array(parts) => {
-            let mut joined = Vec::new();
-            for part in parts {
-                let stream = doc.dereference(part)?.1.as_stream()?;
-                joined.extend(reader.read_stream(stream)?);
-                reader.remaining_bytes = reader
-                    .remaining_bytes
-                    .checked_sub(1)
-                    .context("page content exceeds byte limit")?;
-                joined.push(b'\n');
-            }
-            joined
-        }
-        Object::Null => return Ok(String::new()),
-        object => reader.read_stream(object.as_stream()?)?,
-    };
+    let content = reader.budget.page(doc, contents)?;
     reader.walk(&content, resources, Graphics::default())?;
     reader.output.flush_line()?;
     Ok(reader.output.text)
+}
+
+pub(super) struct ContentBudget {
+    remaining_bytes: usize,
+    remaining_ops: usize,
+}
+
+impl Default for ContentBudget {
+    fn default() -> Self {
+        Self {
+            remaining_bytes: PAGE_BYTES,
+            remaining_ops: MAX_OPERATIONS,
+        }
+    }
+}
+
+impl ContentBudget {
+    pub(super) fn page(&mut self, doc: &Document, contents: &Object) -> Result<Vec<u8>> {
+        // A /Contents array is one logical stream. Operands, the graphics stack,
+        // font selections and marked-content spans may cross its boundaries.
+        Ok(match doc.dereference(contents)?.1 {
+            Object::Array(parts) => {
+                let mut joined = Vec::new();
+                for part in parts {
+                    let stream = doc.dereference(part)?.1.as_stream()?;
+                    joined.extend(self.read_stream(stream)?);
+                    self.remaining_bytes = self
+                        .remaining_bytes
+                        .checked_sub(1)
+                        .context("page content exceeds byte limit")?;
+                    joined.push(b'\n');
+                }
+                joined
+            }
+            Object::Null => Vec::new(),
+            object => self.read_stream(object.as_stream()?)?,
+        })
+    }
+
+    pub(super) fn read_stream(&mut self, stream: &Stream) -> Result<Vec<u8>> {
+        let data = decode_stream(stream, self.remaining_bytes)?;
+        self.remaining_bytes -= data.len();
+        Ok(data)
+    }
+
+    pub(super) fn operations(&mut self, bytes: &[u8]) -> Result<Content> {
+        let content = Content::decode_strict(bytes).context("invalid PDF content stream")?;
+        self.remaining_ops = self
+            .remaining_ops
+            .checked_sub(content.operations.len())
+            .context("page operation limit exceeded")?;
+        Ok(content)
+    }
 }
 
 /// Decode filters in PDF order. Each intermediate obeys the byte limit,
@@ -181,12 +215,12 @@ fn ascii85(input: &[u8], limit: usize) -> Result<Vec<u8>> {
 }
 
 #[derive(Clone, Copy)]
-struct Matrix([f64; 6]);
+pub(super) struct Matrix(pub(super) [f64; 6]);
 
 impl Matrix {
-    const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
+    pub(super) const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
 
-    fn parse(args: &[Object]) -> Result<Self> {
+    pub(super) fn parse(args: &[Object]) -> Result<Self> {
         let [a, b, c, d, e, f] = args else {
             bail!("expected six matrix operands")
         };
@@ -200,7 +234,7 @@ impl Matrix {
         ]))
     }
 
-    fn concat(self, rhs: Self) -> Self {
+    pub(super) fn concat(self, rhs: Self) -> Self {
         let [a, b, c, d, e, f] = self.0;
         let [g, h, i, j, k, l] = rhs.0;
         Self([
@@ -370,18 +404,11 @@ struct Reader<'a> {
     // shares a decoder across aliases without conflating /F1 in two Forms.
     fonts: HashMap<*const Dictionary, TextFont<'a>>,
     forms: Vec<*const Stream>,
-    remaining_bytes: usize,
-    remaining_ops: usize,
+    budget: ContentBudget,
     output: TextOutput,
 }
 
 impl<'a> Reader<'a> {
-    fn read_stream(&mut self, stream: &Stream) -> Result<Vec<u8>> {
-        let data = decode_stream(stream, self.remaining_bytes)?;
-        self.remaining_bytes -= data.len();
-        Ok(data)
-    }
-
     fn resource(
         &self,
         res: Option<&'a Dictionary>,
@@ -407,11 +434,7 @@ impl<'a> Reader<'a> {
         res: Option<&'a Dictionary>,
         mut g: Graphics<'a>,
     ) -> Result<()> {
-        let content = Content::decode_strict(bytes).context("invalid PDF content stream")?;
-        self.remaining_ops = self
-            .remaining_ops
-            .checked_sub(content.operations.len())
-            .context("page operation limit exceeded")?;
+        let content = self.budget.operations(bytes)?;
         let mut saved = Vec::new();
         let mut line = Matrix::IDENTITY;
         let mut pen = line;
@@ -561,7 +584,7 @@ impl<'a> Reader<'a> {
             Ok(r) => Some(self.doc.dereference(r)?.1.as_dict()?),
             Err(_) => res,
         };
-        let content = self.read_stream(object)?;
+        let content = self.budget.read_stream(object)?;
         self.forms.push(id);
         self.walk(&content, form_res, g)?;
         self.forms.pop();

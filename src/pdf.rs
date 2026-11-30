@@ -45,6 +45,8 @@ use crate::error::{FocrError, FocrResult};
 mod digital;
 #[path = "pdf_fonts.rs"]
 mod fonts;
+#[path = "pdf_scan.rs"]
+mod scan;
 
 /// The 5-byte header every PDF begins with (`%PDF-`).
 const PDF_MAGIC: &[u8] = b"%PDF-";
@@ -169,9 +171,9 @@ impl PdfPages {
     /// Render page `idx` (0-based) to a [`DynamicImage`], applying the page's
     /// `/Rotate`.
     ///
-    /// Picks the largest image XObject on the page (the main scan, ignoring small
-    /// preview/thumbnail images) and decodes it. See the module docs for the
-    /// supported codecs.
+    /// Decodes the image painted over the greatest area, including images in
+    /// Forms, and applies its orientation. This scan path does not composite
+    /// tiled images or render arbitrary vector content.
     ///
     /// # Errors
     /// [`FocrError::InputDecode`] if the page has no decodable full-page image
@@ -185,78 +187,18 @@ impl PdfPages {
             ))
         })?;
 
-        let images = self.doc.get_page_images(page_id).map_err(|e| {
-            FocrError::InputDecode(format!("read images on PDF page {}: {e}", idx + 1))
-        })?;
-
-        // Fast path: the page's scan is the largest image XObject. Skip the
-        // small preview thumbnails some producers embed alongside the main scan.
-        let main = images
-            .iter()
-            .max_by_key(|im| (im.width as i128) * (im.height as i128))
+        let (image, placement) = scan::main_image(&self.doc, page_id)
+            .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e:#}", idx + 1)))?
             .ok_or_else(|| {
                 FocrError::InputDecode(format!(
-                    "PDF page {} has no image XObject; use focr pdf-text for embedded text, or \
+                    "PDF page {} has no image XObject painted on it; use focr pdf-text for embedded text, or \
                      rasterize with pdftoppm and pass the page images for visual OCR",
                     idx + 1
                 ))
             })?;
-
-        let decoded = decode_image_xobject(&self.doc, main)
+        let decoded = decode_image_xobject(&self.doc, &image)
             .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e}", idx + 1)))?;
-
-        let total_rotation = (page_rotation(&self.doc, page_id)
-            + content_rotation(&self.doc, page_id))
-        .rem_euclid(360);
-        Ok(apply_rotation(decoded, total_rotation))
-    }
-}
-
-/// Rotation (0/90/180/270 degrees, clockwise-positive like `/Rotate`) the
-/// page CONTENT STREAM applies to its main image through the current
-/// transformation matrix. Scanned-book PDFs often store the scan portrait
-/// and place it with a rotated `cm` instead of a `/Rotate` entry — the
-/// Cadwallader class: `/Rotate 0`, image 2480x3504, displayed landscape.
-/// Ignoring the CTM fed the OCR model SIDEWAYS pages (bd-av64.11,
-/// 2026-07-06: a spread decoded garbage until the 600s forward budget).
-///
-/// Only the matrix in effect at the FIRST `Do` is classified, and only
-/// axis-aligned rotations are recognized (a skewed/general matrix returns
-/// 0 — leave the raster as stored rather than guess).
-fn content_rotation(doc: &Document, page_id: ObjectId) -> i64 {
-    let Ok(content) = doc.get_and_decode_page_content(page_id) else {
-        return 0;
-    };
-    let mut cm: Option<[f64; 4]> = None;
-    for op in &content.operations {
-        match op.operator.as_ref() {
-            "cm" => {
-                let v: Vec<f64> = op
-                    .operands
-                    .iter()
-                    .filter_map(|o| o.as_float().ok().map(f64::from))
-                    .collect();
-                if v.len() >= 4 {
-                    cm = Some([v[0], v[1], v[2], v[3]]);
-                }
-            }
-            "Do" => break,
-            _ => {}
-        }
-    }
-    let Some([a, b, c, d]) = cm else { return 0 };
-    if b.abs() > a.abs() && c.abs() > d.abs() {
-        // Rotated placement: the image x-axis maps to the page y-axis. For
-        // b > 0 (the Cadwallader matrix [0 595 -841 0]) the stored raster
-        // reads upright after a 90-degree COUNTER-clockwise turn — verified
-        // empirically against a reference render (mean-abs-diff 3.6 CCW vs
-        // 19.6 CW on the title page), because raster row 0 sits at page
-        // LEFT under this matrix. 270 here is the image crate's CCW.
-        if b > 0.0 { 270 } else { 90 }
-    } else if a < 0.0 && d < 0.0 {
-        180
-    } else {
-        0
+        Ok(placement.orient(decoded, page_rotation(&self.doc, page_id)))
     }
 }
 
