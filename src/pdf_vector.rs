@@ -11,14 +11,14 @@
 
 use std::collections::BTreeMap;
 
-use image::{DynamicImage, GrayImage, Luma};
+use image::{DynamicImage, GrayImage, RgbImage};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use ttf_parser::{Face, GlyphId, OutlineBuilder, cff};
 
 const SUPERSAMPLE: u32 = 4;
 const MAX_VECTOR_OUTPUT_PIXELS: u64 = 1 << 24;
-const MAX_VECTOR_WORKING_PIXELS: u64 = 1 << 28;
+const MAX_VECTOR_WORKING_BYTES: u64 = 1 << 28;
 const MAX_VECTOR_PATH_SEGMENTS: usize = 2_000_000;
 const MAX_VECTOR_CONTOURS: usize = 200_000;
 const MAX_VECTOR_GLYPHS: usize = 1_000_000;
@@ -278,6 +278,8 @@ impl RenderBudget {
 #[derive(Clone, Debug)]
 struct GraphicsState {
     ctm: Matrix,
+    fill: [u8; 3],
+    stroke: [u8; 3],
     line_width: f64,
     dash: Vec<f64>,
     dash_phase: f64,
@@ -289,6 +291,8 @@ impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             ctm: Matrix::IDENTITY,
+            fill: [0; 3],
+            stroke: [0; 3],
             line_width: 1.0,
             dash: Vec::new(),
             dash_phase: 0.0,
@@ -415,11 +419,13 @@ struct SupersampledRaster {
     high_width: u32,
     high_height: u32,
     bounds: [f64; 4],
+    channels: usize,
+    paint: [u8; 3],
     ink: Vec<u8>,
 }
 
 impl SupersampledRaster {
-    fn new(bounds: [f64; 4]) -> Result<Self, String> {
+    fn new(bounds: [f64; 4], color: bool) -> Result<Self, String> {
         if !bounds.into_iter().all(f64::is_finite)
             || bounds[2] <= bounds[0]
             || bounds[3] <= bounds[1]
@@ -445,12 +451,14 @@ impl SupersampledRaster {
         let working_pixels = u64::from(high_width)
             .checked_mul(u64::from(high_height))
             .ok_or_else(|| "vector working pixel count overflow".to_owned())?;
-        if working_pixels > MAX_VECTOR_WORKING_PIXELS {
+        let channels = if color { 3 } else { 1 };
+        let working_bytes = working_pixels * channels;
+        if working_bytes > MAX_VECTOR_WORKING_BYTES {
             return Err(format!(
-                "vector page needs {working_pixels} supersampled pixels, exceeding the {MAX_VECTOR_WORKING_PIXELS}-pixel limit"
+                "vector page needs {working_bytes} supersampled bytes, exceeding the {MAX_VECTOR_WORKING_BYTES}-byte limit"
             ));
         }
-        let allocation = usize::try_from(working_pixels)
+        let allocation = usize::try_from(working_bytes)
             .map_err(|_| "vector working buffer does not fit this host".to_owned())?;
         Ok(Self {
             width,
@@ -458,6 +466,8 @@ impl SupersampledRaster {
             high_width,
             high_height,
             bounds,
+            channels: channels as usize,
+            paint: [0; 3],
             ink: vec![0; allocation],
         })
     }
@@ -847,35 +857,41 @@ impl SupersampledRaster {
             .and_then(|base| base.checked_add(u64::from(x)))
             .and_then(|value| usize::try_from(value).ok())
             .ok_or_else(|| "vector working-buffer index overflow".to_owned())?;
-        if let Some(pixel) = self.ink.get_mut(index) {
-            *pixel = 1;
+        let offset = index * self.channels;
+        for (channel, sample) in self.ink[offset..offset + self.channels].iter_mut().enumerate() {
+            *sample = 255 - self.paint[channel];
         }
         Ok(())
     }
 
     fn finish(self) -> Result<DynamicImage, String> {
-        let mut output = GrayImage::from_pixel(self.width, self.height, Luma([255]));
+        let channels = self.channels;
         let samples = SUPERSAMPLE * SUPERSAMPLE;
+        let mut output = Vec::with_capacity(self.width as usize * self.height as usize * channels);
         for y in 0..self.height {
             for x in 0..self.width {
-                let mut covered = 0u32;
+                let mut ink = [0_u32; 3];
                 for sy in 0..SUPERSAMPLE {
-                    for sx in 0..SUPERSAMPLE {
-                        let hx = x * SUPERSAMPLE + sx;
-                        let hy = y * SUPERSAMPLE + sy;
-                        let index = u64::from(hy)
-                            .checked_mul(u64::from(self.high_width))
-                            .and_then(|base| base.checked_add(u64::from(hx)))
-                            .and_then(|value| usize::try_from(value).ok())
-                            .ok_or_else(|| "vector downsample index overflow".to_owned())?;
-                        covered += u32::from(self.ink.get(index).copied().unwrap_or(0));
+                    // Dimensions and byte count were checked before allocation.
+                    let row = (y * SUPERSAMPLE + sy) as usize * self.high_width as usize;
+                    let start = (row + (x * SUPERSAMPLE) as usize) * channels;
+                    let end = start + SUPERSAMPLE as usize * channels;
+                    for pixel in self.ink[start..end].chunks_exact(channels) {
+                        for (sum, &value) in ink.iter_mut().zip(pixel) {
+                            *sum += u32::from(value);
+                        }
                     }
                 }
-                let gray = 255u32.saturating_sub((covered * 255 + samples / 2) / samples) as u8;
-                output.put_pixel(x, y, Luma([gray]));
+                for sum in &ink[..channels] {
+                    output.push((255 - (sum + samples / 2) / samples) as u8);
+                }
             }
         }
-        Ok(DynamicImage::ImageLuma8(output))
+        if channels == 1 {
+            GrayImage::from_raw(self.width, self.height, output).map(DynamicImage::ImageLuma8)
+        } else {
+            RgbImage::from_raw(self.width, self.height, output).map(DynamicImage::ImageRgb8)
+        }.ok_or_else(|| "invalid vector raster dimensions".to_owned())
     }
 }
 
@@ -1060,7 +1076,13 @@ pub(crate) fn render_mtdt_vector_page(
     content: &Content<Vec<Operation>>,
     bounds: [f64; 4],
 ) -> Result<DynamicImage, String> {
-    let mut raster = SupersampledRaster::new(bounds)?;
+    // Keep monochrome documents at one byte per supersample. Neutral CMYK
+    // inks (C=M=Y) and neutral RGB also render identically in one channel.
+    let color = content.operations.iter().any(|op| {
+        matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K")
+            && device_color(&op.operator, &op.operands).is_ok_and(|[r, g, b]| r != g || g != b)
+    });
+    let mut raster = SupersampledRaster::new(bounds, color)?;
     let mut graphics = GraphicsState::default();
     let mut stack = Vec::<(GraphicsState, PersistentTextState)>::new();
     let mut path = PaintPath::default();
@@ -1166,15 +1188,18 @@ pub(crate) fn render_mtdt_vector_page(
                     path = PaintPath::default();
                     Ok(())
                 }
-                "f" | "F" => {
-                    require_no_operands(&operation.operands, &operation.operator)?;
-                    raster.fill(&path, FillRule::NonZero)?;
-                    path = PaintPath::default();
-                    Ok(())
-                }
-                "f*" => {
-                    require_no_operands(&operation.operands, "f*")?;
-                    raster.fill(&path, FillRule::EvenOdd)?;
+                "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                    let op = operation.operator.as_str();
+                    require_no_operands(&operation.operands, op)?;
+                    if op.starts_with('b') {
+                        path.close()?;
+                    }
+                    let rule = if op.ends_with('*') { FillRule::EvenOdd } else { FillRule::NonZero };
+                    raster.paint = graphics.fill;
+                    raster.fill(&path, rule)?;
+                    if op.starts_with(['B', 'b']) {
+                        stroke_current_path(&mut raster, &path, &graphics)?;
+                    }
                     path = PaintPath::default();
                     Ok(())
                 }
@@ -1234,6 +1259,7 @@ pub(crate) fn render_mtdt_vector_page(
                 "Td" => translate_text_matrix(&mut text, &operation.operands),
                 "TL" => set_text_leading(&mut text, &operation.operands),
                 "TJ" | "Tj" | "'" => {
+                    raster.paint = graphics.fill;
                     let mut context = TextRenderContext {
                         graphics: &graphics,
                         text: &mut text,
@@ -1262,11 +1288,14 @@ pub(crate) fn render_mtdt_vector_page(
                     }
                 }
                 "gs" => apply_lilypond_ext_gstate(doc, page_id, &operation.operands),
-                // MTDT currently emits black-only score pages. Accept explicit black
-                // declarations, but refuse invisible color changes rather than
-                // pretending they were painted.
-                "g" | "G" => require_black_gray(&operation.operands),
-                "rg" | "RG" => require_black_rgb(&operation.operands),
+                "g" | "rg" | "k" => {
+                    graphics.fill = device_color(&operation.operator, &operation.operands)?;
+                    Ok(())
+                }
+                "G" | "RG" | "K" => {
+                    graphics.stroke = device_color(&operation.operator, &operation.operands)?;
+                    Ok(())
+                }
                 other => Err(format!(
                     "PDF operator {other:?} is outside the admitted MTDT vector/text subset"
                 )),
@@ -1307,7 +1336,8 @@ fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String
     if text_body_operator && !in_text {
         return Err(format!("text operator {operator} appears outside BT/ET"));
     }
-    if in_text && operator != "ET" && !text_body_operator {
+    let color = matches!(operator, "g" | "G" | "rg" | "RG" | "k" | "K");
+    if in_text && operator != "ET" && !text_body_operator && !color {
         return Err(format!(
             "operator {operator} is not admitted inside a vector text object"
         ));
@@ -1332,6 +1362,7 @@ fn stroke_current_path(
     path: &PaintPath,
     graphics: &GraphicsState,
 ) -> Result<(), String> {
+    raster.paint = graphics.stroke;
     let (width, dash, dash_phase) = page_space_stroke_parameters(graphics)?;
     raster.stroke(
         path,
@@ -2433,27 +2464,20 @@ fn find_ext_gstate<'a>(
     Ok(Some(state))
 }
 
-fn require_black_gray(operands: &[Object]) -> Result<(), String> {
-    let value = one_number(operands, "gray color")?;
-    if value.abs() <= f64::EPSILON {
-        Ok(())
-    } else {
-        Err(format!("non-black gray value {value} is not admitted yet"))
-    }
-}
-
-fn require_black_rgb(operands: &[Object]) -> Result<(), String> {
-    if operands.len() != 3 {
-        return Err("RGB color expects three operands".to_owned());
-    }
-    let values = operands.iter().map(number).collect::<Result<Vec<_>, _>>()?;
-    if values.iter().all(|value| value.abs() <= f64::EPSILON) {
-        Ok(())
-    } else {
-        Err(format!(
-            "non-black RGB value {values:?} is not admitted yet"
-        ))
-    }
+/// Device color values use the PDF unit interval. CMYK uses the same
+/// uncalibrated subtractive approximation as the raw-image path.
+fn device_color(operator: &str, operands: &[Object]) -> Result<[u8; 3], String> {
+    let component = |value: &Object| number(value).map(|n| n.clamp(0.0, 1.0));
+    let rgb = match (operator, operands) {
+        ("g" | "G", [gray]) => [component(gray)?; 3],
+        ("rg" | "RG", [r, g, b]) => [component(r)?, component(g)?, component(b)?],
+        ("k" | "K", [c, m, y, k]) => {
+            let black = component(k)?;
+            [component(c)?, component(m)?, component(y)?].map(|ink| (1.0 - ink - black).max(0.0))
+        }
+        _ => return Err(format!("invalid {operator} color operands")),
+    };
+    Ok(rgb.map(|value| (255.0 * value).round() as u8))
 }
 
 fn number(object: &Object) -> Result<f64, String> {
@@ -2742,6 +2766,44 @@ mod tests {
     }
 
     #[test]
+    fn graphics_stack_preserves_fill_stroke_and_white_overpaint() {
+        let content = Content::decode_strict(
+            b"1 0 0 rg 0 0 12 12 re f q 1 g 2 2 8 8 re f \
+              0 0 1 RG 2 w 3 6 m 9 6 l S Q 4 3 2 2 re f",
+        )
+        .unwrap();
+        let page = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 12., 12.])
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(page.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(page.get_pixel(2, 2).0, [255; 3]);
+        assert_eq!(page.get_pixel(5, 5).0, [0, 0, 255]);
+        assert_eq!(page.get_pixel(4, 8).0, [255, 0, 0]);
+
+        let cmyk = Content::decode_strict(
+            b"0.25 0.5 0 0.25 k 0 1 0 0 K 0 0 8 8 re f 2 w 4 1 m 4 7 l S",
+        )
+        .unwrap();
+        let cmyk = render_mtdt_vector_page(&Document::new(), (1, 0), &cmyk, [0., 0., 8., 8.])
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(cmyk.get_pixel(1, 4).0, [128, 64, 191], "CMYK fill and black ink");
+        assert_eq!(cmyk.get_pixel(4, 4).0, [255, 0, 255], "independent CMYK stroke");
+
+        for bad in ["0 1 1 k", "1 0 0 K"] {
+            let content = Content::decode_strict(bad.as_bytes()).unwrap();
+            let error = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 1., 1.])
+                .expect_err("CMYK requires all four components");
+            assert!(error.contains("color operands"), "{error}");
+        }
+
+        let gray = Content::decode_strict(b"0.5 g 0 0 2 2 re f").unwrap();
+        let gray = render_mtdt_vector_page(&Document::new(), (1, 0), &gray, [0., 0., 2., 2.]).unwrap();
+        assert_eq!(gray.color(), image::ColorType::L8);
+        assert_eq!(gray.into_luma8().get_pixel(0, 0).0, [128]);
+    }
+
+    #[test]
     fn unknown_operator_refuses_with_exact_operation_context() {
         let content = Content {
             operations: vec![operation("sh", vec![])],
@@ -2755,7 +2817,7 @@ mod tests {
 
     #[test]
     fn page_pixel_budget_fails_before_allocation() {
-        let error = SupersampledRaster::new([0.0, 0.0, 10_000.0, 10_000.0])
+        let error = SupersampledRaster::new([0.0, 0.0, 10_000.0, 10_000.0], false)
             .err()
             .expect("oversized page must refuse");
         assert!(error.contains("output pixels"), "{error}");

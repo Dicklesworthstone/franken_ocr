@@ -532,7 +532,10 @@ grid, the renderer joins the tiles at their source resolution before OCR.
 The grid must cover the visible page with no gaps, overlaps or resampling.
 Other multi-image layouts use the principal scan. On image-free pages, visual
 OCR can rasterize vector paths and embedded glyph outlines, including score PDFs
-from LilyPond. Rendering respects the visible page box and page rotation. An
+from LilyPond. The renderer honors PDF glyph advances and CID-to-glyph maps in
+embedded TrueType fonts, including compressed font programs. It handles
+grayscale, RGB, and device CMYK fills and strokes, including white overpainting.
+Rendering respects the visible page box and page rotation. An
 unsupported paint operator, font, or annotation appearance produces a diagnostic
 for that page. Use `focr pdf-text` to extract selectable text directly.
 
