@@ -1184,6 +1184,7 @@ dependencies = [
  "ttf-parser",
  "uuid",
  "web-time",
+ "zune-jpeg",
 ]
 
 [[package]]

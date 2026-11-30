@@ -21,7 +21,8 @@
 //!
 //! Raw Gray, RGB and CMYK samples may be packed at 1, 2 or 4 bits, or use 8 or
 //! 16 bits. Image Decode arrays map source components before palette lookup or
-//! color conversion. JPEG Decode ranges require matching decoded components.
+//! color conversion. Raw ICCBased images use their PDF device alternate and profile
+//! component ranges. JPEG Decode ranges require matching decoded components.
 //!
 //! ## Honest limits
 //!
@@ -49,6 +50,10 @@ use crate::error::{FocrError, FocrResult};
 mod digital;
 #[path = "pdf_fonts.rs"]
 mod fonts;
+#[path = "pdf_icc.rs"]
+mod icc;
+#[path = "pdf_jpeg.rs"]
+mod jpeg;
 #[path = "pdf_predict.rs"]
 mod predict;
 #[path = "pdf_samples.rs"]
@@ -266,16 +271,7 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
     match terminal {
         "DCTDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
-            image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
-                .map_err(|e| format!("JPEG (DCTDecode) decode failed: {e}"))
-                .and_then(|image| match color_space {
-                    "DeviceGray" | "CalGray" | "DeviceRGB" | "CalRGB" => {
-                        samples::map_decoded_image(image, color_space, &ranges)
-                    }
-                    // The JPEG decoder has already converted other color spaces
-                    // to display pixels. Their original components are unavailable.
-                    _ => Ok(image),
-                })
+            jpeg::decode(&bytes, doc, img.origin_dict, color_space, &ranges, width, height)
         }
         // No pure-Rust decoder exists for either; be honest rather than wrong.
         "JPXDecode" => Err(
@@ -305,6 +301,11 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
             // lookup table must be re-read from the stream dict).
             if color_space == "Indexed" || color_space == "I" {
                 return indexed_to_image(doc, img.id, &samples, width, height, bpc, &ranges);
+            }
+            if color_space == "ICCBased" {
+                let profile = icc::profile(doc, img.origin_dict)?
+                    .ok_or("ICCBased image without a profile stream")?;
+                return icc::render(doc, profile, samples, (width, height), bpc, &ranges);
             }
             raw_samples_to_image(samples, width, height, bpc, color_space, &ranges)
         }
@@ -531,14 +532,15 @@ fn raw_samples_to_image(
         "DeviceRGB" | "CalRGB" => 3usize,
         "DeviceGray" | "CalGray" => 1,
         "DeviceCMYK" => 4,
-        // ICCBased streams carry an /N component count; without resolving the
-        // profile we cannot know it here, and Separation needs a tint transform.
-        // (/Indexed is expanded earlier, in `indexed_to_image`.) Punt with a
-        // clear message rather than render garbage.
+        // ICCBased and Indexed streams are resolved before device conversion.
         other => return Err(format!("unsupported color space {other}")),
     };
 
     let bytes = samples::device_bytes(samples, width, height, bpc, comps, ranges)?;
+    device_image(bytes, width, height, comps)
+}
+
+fn device_image(bytes: Vec<u8>, width: u32, height: u32, comps: usize) -> Result<DynamicImage, String> {
     match comps {
         1 => from_raw_gray(width, height, bytes),
         3 => from_raw_rgb(width, height, bytes),
@@ -930,6 +932,30 @@ pub(crate) mod tests {
             panic!("junk must error");
         };
         assert!(err.to_string().contains("parse PDF bytes"), "got: {err}");
+    }
+
+    #[test]
+    fn painted_icc_scans_use_device_alternates_and_clip_component_ranges() {
+        let pages = PdfPages::from_bytes(include_bytes!(
+            "../tests/fixtures/scan_icc_alternates.pdf"
+        ))
+        .unwrap();
+        assert_eq!(pages.len(), 6);
+        // The grayscale and RGB pages embed matrix/TRC display profiles.
+        let gray = pages.render(0).unwrap().into_luma8().into_raw();
+        assert_eq!(gray, [64, 128, 191]); // Range supplies the default Decode.
+        let rgb = pages.render(1).unwrap().into_rgb8().into_raw();
+        assert_eq!(rgb, [191, 12, 34, 64, 56, 78]); // Invert, then clip red.
+        let cmyk = pages.render(2).unwrap().into_rgb8().into_raw();
+        assert_eq!(cmyk, [255, 255, 255, 0, 0, 0]); // /N 4 defaults to DeviceCMYK.
+        for (page, message) in [
+            (3, "Alternate has 3 components but N is 1"),
+            (4, "unsupported non-device ICCBased Alternate"),
+            (5, "reversed ICCBased Range"),
+        ] {
+            let err = pages.render(page).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
     }
 
     #[test]

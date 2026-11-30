@@ -89,6 +89,9 @@ image = { version = "0.25", default-features = false, features = [
 # are off to drop the date/serde/tokio surface (chrono/jiff/time/rayon) the
 # scanned-image path never touches; the mandatory parser+crypto core stays.
 lopdf = { version = "0.43", default-features = false, optional = true }
+# The image crate uses this same JPEG decoder. PDF CMYK Decode arrays sometimes
+# require the original four components before image converts them to RGB.
+zune-jpeg = { version = "0.5.15", optional = true }
 # Read embedded Type1C encodings and glyph names for PDFs without ToUnicode.
 # Already part of lopdf's dependency graph.
 ttf-parser = { version = "0.25.1", default-features = false, features = ["glyph-names"], optional = true }
@@ -206,7 +209,7 @@ mmap = ["dep:memmap2"]
 # wasm32-unknown-unknown via the target-gated `wasm_js`-featured getrandom dep
 # above, so `--no-default-features --features pdf` is a valid wasm core build
 # (focr-wasm enables it for the playground's scanned-PDF path).
-pdf = ["dep:lopdf", "dep:ttf-parser", "dep:fax", "dep:flate2", "dep:getrandom"]
+pdf = ["dep:zune-jpeg", "dep:lopdf", "dep:ttf-parser", "dep:fax", "dep:flate2", "dep:getrandom"]
 # The engine for a program that links it in process: models, kernels, page
 # sources, PDF pages and mapped weights, and no CLI, async runtime, run store,
 # signal handling or network path. `docs/library-output.md` is the contract and
