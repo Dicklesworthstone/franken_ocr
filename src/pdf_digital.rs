@@ -125,48 +125,53 @@ fn decode_stream(stream: &Stream, limit: usize) -> Result<Vec<u8>> {
                 "unsupported predictor on a PDF text stream"
             );
         }
-        bytes = Cow::Owned(match *filter {
-            b"FlateDecode" | b"Fl" => {
-                let mut out = Vec::new();
-                flate2::read::ZlibDecoder::new(&bytes[..])
-                    .take(limit as u64 + 1)
-                    .read_to_end(&mut out)?;
-                ensure!(out.len() <= limit, "decoded stream exceeds byte limit");
-                out
-            }
-            b"ASCII85Decode" | b"A85" => ascii85(&bytes, limit)?,
-            b"ASCIIHexDecode" | b"AHx" => {
-                let mut out = Vec::new();
-                let mut high = None;
-                for &b in bytes
-                    .iter()
-                    .take_while(|&&b| b != b'>')
-                    .filter(|b| !b.is_ascii_whitespace())
-                {
-                    let digit = char::from(b)
-                        .to_digit(16)
-                        .context("invalid ASCIIHex digit")? as u8;
-                    if let Some(hi) = high.take() {
-                        ensure!(out.len() < limit, "decoded stream exceeds byte limit");
-                        out.push(hi << 4 | digit);
-                    } else {
-                        high = Some(digit);
-                    }
-                }
-                if let Some(hi) = high {
-                    ensure!(out.len() < limit, "decoded stream exceeds byte limit");
-                    out.push(hi << 4);
-                }
-                out
-            }
-            other => bail!(
-                "unsupported PDF text stream filter /{}",
-                String::from_utf8_lossy(other)
-            ),
-        });
+        bytes = Cow::Owned(decode_filter(filter, &bytes, limit)?);
     }
     ensure!(bytes.len() <= limit, "decoded stream exceeds byte limit");
     Ok(bytes.into_owned())
+}
+
+/// Decode one byte-stream filter with a cap on its output.
+pub(super) fn decode_filter(filter: &[u8], bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
+    Ok(match filter {
+        b"FlateDecode" | b"Fl" => {
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(bytes)
+                .take(limit as u64 + 1)
+                .read_to_end(&mut out)?;
+            ensure!(out.len() <= limit, "decoded stream exceeds byte limit");
+            out
+        }
+        b"ASCII85Decode" | b"A85" => ascii85(bytes, limit)?,
+        b"ASCIIHexDecode" | b"AHx" => {
+            let mut out = Vec::new();
+            let mut high = None;
+            for &b in bytes
+                .iter()
+                .take_while(|&&b| b != b'>')
+                .filter(|b| !b.is_ascii_whitespace())
+            {
+                let digit = char::from(b)
+                    .to_digit(16)
+                    .context("invalid ASCIIHex digit")? as u8;
+                if let Some(hi) = high.take() {
+                    ensure!(out.len() < limit, "decoded stream exceeds byte limit");
+                    out.push(hi << 4 | digit);
+                } else {
+                    high = Some(digit);
+                }
+            }
+            if let Some(hi) = high {
+                ensure!(out.len() < limit, "decoded stream exceeds byte limit");
+                out.push(hi << 4);
+            }
+            out
+        }
+        other => bail!(
+            "unsupported PDF stream filter /{}",
+            String::from_utf8_lossy(other)
+        ),
+    })
 }
 
 fn ascii85(input: &[u8], limit: usize) -> Result<Vec<u8>> {

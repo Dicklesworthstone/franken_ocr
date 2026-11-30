@@ -225,23 +225,14 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
     let filters = img.filters.clone().unwrap_or_default();
     let terminal = filters.last().map(String::as_str).unwrap_or("");
 
-    // The image codecs (DCT/CCITT) consume `img.content` verbatim — the RAW stream,
-    // with NO filters applied (lopdf's `get_page_images` does not decode). So a
-    // multi-filter chain whose codec is preceded by an ASCII/Flate filter would
-    // feed still-encoded bytes to the codec. Reject such chains with an accurate
-    // message rather than a misleading "decode failed". (The raw-sample branch is
-    // chain-safe: `decompressed_content` walks the whole filter chain.)
     let chained = filters.len() > 1;
 
     match terminal {
-        "DCTDecode" if chained => Err(format!(
-            "image filter chain {filters:?} ending in DCTDecode is unsupported (only a \
-             sole DCTDecode filter); rasterize this PDF out of band and retry"
-        )),
-        // `content` is already the raw JPEG byte stream.
-        "DCTDecode" => image::load_from_memory_with_format(img.content, image::ImageFormat::Jpeg)
-            .map_err(|e| format!("JPEG (DCTDecode) decode failed: {e}")),
-
+        "DCTDecode" => {
+            let bytes = codec_payload(doc, img, &filters)?;
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+                .map_err(|e| format!("JPEG (DCTDecode) decode failed: {e}"))
+        }
         // No pure-Rust decoder exists for either; be honest rather than wrong.
         "JPXDecode" => Err(
             "image uses JPXDecode (JPEG 2000), which has no pure-Rust decoder; \
@@ -252,11 +243,11 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
                               rasterize this PDF out of band and retry"
             .to_string()),
 
-        "CCITTFaxDecode" if chained => Err(format!(
-            "image filter chain {filters:?} ending in CCITTFaxDecode is unsupported (only a \
-             sole CCITTFaxDecode filter); rasterize this PDF out of band and retry"
-        )),
-        "CCITTFaxDecode" => decode_ccitt_g4(doc, img, width, height),
+        "CCITTFaxDecode" => {
+            let bytes = codec_payload(doc, img, &filters)?;
+            let params = filter_params(doc, img.origin_dict, filters.len() - 1)?;
+            decode_ccitt_g4(&bytes, params, width, height)
+        }
 
         // Raw samples behind a stream-compression filter (or none): inflate and
         // pack into an image buffer per the color space / bit depth.
@@ -283,6 +274,66 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
         }
         other => Err(format!("unsupported image filter {other}")),
     }
+}
+
+/// A PDF stream applies filters left to right. For a JPEG or fax codec,
+/// resolve only its outer byte-stream filters and leave the codec itself to
+/// its image decoder. A sole codec borrows the original bytes.
+fn codec_payload<'a>(
+    doc: &Document,
+    img: &PdfImage<'a>,
+    filters: &[String],
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+    use std::borrow::Cow;
+    const MAX_INTERMEDIATE_BYTES: usize = 256 * 1024 * 1024;
+    if filters.len() > 8 {
+        return Err("too many filters in image filter chain".into());
+    }
+    let mut bytes = Cow::Borrowed(img.content);
+    for (i, filter) in filters[..filters.len() - 1].iter().enumerate() {
+        if let Some(params) = filter_params(doc, img.origin_dict, i)?
+            && let Ok(predictor) = params.get(b"Predictor")
+            && predictor.as_i64().ok() != Some(1)
+        {
+            return Err(format!(
+                "unsupported predictor on image filter chain /{filter}"
+            ));
+        }
+        bytes = Cow::Owned(
+            digital::decode_filter(filter.as_bytes(), &bytes, MAX_INTERMEDIATE_BYTES)
+                .map_err(|e| format!("image filter chain /{filter}: {e}"))?,
+        );
+    }
+    Ok(bytes)
+}
+
+/// Parameters at the same index as the corresponding /Filter. The array
+/// form commonly begins with null for an ASCII wrapper around a fax stream.
+fn filter_params<'a>(
+    doc: &'a Document,
+    dict: &'a lopdf::Dictionary,
+    index: usize,
+) -> Result<Option<&'a lopdf::Dictionary>, String> {
+    let Ok(value) = dict.get(b"DecodeParms").or_else(|_| dict.get(b"DP")) else {
+        return Ok(None);
+    };
+    let result = (|| -> lopdf::Result<_> {
+        let value = doc.dereference(value)?.1;
+        let value = match value {
+            Object::Array(items) => match items.get(index) {
+                Some(item) => doc.dereference(item)?.1,
+                None => return Ok(None),
+            },
+            other if index == 0 => other,
+            _ => return Ok(None),
+        };
+        if value.is_null() {
+            Ok(None)
+        } else {
+            value.as_dict().map(Some)
+        }
+    })();
+    result.map_err(|e| format!("invalid image DecodeParms: {e}"))
 }
 
 /// Re-fetch the image XObject as a stream and return its decompressed bytes,
@@ -699,27 +750,14 @@ fn unpack_indices(samples: &[u8], width: u32, height: u32, bpc: i64) -> Result<V
 /// Group 4 is `/K < 0`; G3 (`/K >= 0`) is reported unsupported. `/BlackIs1`
 /// flips the 0=black / 255=white convention.
 fn decode_ccitt_g4(
-    doc: &Document,
-    img: &PdfImage,
+    bytes: &[u8],
+    parms: Option<&lopdf::Dictionary>,
     width: u32,
     height: u32,
 ) -> Result<DynamicImage, String> {
     use fax::Color;
     use fax::decoder::{decode_g4, pels};
 
-    let stream = doc
-        .get_object(img.id)
-        .and_then(Object::as_stream)
-        .map_err(|e| format!("read CCITT stream: {e}"))?;
-
-    // /DecodeParms (or the /DP abbreviation) may be a dict or an array of dicts;
-    // the single-dict form is what scanners emit for a lone CCITT filter.
-    let parms = stream
-        .dict
-        .get(b"DecodeParms")
-        .or_else(|_| stream.dict.get(b"DP"))
-        .and_then(Object::as_dict)
-        .ok();
     let param_i64 = |key: &[u8], default: i64| -> i64 {
         parms
             .and_then(|p| p.get(key).ok())
@@ -755,7 +793,7 @@ fn decode_ccitt_g4(
     // reserve hundreds of TB and abort). The real output is bounded by the actual
     // G4 stream — `decode_g4` stops at end-of-data or `rows_hint` rows.
     let mut out: Vec<u8> = Vec::new();
-    decode_g4(img.content.iter().copied(), cols, rows_hint, |line| {
+    decode_g4(bytes.iter().copied(), cols, rows_hint, |line| {
         out.extend(pels(line, cols).map(|c| match c {
             Color::Black => black,
             Color::White => white,
@@ -1122,36 +1160,117 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A multi-filter chain ending in an image codec (`[ASCII85Decode, DCTDecode]`)
-    /// must be rejected with an accurate "chain ... unsupported" message rather than
-    /// feeding still-ASCII-encoded bytes to the JPEG decoder.
+    // ReportLab 4.4.9 Canvas.drawImage, default ASCII85 wrapping, one JPEG
+    // per page. The dark and light page backgrounds distinguish the two scans.
     #[test]
-    fn chained_filter_image_is_rejected() {
-        use lopdf::{Object, Stream, dictionary};
+    fn renders_reportlab_default_jpeg_pages_without_external_conversion() {
+        let pages = PdfPages::from_bytes(include_bytes!(
+            "../tests/fixtures/reportlab_ascii85_scans.pdf"
+        ))
+        .unwrap();
+        assert_eq!(pages.len(), 2);
+        for (idx, background) in [5_u8, 155].into_iter().enumerate() {
+            let page = pages.render(idx).unwrap().into_rgb8();
+            assert_eq!(page.dimensions(), (12, 8));
+            for channel in page.get_pixel(11, 7).0 {
+                assert!(channel.abs_diff(background) < 20, "page {idx}: {channel}");
+            }
+            let [red, green, blue] = page.get_pixel(3, 3).0;
+            assert!(red.saturating_sub(green) > 100 && red.saturating_sub(blue) > 100);
+        }
+    }
 
-        let image = Stream::new(
-            dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Image",
-                "Width" => 4_i64,
-                "Height" => 4_i64,
-                "ColorSpace" => "DeviceRGB",
-                "BitsPerComponent" => 8,
-                "Filter" => Object::Array(vec![
-                    Object::Name(b"ASCII85Decode".to_vec()),
-                    Object::Name(b"DCTDecode".to_vec()),
-                ]),
-            },
-            vec![0u8; 16],
-        )
-        .with_compression(false);
-        let path = build_single_page_pdf(Some(image));
-        let err = PdfPages::open(&path)
-            .expect("open")
+    #[test]
+    fn ascii_hex_wrapped_jpeg_matches_the_unwrapped_scan() {
+        use lopdf::Object;
+        let mut stream = jpeg_xobject();
+        let expected =
+            image::load_from_memory_with_format(&stream.content, image::ImageFormat::Jpeg)
+                .unwrap()
+                .into_rgb8();
+        let mut encoded: String = stream.content.iter().map(|v| format!("{v:02x}")).collect();
+        encoded.push('>');
+        stream.set_content(encoded.into_bytes());
+        stream.dict.set(
+            "Filter",
+            Object::Array(vec!["ASCIIHexDecode".into(), "DCTDecode".into()]),
+        );
+        let path = build_single_page_pdf(Some(stream));
+        let actual = PdfPages::open(&path)
+            .unwrap()
             .render(0)
-            .expect_err("chained filter must error");
-        assert!(err.to_string().contains("chain"), "got: {err}");
-        let _ = std::fs::remove_file(&path);
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(actual, expected);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn flate_wrapped_fax_uses_the_terminal_decode_parameters() {
+        use fax::{Color, VecWriter, encoder::Encoder};
+        use lopdf::{Object, Stream, dictionary};
+        use std::io::Write;
+        let mut fax = Encoder::new(VecWriter::new());
+        fax.encode_line(
+            [Color::White, Color::Black, Color::White, Color::White].into_iter(),
+            4,
+        )
+        .unwrap();
+        let g4 = fax.finish().unwrap().finish();
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(&g4).unwrap();
+        let stream = Stream::new(dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 4, "Height" => 1,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1,
+            "Filter" => Object::Array(vec!["FlateDecode".into(), "CCITTFaxDecode".into()]),
+            "DecodeParms" => Object::Array(vec![Object::Null, dictionary! { "K" => -1, "Columns" => 4 }.into()]),
+        }, zlib.finish().unwrap()).with_compression(false);
+        let path = build_single_page_pdf(Some(stream));
+        let actual = PdfPages::open(&path)
+            .unwrap()
+            .render(0)
+            .unwrap()
+            .into_luma8();
+        assert_eq!(actual.as_raw(), &[255, 0, 255, 255]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn malformed_ascii85_is_rejected_before_jpeg_decode() {
+        use lopdf::Object;
+        let mut stream = jpeg_xobject();
+        stream.set_content(b"invalid~~".to_vec());
+        stream.dict.set(
+            "Filter",
+            Object::Array(vec!["ASCII85Decode".into(), "DCTDecode".into()]),
+        );
+        let path = build_single_page_pdf(Some(stream));
+        let err = PdfPages::open(&path).unwrap().render(0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("image filter chain /ASCII85Decode"),
+            "{err}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn valid_wrapper_with_invalid_jpeg_returns_page_decode_error() {
+        use lopdf::Object;
+        let mut stream = jpeg_xobject();
+        stream.set_content(b"4E4F4A504547>".to_vec());
+        stream.dict.set(
+            "Filter",
+            Object::Array(vec!["ASCIIHexDecode".into(), "DCTDecode".into()]),
+        );
+        let path = build_single_page_pdf(Some(stream));
+        let err = PdfPages::open(&path).unwrap().render(0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("PDF page 1: JPEG (DCTDecode) decode failed"),
+            "{err}"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     /// GH#4 end-to-end: a 1-bpc `[/Indexed /DeviceRGB 1 <000000FFFFFF>]` image —
