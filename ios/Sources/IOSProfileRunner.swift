@@ -50,6 +50,8 @@ enum IOSProfileRunner {
             .replacingOccurrences(of: ":", with: "-")
         let receiptURL = documents.appendingPathComponent("focr-ios-profile-\(stamp).jsonl")
         let receipt = try JSONLReceipt(url: receiptURL)
+        let session = try NativeRecognitionSession.begin()
+        defer { session.finish() }
         let engine = Engine()
         let info = Engine.info()
         let bundle = Bundle.main

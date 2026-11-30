@@ -17,6 +17,52 @@ final class ConcurrencyTests: XCTestCase {
         XCTAssertEqual(fence.latestToken, 42)
     }
 
+    @MainActor
+    func testWholeDocumentOwnsTheNativeStopFlagUntilItsSessionFinishes() throws {
+        let first = try NativeRecognitionSession.begin()
+        defer { first.finish() }
+        XCTAssertThrowsError(try NativeRecognitionSession.begin())
+        first.cancel()
+        // Requesting a stop cannot admit another window until native work exits.
+        XCTAssertThrowsError(try NativeRecognitionSession.begin())
+        first.finish()
+        let second = try NativeRecognitionSession.begin()
+        defer { second.finish() }
+        first.finish()
+        XCTAssertThrowsError(try NativeRecognitionSession.begin())
+    }
+
+    @MainActor
+    func testCancelledForwardDoesNotOpenTheNextPage() async {
+        let engine = Engine()
+        let pending = Task { try await engine.recognize(imageData: Data()) }
+        pending.cancel()
+        do {
+            _ = try await pending.value
+            XCTFail("A stopped page entered recognition")
+        } catch is CancellationError {
+            // Cancellation wins even over the missing model.
+        } catch {
+            XCTFail("Unexpected page error: \(error)")
+        }
+    }
+
+    func testEndingADocumentKeepsFinishedPagesAndExplainsUnfinishedRows() {
+        var pages = (1...4).map { PageOutcome(id: $0) }
+        pages[0].state = .done(characters: 4, seconds: 0.5)
+        pages[0].text = "read"
+        pages[1].state = .skipped(reason: "invalid image")
+        pages[2].state = .running
+        for i in pages.indices { pages[i].stopIfUnfinished(reason: "cancelled") }
+        XCTAssertTrue(pages.allSatisfy(\.isTerminal))
+        XCTAssertEqual(pages[0].text, "read")
+        guard case .done = pages[0].state,
+              case .skipped("invalid image") = pages[1].state,
+              case .skipped("cancelled") = pages[2].state,
+              case .skipped("not started — cancelled") = pages[3].state
+        else { return XCTFail("The page ledger lost the reason a page was left unread") }
+    }
+
     func testCrossPageEnvelopePreservesRequestedSourcePageIdentity() throws {
         let json = #"""
         {

@@ -1211,8 +1211,10 @@ fn recognize_pdf_cross_page_envelope(
     validate_cross_page_selection(selected, pdf.pages.len())?;
     let mut images = Vec::with_capacity(selected.len());
     for &page in selected {
+        franken_ocr::cancel_checkpoint()?;
         images.push(pdf.pages.render(page as usize - 1)?);
     }
+    franken_ocr::cancel_checkpoint()?;
 
     let mut source = franken_ocr::page_source::PageSource::rasters(images)?;
     let output = engine

@@ -181,6 +181,34 @@ struct EngineError: LocalizedError {
     }
 }
 
+/// The native stop flag, progress callback and decode options belong to the
+/// process. Hold them for the whole document, including model loading and gaps
+/// between pages. Only its owning window can stop or release this session.
+@MainActor
+final class NativeRecognitionSession {
+    private static weak var active: NativeRecognitionSession?
+
+    private init() {}
+
+    static func begin() throws -> NativeRecognitionSession {
+        guard active == nil else {
+            throw EngineError(kind: .usage, message: "Another recognition is running. Finish or stop it first.")
+        }
+        let session = NativeRecognitionSession()
+        focr_reset_cancel()
+        active = session
+        return session
+    }
+
+    func cancel() {
+        if Self.active === self { focr_request_cancel() }
+    }
+
+    func finish() {
+        if Self.active === self { Self.active = nil }
+    }
+}
+
 /// Orders actor lifecycle messages by user intent rather than by the unspecified
 /// arrival order of unstructured Swift tasks.
 struct EngineLifecycleFence {
@@ -318,11 +346,10 @@ actor Engine {
         extractFigures: Bool = false,
         onProgress: (@Sendable (ProgressUpdate) -> Void)? = nil
     ) throws -> Recognition {
+        try Task.checkCancellation()
         guard let handle else {
             throw EngineError(kind: .modelNotFound, message: "no model is loaded")
         }
-        focr_reset_cancel()
-
         if let onProgress {
             Engine.observer.install(onProgress)
         }
@@ -382,6 +409,7 @@ actor Engine {
         sourcePages: [Int],
         onProgress: (@Sendable (ProgressUpdate) -> Void)? = nil
     ) throws -> CrossPageRecognition {
+        try Task.checkCancellation()
         guard let handle else {
             throw EngineError(kind: .modelNotFound, message: "no model is loaded")
         }
@@ -391,7 +419,6 @@ actor Engine {
             }
             return value
         }
-        focr_reset_cancel()
         if let onProgress { Engine.observer.install(onProgress) }
         defer { Engine.observer.clear() }
 
@@ -417,10 +444,6 @@ actor Engine {
             expectedSourcePages: sourcePages
         )
     }
-
-    /// Ask the in-flight recognition to stop. It observes the request at its
-    /// next checkpoint and throws `.cancelled`.
-    nonisolated func requestCancel() { focr_request_cancel() }
 
     // ── PDF ────────────────────────────────────────────────────────────────
 

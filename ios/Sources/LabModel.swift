@@ -239,6 +239,14 @@ struct PageOutcome: Identifiable {
         sourceName.map { "Image \(id) · \($0)" } ?? "Page \(id)"
     }
 
+    mutating func stopIfUnfinished(reason: String) {
+        switch state {
+        case .queued: state = .skipped(reason: "not started — \(reason)")
+        case .running: state = .skipped(reason: reason)
+        case .done, .skipped: break
+        }
+    }
+
     var isTerminal: Bool {
         switch state {
         case .done, .skipped: true
@@ -378,6 +386,7 @@ final class LabModel {
     private var timer: Timer?
     private var runStartedAt: Date?
     private var recognizeTask: Task<Void, Never>?
+    private var nativeSession: NativeRecognitionSession?
     private let runActivity = OCRActivityController.shared
     /// Guards against a stale run publishing over a newer one.
     private var generation = 0
@@ -887,6 +896,46 @@ final class LabModel {
 
     func recognize() {
         guard canRecognize else { return }
+        // Seed the per-page rows up front so the whole plan is visible from the
+        // first second: you can see it is going to do 40 pages before it starts.
+        // A bad page spec is a usage error reported here, before any work.
+        let pages: [Int]
+        if pdf != nil {
+            do {
+                pages = try selectedPages()
+            } catch {
+                statusKind = .warn
+                status = error.localizedDescription
+                return
+            }
+            if pages.isEmpty {
+                statusKind = .warn
+                status = "That page selection matched no pages."
+                return
+            }
+        } else if isImageBatch {
+            pages = Array(1...imageBatch.count)
+        } else {
+            pages = []
+        }
+        if pdf != nil,
+           crossPageContext,
+           spec.id == "unlimited-ocr",
+           pages.count > Self.maxCrossPagePages {
+            statusKind = .warn
+            status = "Cross-page context is bounded to \(Self.maxCrossPagePages) pages on Apple devices. "
+                + "Select a shorter range or turn it off."
+            return
+        }
+        let session: NativeRecognitionSession
+        do {
+            session = try NativeRecognitionSession.begin()
+        } catch {
+            statusKind = .warn
+            status = error.localizedDescription
+            return
+        }
+        nativeSession = session
         previewGeneration &+= 1
         generation += 1
         let runGeneration = generation
@@ -904,43 +953,8 @@ final class LabModel {
         statusKind = .neutral
         status = "Working…"
 
-        // Seed the per-page rows up front so the whole plan is visible from the
-        // first second: you can see it is going to do 40 pages before it starts.
-        // A bad page spec is a usage error reported here, before any work.
-        let pages: [Int]
-        if pdf != nil {
-            do {
-                pages = try selectedPages()
-            } catch {
-                isRecognizing = false
-                statusKind = .warn
-                status = error.localizedDescription
-                return
-            }
-            if pages.isEmpty {
-                isRecognizing = false
-                statusKind = .warn
-                status = "That page selection matched no pages."
-                return
-            }
-        } else if isImageBatch {
-            pages = Array(1...imageBatch.count)
-        } else {
-            pages = []
-        }
-        isCrossPageRun = false
         pageOutcomes = pages.map { page in
             PageOutcome(id: page, sourceName: isImageBatch ? imageBatch[page - 1].name : nil)
-        }
-        if pdf != nil,
-           crossPageContext,
-           spec.id == "unlimited-ocr",
-           pages.count > Self.maxCrossPagePages {
-            isRecognizing = false
-            statusKind = .warn
-            status = "Cross-page context is bounded to \(Self.maxCrossPagePages) pages on Apple devices. "
-                + "Select a shorter range or turn it off."
-            return
         }
         isCrossPageRun = pdf != nil
             && crossPageContext
@@ -967,6 +981,7 @@ final class LabModel {
         }
 
         recognizeTask = Task { [weak self] in
+            defer { session.finish() }
             guard let self else { return }
             defer {
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -974,15 +989,20 @@ final class LabModel {
                 self.timer = nil
                 self.isRecognizing = false
                 self.recognizeTask = nil
+                self.nativeSession = nil
+                self.currentPageIndex = nil
                 self.progress = nil
                 self.estimatedRemainingSeconds = nil
                 self.runStartedAt = nil
                 self.isCrossPageRun = false
             }
             do {
+                try Task.checkCancellation()
                 let beganWarm = await self.engine.isLoaded
                 self.eta.setBeganWarm(beganWarm)
+                try Task.checkCancellation()
                 try await self.ensureEngineLoaded(lifecycleToken: lifecycleToken)
+                try Task.checkCancellation()
                 // Per-RUN options. These are process-global setters that apply
                 // to the next recognition, so applying them only at engine load
                 // would silently ignore a toggle flipped afterwards.
@@ -998,27 +1018,29 @@ final class LabModel {
                 } else {
                     try await self.recognizeSingleImage(generation: runGeneration)
                 }
-            } catch let error as EngineError where error.isCancellation {
-                guard runGeneration == self.generation else { return }
-                self.statusKind = .warn
-                let units = self.isImageBatch ? "images" : "pages"
-                self.status = self.pageOutcomes.isEmpty
-                    ? "Cancelled."
-                    : "Cancelled after \(self.completedPageCount) of \(self.pageOutcomes.count) \(units)."
-                self.runActivity.finish(
-                    status: .cancelled,
-                    headline: "Recognition stopped",
-                    detail: self.status
-                )
             } catch {
                 guard runGeneration == self.generation else { return }
-                self.statusKind = .err
-                self.status = error.localizedDescription
-                self.runActivity.finish(
-                    status: .failed,
-                    headline: "Vision reactor interrupted",
-                    detail: "Open FrankenOCR to retry"
-                )
+                let cancelled = Task.isCancelled || (error as? EngineError)?.isCancellation == true
+                let reason = cancelled ? "cancelled" : error.localizedDescription
+                for index in self.pageOutcomes.indices {
+                    self.pageOutcomes[index].stopIfUnfinished(reason: reason)
+                }
+                if cancelled {
+                    self.statusKind = .warn
+                    let units = self.isImageBatch ? "images" : "pages"
+                    self.status = self.pageOutcomes.isEmpty
+                        ? "Cancelled."
+                        : "Cancelled after \(self.completedPageCount) of \(self.pageOutcomes.count) \(units)."
+                    self.runActivity.finish(status: .cancelled, headline: "Recognition stopped", detail: self.status)
+                } else {
+                    self.statusKind = .err
+                    self.status = error.localizedDescription
+                    self.runActivity.finish(
+                        status: .failed,
+                        headline: "Vision reactor interrupted",
+                        detail: "Open FrankenOCR to retry"
+                    )
+                }
             }
         }
     }
@@ -1034,7 +1056,8 @@ final class LabModel {
             extractFigures: shouldRequestFigureExtraction
         ) { [weak self] update in
             Task { @MainActor [weak self] in
-                guard let self, runGeneration == self.generation else { return }
+                guard let self, self.isRecognizing, runGeneration == self.generation,
+                      self.recognizeTask?.isCancelled == false else { return }
                 self.progress = update
                 self.refreshETA()
                 self.publishActivity(update)
@@ -1100,7 +1123,8 @@ final class LabModel {
                     extractFigures: shouldRequestFigureExtraction
                 ) { [weak self] update in
                     Task { @MainActor [weak self] in
-                        guard let self, runGeneration == self.generation else { return }
+                        guard let self, self.isRecognizing, runGeneration == self.generation,
+                              self.recognizeTask?.isCancelled == false else { return }
                         self.progress = update
                         self.refreshETA()
                         self.publishActivity(update)
@@ -1120,6 +1144,8 @@ final class LabModel {
                     sourceName: item.name
                 )
                 recognition = result.withoutFigurePayloads()
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as EngineError where error.isFatalToDocument {
                 throw error
             } catch {
@@ -1205,6 +1231,7 @@ final class LabModel {
                 continue
             }
 
+            try Task.checkCancellation()
             // Show the page currently being read.
             previewPage = page
             previewImage = UIImage(data: png)
@@ -1217,7 +1244,8 @@ final class LabModel {
                     extractFigures: shouldRequestFigureExtraction
                 ) { [weak self] update in
                     Task { @MainActor [weak self] in
-                        guard let self, runGeneration == self.generation else { return }
+                        guard let self, self.isRecognizing, runGeneration == self.generation,
+                              self.recognizeTask?.isCancelled == false else { return }
                         self.progress = update
                         self.refreshETA()
                         self.publishActivity(update)
@@ -1234,6 +1262,8 @@ final class LabModel {
                 // Keep the most recent page's layout for the box overlay.
                 retainFigures(from: result, sourceNumber: page, sourceName: nil)
                 recognition = result.withoutFigurePayloads()
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as EngineError where error.isFatalToDocument {
                 // Mirrors `pdf::is_fatal_to_document`. A missing model or a
                 // format mismatch is the DOCUMENT's problem: skipping 300 pages
@@ -1311,13 +1341,15 @@ final class LabModel {
                 sourcePages: sourcePages
             ) { [weak self] update in
                 Task { @MainActor [weak self] in
-                    guard let self, runGeneration == self.generation else { return }
+                    guard let self, self.isRecognizing, runGeneration == self.generation,
+                          self.recognizeTask?.isCancelled == false else { return }
                     self.progress = update
                     self.refreshETA()
                     self.publishActivity(update)
                 }
             }
         } catch {
+            if Task.isCancelled || (error as? EngineError)?.isCancellation == true { throw error }
             let reason = "shared-context pass failed: \(error.localizedDescription)"
             for index in pageOutcomes.indices {
                 pageOutcomes[index].state = .skipped(reason: reason)
@@ -1471,7 +1503,9 @@ final class LabModel {
     }
 
     func cancel() {
-        engine.requestCancel()
+        guard let recognizeTask, let nativeSession else { return }
+        recognizeTask.cancel()
+        nativeSession.cancel()
         status = "Stopping at the next checkpoint…"
         statusKind = .warn
     }
