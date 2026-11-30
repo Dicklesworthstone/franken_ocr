@@ -885,6 +885,13 @@ impl WindowResume {
             lo,
             mut retained,
         } = serde::Deserialize::deserialize(state).map_err(|e| bad(e.to_string()))?;
+        let pages = doc.windows.last().map_or(0, |w| w.pages.end);
+        if index != doc.windows.len() || lo != pages {
+            return Err(bad(format!(
+                "boundary expects {index} windows and {lo} pages, journal has {} windows and {pages} pages",
+                doc.windows.len()
+            )));
+        }
         let (carried, tails) = blobs
             .split_first()
             .ok_or_else(|| bad("no carried page".into()))?;

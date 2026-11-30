@@ -13,14 +13,14 @@
 //! the document so far, so a checkpoint holds only what crosses the boundary
 //! and stays the same size however long the document gets. A window's lines
 //! are appended before the checkpoint that counts them is written, so after a
-//! crash the journal holds at least the checkpoint's lines;
-//! [`Journal::reopen`] cuts it back to that count.
+//! crash the journal holds at least the checkpoint's lines. New checkpoints
+//! bind those exact bytes by SHA-256 before a continuation trims the suffix.
 //!
 //! All of it happens between windows, on the document loop's thread, in plain
 //! blocking `std::fs` calls ([`DocumentRun`]).
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -337,6 +337,7 @@ fn sync_parent(path: &Path) {
 pub struct Journal {
     path: PathBuf,
     lines: usize,
+    digest: Sha256,
 }
 
 impl Journal {
@@ -352,6 +353,7 @@ impl Journal {
         Ok(Self {
             path: path.to_path_buf(),
             lines: 0,
+            digest: Sha256::new(),
         })
     }
 
@@ -364,30 +366,34 @@ impl Journal {
     /// [`FocrError::Other`] when it holds fewer than `lines` whole lines,
     /// or any I/O error.
     pub fn reopen(path: &Path, lines: usize) -> FocrResult<(Self, Vec<serde_json::Value>)> {
-        let (mut values, ends) = whole_lines(path)?;
-        if values.len() < lines {
-            return Err(FocrError::Other(anyhow::anyhow!(
-                "document journal {} holds {} whole lines, its checkpoint counts {lines}",
-                path.display(),
-                values.len()
-            )));
-        }
-        values.truncate(lines);
-        let end = lines.checked_sub(1).map_or(0, |last| ends[last]);
-        std::fs::OpenOptions::new()
+        Self::reopen_validated(path, lines, |values, _| Ok(values))
+    }
+
+    /// Read only the committed prefix, then validate the pair before changing
+    /// either file. A rejected resume leaves later windows available to recover.
+    fn reopen_validated<T>(
+        path: &Path,
+        lines: usize,
+        validate: impl FnOnce(Vec<serde_json::Value>, &Sha256) -> FocrResult<T>,
+    ) -> FocrResult<(Self, T)> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .open(path)
-            .and_then(|file| {
-                file.set_len(end as u64)?;
-                file.sync_all()
-            })
+            .map_err(io_error(path, "open"))?;
+        let mut digest = Sha256::new();
+        let (values, end) = read_lines(path, &file, Some(lines), |line| digest.update(line))?;
+        let validated = validate(values, &digest)?;
+        file.set_len(end)
+            .and_then(|()| file.sync_all())
             .map_err(io_error(path, "truncate"))?;
         Ok((
             Self {
                 path: path.to_path_buf(),
                 lines,
+                digest,
             },
-            values,
+            validated,
         ))
     }
 
@@ -409,6 +415,7 @@ impl Journal {
                 file.sync_all()
             })
             .map_err(io_error(&self.path, "append to"))?;
+        self.digest.update(&bytes);
         self.lines += values.len();
         Ok(())
     }
@@ -426,30 +433,49 @@ impl Journal {
     }
 }
 
-/// The whole lines of the journal at `path` and where each ends: a crash can
-/// tear the last line, which is no line yet.
-///
-/// # Errors
-/// A whole line that does not parse, or any I/O error.
-fn whole_lines(path: &Path) -> FocrResult<(Vec<serde_json::Value>, Vec<usize>)> {
-    let bytes = std::fs::read(path).map_err(io_error(path, "read"))?;
-    let (mut values, mut ends) = (Vec::new(), Vec::new());
+/// Read complete NDJSON lines. A checkpoint counts an exact prefix: bytes
+/// after it are uncommitted, even if they contain a malformed complete line.
+fn read_lines(
+    path: &Path,
+    file: &std::fs::File,
+    count: Option<usize>,
+    mut observe: impl FnMut(&[u8]),
+) -> FocrResult<(Vec<serde_json::Value>, u64)> {
+    let mut reader = BufReader::new(file);
+    let mut values = Vec::new();
+    let mut bytes = Vec::new();
     let mut end = 0;
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        if line.last() != Some(&b'\n') {
+    while count != Some(values.len()) {
+        bytes.clear();
+        reader
+            .read_until(b'\n', &mut bytes)
+            .map_err(io_error(path, "read"))?;
+        if bytes.last() != Some(&b'\n') {
+            if let Some(lines) = count {
+                return Err(FocrError::Other(anyhow::anyhow!(
+                    "document journal {} holds {} whole lines, its checkpoint counts {lines}",
+                    path.display(),
+                    values.len()
+                )));
+            }
             break;
         }
-        values.push(serde_json::from_slice(line).map_err(|e| {
+        values.push(serde_json::from_slice(&bytes).map_err(|e| {
             FocrError::Other(anyhow::anyhow!(
                 "document journal {}: line {}: {e}",
                 path.display(),
                 values.len() + 1
             ))
         })?);
-        end += line.len();
-        ends.push(end);
+        observe(&bytes);
+        end += bytes.len() as u64;
     }
-    Ok((values, ends))
+    Ok((values, end))
+}
+
+fn whole_lines(path: &Path) -> FocrResult<Vec<serde_json::Value>> {
+    let file = std::fs::File::open(path).map_err(io_error(path, "read"))?;
+    read_lines(path, &file, None, |_| {}).map(|(lines, _)| lines)
 }
 
 /// The key fields that name the document: pages of another document are no
@@ -633,6 +659,10 @@ impl JournalLine {
 struct RunState {
     /// The journal lines this checkpoint counts.
     journal_lines: usize,
+    /// SHA-256 of exactly those NDJSON lines, including their newlines.
+    /// Older checkpoints can still be matched by key and window structure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_sha256: Option<String>,
     /// [`WindowBoundary::encode`]'s state.
     boundary: serde_json::Value,
     /// The boundary's carried page, read but owned by no window yet.
@@ -656,7 +686,7 @@ pub struct JournalSummary {
 /// # Errors
 /// A whole line that does not parse, or any I/O error.
 pub fn journal_summary(path: &Path) -> FocrResult<JournalSummary> {
-    let (lines, _) = whole_lines(path)?;
+    let lines = whole_lines(path)?;
     let journal = replay(&lines)?;
     Ok(JournalSummary {
         pages: journal.pages.len(),
@@ -694,15 +724,39 @@ fn replay(lines: &[serde_json::Value]) -> FocrResult<Replay> {
         })?;
         match line {
             JournalLine::Key { key, command } => {
+                if !open.is_empty()
+                    || replay.key.as_ref().is_some_and(|old| {
+                        DOCUMENT_FIELDS
+                            .iter()
+                            .any(|field| old.get(field) != key.get(field))
+                    })
+                {
+                    return Err(FocrError::Other(anyhow::anyhow!(
+                        "document journal: misplaced or unrelated key on line {}", n + 1
+                    )));
+                }
                 replay.key = Some(key);
                 replay.command = command;
-                if replay.closed == n {
-                    replay.closed = n + 1;
-                }
+                replay.closed = n + 1;
             }
             JournalLine::Page(page) => open.push(*page),
             JournalLine::Window { record } => {
                 let mut record = *record;
+                let index = replay.doc.windows.len();
+                let lo = replay.pages.len();
+                if replay.key.is_none()
+                    || open.is_empty()
+                    || record.stats.index != index
+                    || record.stats.pages != (lo..lo + open.len())
+                    || open.iter().enumerate().any(|(i, p)| {
+                        p.window != index || p.run_index != lo + i + 1
+                    })
+                {
+                    return Err(FocrError::Other(anyhow::anyhow!(
+                        "document journal: window {index} has inconsistent page records on line {}",
+                        n + 1
+                    )));
+                }
                 record.bodies = open.iter().filter_map(|p| p.body.clone()).collect();
                 replay.doc.absorb(record);
                 replay.pages.append(&mut open);
@@ -786,7 +840,7 @@ impl DocumentRun {
         if !self.journal_path.exists() {
             return Ok(None);
         }
-        let (lines, _) = whole_lines(&self.journal_path)?;
+        let lines = whole_lines(&self.journal_path)?;
         replay(&lines).map(Some)
     }
 
@@ -834,16 +888,39 @@ impl DocumentRun {
         }
         let state: RunState = serde::Deserialize::deserialize(&saved.state)
             .map_err(|e| self.refusal(&format!("document checkpoint: {e}")))?;
-        let (journal, lines) = Journal::reopen(&self.journal_path, state.journal_lines)
-            .map_err(|e| self.refusal(&e.to_string()))?;
-        let Replay {
-            pages, doc, closed, ..
-        } = replay(&lines).map_err(|e| self.refusal(&e.to_string()))?;
-        if closed != lines.len() {
-            return Err(self.refusal("the checkpoint counts a window the journal does not close"));
-        }
-        let from = WindowResume::from_checkpoint(&state.boundary, &saved.blobs, doc)
-            .map_err(|e| self.refusal(&e.to_string()))?;
+        let (journal, (pages, from)) = Journal::reopen_validated(
+            &self.journal_path,
+            state.journal_lines,
+            |lines, digest| {
+                if let Some(want) = &state.journal_sha256
+                    && *want != hex(&digest.clone().finalize())
+                {
+                    return Err(FocrError::Other(anyhow::anyhow!(
+                        "the journal prefix does not match the checkpoint's SHA-256"
+                    )));
+                }
+                let Replay {
+                    key,
+                    pages,
+                    doc,
+                    closed,
+                    ..
+                } = replay(&lines)?;
+                if key.as_ref() != Some(&saved.key) {
+                    return Err(FocrError::Other(anyhow::anyhow!(
+                        "the journal and checkpoint have different resume keys"
+                    )));
+                }
+                if closed != lines.len() {
+                    return Err(FocrError::Other(anyhow::anyhow!(
+                        "the checkpoint counts a window the journal does not close"
+                    )));
+                }
+                let from = WindowResume::from_checkpoint(&state.boundary, &saved.blobs, doc)?;
+                Ok((pages, from))
+            },
+        )
+        .map_err(|e| self.refusal(&e.to_string()))?;
         self.journal = Some(journal);
         Ok(Some(Resumed {
             pages,
@@ -948,6 +1025,7 @@ impl DocumentRun {
         let (boundary_state, blobs) = boundary.encode();
         let state = RunState {
             journal_lines: journal.lines(),
+            journal_sha256: Some(hex(&journal.digest.clone().finalize())),
             boundary: boundary_state,
             carried_page: carried.clone(),
         };
@@ -1278,10 +1356,72 @@ mod tests {
             let (_, resumed) = DocumentRun::open(&files, key(1), ResumePolicy::IfMatching).unwrap();
             assert_eq!(resumed.expect("resumable").pages.len(), 2);
             assert_eq!(
-                whole_lines(&files.journal).unwrap().0.len(),
+                whole_lines(&files.journal).unwrap().len(),
                 5,
                 "the key and two windows of two lines each"
             );
+        }
+
+        #[test]
+        fn changed_committed_text_is_refused_without_discarding_later_pages() {
+            let dir = scratch("changed-prefix");
+            let files = interrupted(&dir, 2);
+            let mut text = std::fs::read_to_string(&files.journal).unwrap();
+            assert!(text.contains("body 0"));
+            text = text.replace("body 0", "body X");
+            text.push_str("{\"kind\":\"unfinished\"}\n");
+            std::fs::write(&files.journal, &text).unwrap();
+
+            let why = refusal(DocumentRun::open(&files, key(1), ResumePolicy::IfMatching));
+            assert!(why.contains("journal prefix"), "{why}");
+            assert_eq!(std::fs::read_to_string(&files.journal).unwrap(), text);
+        }
+
+        #[test]
+        fn matching_prefix_recovers_despite_invalid_bytes_in_the_uncommitted_suffix() {
+            use std::io::Write as _;
+            let dir = scratch("invalid-tail");
+            let files = interrupted(&dir, 2);
+            let prefix = std::fs::read(&files.journal).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&files.journal)
+                .unwrap()
+                .write_all(b"bad JSON\n\xff\x00")
+                .unwrap();
+            let (_, resumed) = DocumentRun::open(&files, key(1), ResumePolicy::IfMatching).unwrap();
+            assert_eq!(resumed.unwrap().pages, [page(0, 0), page(1, 1)]);
+            assert_eq!(std::fs::read(&files.journal).unwrap(), prefix);
+        }
+
+        #[test]
+        fn legacy_checkpoint_requires_the_journals_key_and_window_boundary() {
+            let dir = scratch("legacy-prefix");
+            let files = interrupted(&dir, 2);
+            let mut checkpoint = Checkpoint::read(&files.checkpoint).unwrap();
+            checkpoint
+                .state
+                .as_object_mut()
+                .unwrap()
+                .remove("journal_sha256");
+            checkpoint.write(&files.checkpoint).unwrap();
+            let (_, resumed) = DocumentRun::open(&files, key(1), ResumePolicy::IfMatching).unwrap();
+            assert_eq!(resumed.unwrap().from.next_page(), 2);
+
+            let original = std::fs::read_to_string(&files.journal).unwrap();
+            let foreign = original.replace("\"abc\"", "\"def\"");
+            assert_ne!(original, foreign);
+            std::fs::write(&files.journal, &foreign).unwrap();
+            let why = refusal(DocumentRun::open(&files, key(1), ResumePolicy::IfMatching));
+            assert!(why.contains("different resume keys"), "{why}");
+            assert_eq!(std::fs::read_to_string(&files.journal).unwrap(), foreign);
+
+            std::fs::write(&files.journal, &original).unwrap();
+            checkpoint.state["boundary"]["lo"] = 1.into();
+            checkpoint.write(&files.checkpoint).unwrap();
+            let why = refusal(DocumentRun::open(&files, key(1), ResumePolicy::IfMatching));
+            assert!(why.contains("boundary expects"), "{why}");
+            assert_eq!(std::fs::read_to_string(&files.journal).unwrap(), original);
         }
 
         #[test]
@@ -1299,7 +1439,7 @@ mod tests {
             assert_eq!(resumed.read(), [read(0), read(1)]);
             assert_eq!(resumed.from.next_page(), 2);
             // The next line says which key wrote what follows.
-            let (lines, _) = whole_lines(&files.journal).unwrap();
+            let lines = whole_lines(&files.journal).unwrap();
             assert_eq!(replay(&lines).unwrap().key, Some(key(2)));
         }
 
