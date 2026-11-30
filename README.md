@@ -400,6 +400,10 @@ one form feed (U+000C) between pages. Blank and image-only pages contribute an
 empty string, preserving their place. Use `focr ocr` for text in scanned images.
 
 The extractor reads Unicode mappings, including ligatures, from PDF fonts.
+Embedded `ToUnicode` maps can inherit another embedded map through `UseCMap`;
+later character mappings override earlier ones while preserving the surrounding
+range. Declared code spaces determine character widths, including mixed-width
+encodings. Named external CMaps are not loaded.
 It can also read an embedded Type1C font's character encoding and glyph names.
 Lines follow the PDF's drawing order. Within a horizontal left-to-right line,
 glyph positions help order text fragments and recover word spacing. Multi-column

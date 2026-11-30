@@ -1,10 +1,15 @@
 //! Decode character codes in PDF text-show operators (ISO 32000-1 §9.10).
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use lopdf::{Dictionary, Document, Encoding, Object, content::Content, dictionary};
+use lopdf::{Dictionary, Document, Encoding, Object, Stream, content::Content, dictionary};
 
 const MAX_CMAP_BYTES: usize = 4 << 20;
+const MAX_CMAP_CHAIN_BYTES: usize = 16 << 20;
+const MAX_CMAP_DEPTH: usize = 16;
+const MAX_CMAP_RANGES: usize = 65_536;
+const MAX_CODESPACE_RANGES: usize = 256;
 const MAX_FONT_PROGRAM_BYTES: usize = 16 << 20;
 const MAX_STRING_BYTES: usize = 16 << 20;
 
@@ -41,11 +46,7 @@ impl<'a> TextFont<'a> {
                 .get_deref(b"ToUnicode", doc)
                 .and_then(Object::as_stream)
                 .map_err(|e| format!("invalid ToUnicode stream: {e}"))?;
-            if stream.dict.has(b"UseCMap") {
-                return Err("inherited ToUnicode CMaps are unsupported".into());
-            }
-            let bytes = super::digital::stream_bytes(stream, MAX_CMAP_BYTES)?;
-            let map = UnicodeMap::parse(&bytes)?;
+            let map = UnicodeMap::from_stream(doc, stream)?;
             if font.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0") {
                 return Ok(Decoder::Unicode(map));
             }
@@ -480,10 +481,46 @@ fn glyph_text(doc: &Document, name: &[u8]) -> Option<String> {
     Some(text)
 }
 
+#[derive(Default)]
 struct UnicodeMap {
-    // (source-code length, lower bound) => (upper bound, destination).
-    // A four-byte bfrange need not allocate billions of reverse mappings.
-    ranges: BTreeMap<(usize, u32), (u32, Destination)>,
+    // Disjoint source intervals, indexed by (code width, lower bound). Later
+    // mappings override earlier ones without masking the surviving tails.
+    // Even a four-byte bfrange never expands into billions of mappings.
+    ranges: BTreeMap<(usize, u32), MappedRange>,
+    codespaces: Vec<CodeSpace>,
+}
+
+#[derive(Clone)]
+struct MappedRange {
+    hi: u32,
+    // Splitting an interval must retain the original destination offset.
+    origin: u32,
+    destination: Arc<Destination>,
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct CodeSpace {
+    width: usize,
+    lo: [u8; 4],
+    hi: [u8; 4],
+}
+
+impl CodeSpace {
+    fn contains(&self, bytes: &[u8]) -> bool {
+        bytes.len() == self.width
+            && bytes.iter().enumerate().all(|(i, byte)| {
+                let index = 4 - self.width + i;
+                (self.lo[index]..=self.hi[index]).contains(byte)
+            })
+    }
+
+    fn overlaps_prefix(&self, other: &Self) -> bool {
+        (0..self.width.min(other.width)).all(|i| {
+            let a = 4 - self.width + i;
+            let b = 4 - other.width + i;
+            self.lo[a] <= other.hi[b] && other.lo[b] <= self.hi[a]
+        })
+    }
 }
 
 enum Destination {
@@ -522,17 +559,101 @@ fn unicode(bytes: &[u8]) -> Result<String, String> {
 }
 
 impl UnicodeMap {
+    fn from_stream(doc: &Document, stream: &Stream) -> Result<Self, String> {
+        let mut remaining = MAX_CMAP_CHAIN_BYTES;
+        Self::load(doc, stream, &mut Vec::new(), &mut remaining)?.require_mappings()
+    }
+
+    fn load(
+        doc: &Document,
+        stream: &Stream,
+        chain: &mut Vec<*const Stream>,
+        remaining: &mut usize,
+    ) -> Result<Self, String> {
+        let id = std::ptr::from_ref(stream);
+        if chain.contains(&id) {
+            return Err("recursive ToUnicode UseCMap".into());
+        }
+        if chain.len() >= MAX_CMAP_DEPTH {
+            return Err("ToUnicode UseCMap nesting limit exceeded".into());
+        }
+        chain.push(id);
+        let bytes = super::digital::stream_bytes(stream, (*remaining).min(MAX_CMAP_BYTES))?;
+        *remaining -= bytes.len();
+        let base = if stream.dict.has(b"UseCMap") {
+            let object = stream
+                .dict
+                .get_deref(b"UseCMap", doc)
+                .map_err(|e| format!("invalid ToUnicode UseCMap: {e}"))?;
+            let stream = object.as_stream().map_err(|_| {
+                "ToUnicode UseCMap must reference an embedded CMap; named external CMaps are unsupported"
+                    .to_string()
+            })?;
+            Some(Self::load(doc, stream, chain, remaining)?)
+        } else {
+            None
+        };
+        let result = Self::parse_with_base(&bytes, base);
+        chain.pop();
+        result
+    }
+
+    #[cfg(test)]
     fn parse(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse_with_base(bytes, None)?.require_mappings()
+    }
+
+    fn parse_with_base(bytes: &[u8], base: Option<Self>) -> Result<Self, String> {
+        if bytes.len() > MAX_CMAP_BYTES {
+            return Err("ToUnicode CMap exceeds the size limit".into());
+        }
         let content =
             Content::decode_strict(bytes).map_err(|e| format!("invalid ToUnicode CMap: {e}"))?;
-        let mut ranges = BTreeMap::new();
+        let inherited = base.is_some();
+        let mut map = base.unwrap_or_default();
+        let mut codespaces = Vec::new();
+        let mut seen_mapping = false;
+        let mut seen_usecmap = false;
         for op in content.operations {
             let stride = match op.operator.as_str() {
                 "endbfchar" => 2,
                 "endbfrange" => 3,
-                "usecmap" => return Err("inherited ToUnicode CMaps are unsupported".into()),
+                "endcodespacerange" => {
+                    if !op.operands.len().is_multiple_of(2) {
+                        return Err("truncated codespace range in ToUnicode CMap".into());
+                    }
+                    for row in op.operands.chunks_exact(2) {
+                        let (width, lo) = source(&row[0])?;
+                        let (end_width, hi) = source(&row[1])?;
+                        let lo = lo.to_be_bytes();
+                        let hi = hi.to_be_bytes();
+                        if width != end_width || lo.iter().zip(hi).any(|(&a, b)| a > b) {
+                            return Err("invalid codespace range in ToUnicode CMap".into());
+                        }
+                        if codespaces.len() >= MAX_CODESPACE_RANGES {
+                            return Err("ToUnicode codespace range limit exceeded".into());
+                        }
+                        codespaces.push(CodeSpace { width, lo, hi });
+                    }
+                    continue;
+                }
+                "usecmap" => {
+                    if !inherited {
+                        return Err("ToUnicode usecmap has no embedded UseCMap resource".into());
+                    }
+                    if seen_mapping
+                        || seen_usecmap
+                        || op.operands.len() != 1
+                        || op.operands[0].as_name().is_err()
+                    {
+                        return Err("invalid ToUnicode usecmap operator".into());
+                    }
+                    seen_usecmap = true;
+                    continue;
+                }
                 _ => continue,
             };
+            seen_mapping = true;
             if op.operands.len() % stride != 0 {
                 return Err("truncated entry in ToUnicode CMap".into());
             }
@@ -568,13 +689,92 @@ impl UnicodeMap {
                     }
                     _ => return Err("invalid destination in ToUnicode CMap".into()),
                 };
-                ranges.insert((width, lo), (hi, destination));
+                map.insert(width, lo, hi, destination)?;
             }
         }
-        if ranges.is_empty() {
+        if !codespaces.is_empty() {
+            codespaces.sort();
+            codespaces.dedup();
+            for (i, space) in codespaces.iter().enumerate() {
+                if codespaces[..i]
+                    .iter()
+                    .any(|other| space.overlaps_prefix(other))
+                {
+                    return Err("overlapping codespace ranges in ToUnicode CMap".into());
+                }
+            }
+            if !map.codespaces.is_empty() && codespaces != map.codespaces {
+                return Err("ToUnicode CMap redefines its inherited codespace".into());
+            }
+            map.codespaces = codespaces;
+        }
+        Ok(map)
+    }
+
+    fn require_mappings(self) -> Result<Self, String> {
+        if self.ranges.is_empty() {
             return Err("ToUnicode CMap contains no character mappings".into());
         }
-        Ok(Self { ranges })
+        Ok(self)
+    }
+
+    /// Adobe TN 5014 allows overlapping mappings: the last definition wins.
+    /// Keep disjoint intervals and share destination arrays when splitting, so
+    /// overriding one CID neither drops the old tail nor copies a large map.
+    fn insert(
+        &mut self,
+        width: usize,
+        lo: u32,
+        hi: u32,
+        destination: Destination,
+    ) -> Result<(), String> {
+        let mut overlaps = Vec::new();
+        if let Some((&key, range)) = self.ranges.range((width, 0)..(width, lo)).next_back()
+            && range.hi >= lo
+        {
+            overlaps.push(key);
+        }
+        overlaps.extend(
+            self.ranges
+                .range((width, lo)..=(width, hi))
+                .map(|(&key, _)| key),
+        );
+        for key in overlaps {
+            if let Some(range) = self.ranges.remove(&key) {
+                if key.1 < lo {
+                    self.ranges.insert(
+                        key,
+                        MappedRange {
+                            hi: lo - 1,
+                            ..range.clone()
+                        },
+                    );
+                }
+                if range.hi > hi {
+                    self.ranges.insert((width, hi + 1), range);
+                }
+            }
+        }
+        self.ranges.insert(
+            (width, lo),
+            MappedRange {
+                hi,
+                origin: lo,
+                destination: Arc::new(destination),
+            },
+        );
+        if self.ranges.len() > MAX_CMAP_RANGES {
+            return Err("ToUnicode mapping range limit exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn mapping(&self, width: usize, code: u32) -> Option<&MappedRange> {
+        self.ranges
+            .range((width, 0)..=(width, code))
+            .next_back()
+            .map(|(_, range)| range)
+            .filter(|range| code <= range.hi)
     }
 
     fn decode(&self, mut bytes: &[u8]) -> Result<String, String> {
@@ -585,16 +785,24 @@ impl UnicodeMap {
             for (i, &b) in bytes.iter().take(4).enumerate() {
                 code = (code << 8) | u32::from(b);
                 let width = i + 1;
-                let Some((&(_, lo), (hi, target))) =
-                    self.ranges.range((width, 0)..=(width, code)).next_back()
-                else {
-                    continue;
-                };
-                if code > *hi {
+                // A mapping for a short prefix does not determine how many
+                // bytes the font consumes. Declared codespaces do; their
+                // bounds are tested per byte (ISO 32000-1, 9.7.6.2).
+                if !self.codespaces.is_empty()
+                    && !self.codespaces.iter().any(|s| s.contains(&bytes[..width]))
+                {
                     continue;
                 }
-                let offset = code - lo;
-                match target {
+                let Some(range) = self.mapping(width, code) else {
+                    if !self.codespaces.is_empty() {
+                        return Err("character code missing from ToUnicode CMap".into());
+                    }
+                    // Tolerate legacy CMaps omitting codespaces, as before,
+                    // but never resynchronize a declared, unmapped code.
+                    continue;
+                };
+                let offset = code - range.origin;
+                match range.destination.as_ref() {
                     Destination::Text(value) => append(
                         &mut text,
                         value.as_deref().ok_or("invalid ToUnicode destination")?,
@@ -711,6 +919,205 @@ mod tests {
         assert_eq!(map.decode(&[1, 1, 2, 1, 2, 0]).unwrap(), "😁文中");
         assert!(map.decode(&[2]).is_err());
         assert!(UnicodeMap::parse(b"1 beginbfrange <02> <00> <0066> endbfrange").is_err());
+    }
+
+    #[test]
+    fn later_cmap_mappings_override_without_losing_range_tails() {
+        let map = UnicodeMap::parse(
+            b"1 beginbfrange <0000> <0005> <0041> endbfrange
+              1 beginbfchar <0001> <0078> endbfchar",
+        )
+        .unwrap();
+        assert_eq!(map.decode(&[0, 0, 0, 1, 0, 2, 0, 5]).unwrap(), "AxCF");
+
+        // A later broad mapping replaces older entries regardless of their
+        // numeric keys; the surviving array tail retains its original offset.
+        let map = UnicodeMap::parse(
+            b"1 beginbfrange
+              <0000> <0005> [<0041> <0042> <0043> <0044> <0045> <0046>] endbfrange
+              1 beginbfchar <0001> <0078> endbfchar
+              1 beginbfrange <0000> <0003> <0061> endbfrange",
+        )
+        .unwrap();
+        assert_eq!(
+            map.decode(&[0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5]).unwrap(),
+            "abcdEF"
+        );
+    }
+
+    #[test]
+    fn four_byte_cmap_overrides_stay_compact_at_integer_boundaries() {
+        let map = UnicodeMap::parse(
+            b"1 beginbfrange <00000000> <ffffffff> <0000000000000000> endbfrange
+              3 beginbfchar
+              <00000000> <0041> <80000000> <0042> <ffffffff> <0043> endbfchar",
+        )
+        .unwrap();
+        assert_eq!(map.ranges.len(), 5);
+        assert_eq!(
+            map.decode(&[0, 0, 0, 0, 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])
+                .unwrap(),
+            "ABC"
+        );
+    }
+
+    #[test]
+    fn codespaces_determine_character_width_before_unicode_lookup() {
+        let map = UnicodeMap::parse(
+            b"1 begincodespacerange <0000> <ffff> endcodespacerange
+              3 beginbfchar <00> <0058> <0001> <4e2d> <0002> <6587> endbfchar",
+        )
+        .unwrap();
+        assert_eq!(map.decode(&[0, 1, 0, 2]).unwrap(), "中文");
+        assert!(map.decode(&[0, 3, 0, 1]).is_err());
+        assert!(map.decode(&[0]).is_err());
+
+        let mixed = UnicodeMap::parse(
+            b"2 begincodespacerange <00> <7f> <8100> <81ff> endcodespacerange
+              2 beginbfchar <41> <0041> <8101> <03a9> endbfchar",
+        )
+        .unwrap();
+        assert_eq!(mixed.decode(&[0x41, 0x81, 1, 0x41]).unwrap(), "AΩA");
+    }
+
+    #[test]
+    fn codespace_bounds_are_per_byte_and_malformed_ranges_are_rejected() {
+        let map = UnicodeMap::parse(
+            b"1 begincodespacerange <8140> <82fe> endcodespacerange
+              4 beginbfchar
+              <8140> <0041> <82fe> <0042> <81ff> <0058> <8200> <0059> endbfchar",
+        )
+        .unwrap();
+        assert_eq!(map.decode(&[0x81, 0x40, 0x82, 0xfe]).unwrap(), "AB");
+        assert!(map.decode(&[0x81, 0xff]).is_err());
+        assert!(map.decode(&[0x82, 0]).is_err());
+        for invalid in [
+            &b"1 begincodespacerange <8140> endcodespacerange"[..],
+            &b"1 begincodespacerange <8140> <ff> endcodespacerange"[..],
+            &b"1 begincodespacerange <81ff> <8240> endcodespacerange"[..],
+        ] {
+            assert!(UnicodeMap::parse(invalid).is_err());
+        }
+        let ambiguous = b"2 begincodespacerange
+            <00> <ff> <0000> <ffff> endcodespacerange
+            1 beginbfchar <01> <0041> endbfchar";
+        assert!(
+            UnicodeMap::parse(ambiguous)
+                .err()
+                .unwrap()
+                .contains("overlapping codespace")
+        );
+    }
+
+    #[test]
+    fn embedded_usecmap_inherits_codespace_and_applies_child_overrides() {
+        let mut doc = Document::new();
+        let base = doc.add_object(Stream::new(
+            dictionary! { "CMapName" => "BaseUnicode" },
+            b"1 begincodespacerange <0000> <ffff> endcodespacerange
+              1 beginbfrange <0000> <0005> <0041> endbfrange"
+                .to_vec(),
+        ));
+        let child = doc.add_object(Stream::new(
+            dictionary! { "UseCMap" => base },
+            b"/BaseUnicode usecmap
+              2 beginbfchar <0001> <00660069> <0003> <d83dde00> endbfchar"
+                .to_vec(),
+        ));
+        let alias = doc.add_object(Stream::new(
+            dictionary! { "UseCMap" => child },
+            b"begincmap endcmap".to_vec(),
+        ));
+        let font = dictionary! {
+            "Subtype" => "Type0", "Encoding" => "Identity-H", "ToUnicode" => alias,
+        };
+        assert_eq!(
+            TextFont::new(&doc, &font)
+                .decode(&[0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5])
+                .unwrap(),
+            "AfiC😀EF"
+        );
+
+        let conflict = Stream::new(
+            dictionary! { "UseCMap" => base },
+            b"1 begincodespacerange <00> <ff> endcodespacerange".to_vec(),
+        );
+        assert!(
+            UnicodeMap::from_stream(&doc, &conflict)
+                .err()
+                .unwrap()
+                .contains("redefines")
+        );
+
+        // A base can supply only the codespace; the child supplies the text.
+        let space = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"1 begincodespacerange <00> <ff> endcodespacerange".to_vec(),
+        ));
+        let child = Stream::new(
+            dictionary! { "UseCMap" => space },
+            b"1 beginbfchar <01> <0041> endbfchar".to_vec(),
+        );
+        assert_eq!(
+            UnicodeMap::from_stream(&doc, &child)
+                .unwrap()
+                .decode(&[1])
+                .unwrap(),
+            "A"
+        );
+    }
+
+    #[test]
+    fn inherited_cmaps_reject_cycles_depth_external_names_and_byte_exhaustion() {
+        let mut doc = Document::new();
+        let id = doc.new_object_id();
+        doc.objects.insert(
+            id,
+            Object::Stream(Stream::new(
+                dictionary! { "UseCMap" => id },
+                b"1 beginbfchar <00> <0041> endbfchar".to_vec(),
+            )),
+        );
+        let cyclic = doc.get_object(id).unwrap().as_stream().unwrap();
+        assert!(
+            UnicodeMap::from_stream(&doc, cyclic)
+                .err()
+                .unwrap()
+                .contains("recursive")
+        );
+
+        let mut parent = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"1 beginbfchar <00> <0041> endbfchar".to_vec(),
+        ));
+        for _ in 0..MAX_CMAP_DEPTH {
+            parent = doc.add_object(Stream::new(
+                dictionary! { "UseCMap" => parent },
+                b"begincmap endcmap".to_vec(),
+            ));
+        }
+        assert!(
+            UnicodeMap::from_stream(&doc, doc.get_object(parent).unwrap().as_stream().unwrap())
+                .err()
+                .unwrap()
+                .contains("nesting limit")
+        );
+        let named = Stream::new(dictionary! { "UseCMap" => "Identity-H" }, Vec::new());
+        assert!(
+            UnicodeMap::from_stream(&doc, &named)
+                .err()
+                .unwrap()
+                .contains("named external")
+        );
+        assert!(
+            UnicodeMap::parse(b"/External usecmap 1 beginbfchar <00> <0041> endbfchar").is_err()
+        );
+        let bounded = Stream::new(
+            Dictionary::new(),
+            b"1 beginbfchar <00> <0041> endbfchar".to_vec(),
+        );
+        let mut remaining = 4;
+        assert!(UnicodeMap::load(&doc, &bounded, &mut Vec::new(), &mut remaining).is_err());
     }
 
     #[test]
