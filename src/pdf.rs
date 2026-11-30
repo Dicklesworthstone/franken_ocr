@@ -19,6 +19,10 @@
 //! container parser; `fax` is already in the lock graph. We own the image-codec
 //! decode dispatch below, so the parser is the only borrowed piece.
 //!
+//! Raw Gray, RGB and CMYK samples may be packed at 1, 2 or 4 bits, or use 8 or
+//! 16 bits. Image Decode arrays map source components before palette lookup or
+//! color conversion. JPEG Decode ranges require matching decoded components.
+//!
 //! ## Honest limits
 //!
 //! Two image codecs have **no** production-quality pure-Rust decoder and are
@@ -45,6 +49,8 @@ use crate::error::{FocrError, FocrResult};
 mod digital;
 #[path = "pdf_fonts.rs"]
 mod fonts;
+#[path = "pdf_samples.rs"]
+mod samples;
 #[path = "pdf_scan.rs"]
 mod scan;
 
@@ -251,6 +257,7 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
     }
     let bpc = img.bits_per_component.unwrap_or(8);
     let color_space = img.color_space.as_deref().unwrap_or("DeviceRGB");
+    let ranges = samples::ranges(doc, img.origin_dict)?;
     let filters = img.filters.clone().unwrap_or_default();
     let terminal = filters.last().map(String::as_str).unwrap_or("");
 
@@ -261,6 +268,14 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
             let bytes = codec_payload(doc, img, &filters)?;
             image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
                 .map_err(|e| format!("JPEG (DCTDecode) decode failed: {e}"))
+                .and_then(|image| match color_space {
+                    "DeviceGray" | "CalGray" | "DeviceRGB" | "CalRGB" => {
+                        samples::map_decoded_image(image, color_space, &ranges)
+                    }
+                    // The JPEG decoder has already converted other color spaces
+                    // to display pixels. Their original components are unavailable.
+                    _ => Ok(image),
+                })
         }
         // No pure-Rust decoder exists for either; be honest rather than wrong.
         "JPXDecode" => Err(
@@ -275,7 +290,8 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
         "CCITTFaxDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
             let params = filter_params(doc, img.origin_dict, filters.len() - 1)?;
-            decode_ccitt_g4(&bytes, params, width, height)
+            let image = decode_ccitt_g4(&bytes, params, width, height)?;
+            samples::map_decoded_image(image, color_space, &ranges)
         }
 
         // Raw samples behind a stream-compression filter (or none): inflate and
@@ -297,9 +313,9 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
             // `color_space` keeps only the array's first name, so the base +
             // lookup table must be re-read from the stream dict).
             if color_space == "Indexed" || color_space == "I" {
-                return indexed_to_image(doc, img.id, &samples, width, height, bpc);
+                return indexed_to_image(doc, img.id, &samples, width, height, bpc, &ranges);
             }
-            raw_samples_to_image(samples, width, height, bpc, color_space)
+            raw_samples_to_image(samples, width, height, bpc, color_space, &ranges)
         }
         other => Err(format!("unsupported image filter {other}")),
     }
@@ -515,6 +531,7 @@ fn raw_samples_to_image(
     height: u32,
     bpc: i64,
     color_space: &str,
+    ranges: &[[f64; 2]],
 ) -> Result<DynamicImage, String> {
     let comps = match color_space {
         "DeviceRGB" | "CalRGB" => 3usize,
@@ -527,22 +544,11 @@ fn raw_samples_to_image(
         other => return Err(format!("unsupported color space {other}")),
     };
 
-    match bpc {
-        8 => match comps {
-            3 => from_raw_rgb(width, height, samples),
-            1 => from_raw_gray(width, height, samples),
-            4 => Ok(DynamicImage::ImageRgb8(cmyk8_to_rgb(
-                &samples, width, height,
-            )?)),
-            _ => Err(format!("unsupported component count {comps}")),
-        },
-        1 => bilevel_to_gray(&samples, width, height),
-        16 => {
-            // Samples are big-endian; downscale to 8-bpc by keeping the high byte.
-            let high: Vec<u8> = samples.as_chunks::<2>().0.iter().map(|c| c[0]).collect();
-            raw_samples_to_image(high, width, height, 8, color_space)
-        }
-        other => Err(format!("unsupported bits-per-component {other}")),
+    let bytes = samples::device_bytes(samples, width, height, bpc, comps, ranges)?;
+    match comps {
+        1 => from_raw_gray(width, height, bytes),
+        3 => from_raw_rgb(width, height, bytes),
+        _ => Ok(DynamicImage::ImageRgb8(cmyk8_to_rgb(&bytes, width, height)?)),
     }
 }
 
@@ -580,23 +586,6 @@ fn cmyk8_to_rgb(samples: &[u8], width: u32, height: u32) -> Result<RgbImage, Str
     ImageBuffer::from_raw(width, height, out).ok_or_else(|| "CMYK->RGB pack failed".to_string())
 }
 
-/// Unpack MSB-first, byte-padded 1-bpc bilevel samples to an 8-bpc gray image.
-fn bilevel_to_gray(samples: &[u8], width: u32, height: u32) -> Result<DynamicImage, String> {
-    let row_bytes = (width as usize).div_ceil(8);
-    if samples.len() < row_bytes * height as usize {
-        return Err("bilevel sample count does not match image dimensions".to_string());
-    }
-    let mut out = Vec::with_capacity((width as usize) * (height as usize));
-    for y in 0..height as usize {
-        let row = &samples[y * row_bytes..];
-        for x in 0..width as usize {
-            let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
-            out.push(if bit == 1 { 255 } else { 0 });
-        }
-    }
-    from_raw_gray(width, height, out)
-}
-
 /// Expand an `/Indexed` image XObject's palette indices to a direct-color image
 /// (GH#4: `[/Indexed /DeviceRGB 1 <000000FFFFFF>]` at 1 bpc and kin).
 ///
@@ -615,9 +604,11 @@ fn indexed_to_image(
     width: u32,
     height: u32,
     bpc: i64,
+    ranges: &[[f64; 2]],
 ) -> Result<DynamicImage, String> {
     let (comps, palette) = indexed_palette(doc, id)?;
-    let indices = unpack_indices(samples, width, height, bpc)?;
+    let mut indices = unpack_indices(samples, width, height, bpc)?;
+    samples::map_indices(&mut indices, bpc, ranges)?;
     let last = (palette.len() / comps).saturating_sub(1);
     match comps {
         1 => {
@@ -758,8 +749,9 @@ fn unpack_indices(samples: &[u8], width: u32, height: u32, bpc: i64) -> Result<V
         }
     };
     let (w, h) = (width as usize, height as usize);
-    let row_bytes = (w * bits).div_ceil(8);
-    if samples.len() < row_bytes * h {
+    let row_bits = w.checked_mul(bits).ok_or("packed sample row size overflow")?;
+    let row_bytes = row_bits.div_ceil(8);
+    if samples.len() < row_bytes.checked_mul(h).ok_or("packed sample size overflow")? {
         return Err("indexed sample count does not match image dimensions".to_string());
     }
     let mask = if bits == 8 { 0xFF } else { (1u8 << bits) - 1 };
@@ -947,9 +939,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn painted_scans_map_components_before_palette_lookup_and_color_conversion() {
+        let pages = PdfPages::from_bytes(include_bytes!(
+            "../tests/fixtures/scan_decode_samples.pdf"
+        ))
+        .unwrap();
+        assert_eq!(pages.len(), 7);
+        let gray = |i| pages.render(i).unwrap().into_luma8().into_raw();
+        let rgb = |i| pages.render(i).unwrap().into_rgb8().into_raw();
+        assert_eq!(gray(0), [255, 0, 255, 0, 255, 0, 255, 255, 255, 0]);
+        assert_eq!(rgb(1), [0, 0, 85, 255, 255, 170]); // two padded RGB rows
+        assert_eq!(rgb(2), [0, 0, 0, 255, 255, 255]); // invert K before CMYK -> RGB
+        assert_eq!(gray(3), [34, 204, 85]); // ignore the last padding nibble
+        assert_eq!(
+            rgb(4),
+            [255, 255, 0, 255, 255, 0, 119, 170, 0, 17, 34, 51]
+        );
+        assert_eq!(gray(5), [0, 64]); // low-order bits matter to this Decode range
+        let err = pages.render(6).unwrap_err();
+        assert!(err.to_string().contains("3 pairs for 1 components"), "{err}");
+    }
+
+    #[test]
+    fn jpeg_decode_remaps_only_the_requested_component() {
+        use lopdf::Object;
+        let original = jpeg_xobject();
+        let mut complemented = original.clone();
+        complemented.dict.set(
+            "Decode",
+            Object::Array([1, 0, 0, 1, 0, 1].into_iter().map(Object::Integer).collect()),
+        );
+        let path = build_multi_page_pdf(&[Some(original), Some(complemented)]);
+        let pages = PdfPages::open(&path).unwrap();
+        let a = pages.render(0).unwrap().into_rgb8();
+        let b = pages.render(1).unwrap().into_rgb8();
+        for (source, result) in a.pixels().zip(b.pixels()) {
+            assert_eq!(result.0, [255 - source[0], source[1], source[2]]);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn bilevel_unpacks_msb_first() {
         // 8x1: 0b1010_0000 -> px0=255, px1=0, px2=255, rest 0.
-        let img = bilevel_to_gray(&[0b1010_0000], 8, 1).expect("bilevel");
+        let img = raw_samples_to_image(vec![0b1010_0000], 8, 1, 1, "DeviceGray", &[])
+            .expect("bilevel");
         let gray = img.to_luma8();
         assert_eq!(gray.get_pixel(0, 0).0[0], 255);
         assert_eq!(gray.get_pixel(1, 0).0[0], 0);
@@ -1254,13 +1288,18 @@ pub(crate) mod tests {
             "Filter" => Object::Array(vec!["FlateDecode".into(), "CCITTFaxDecode".into()]),
             "DecodeParms" => Object::Array(vec![Object::Null, dictionary! { "K" => -1, "Columns" => 4 }.into()]),
         }, zlib.finish().unwrap()).with_compression(false);
-        let path = build_single_page_pdf(Some(stream));
-        let actual = PdfPages::open(&path)
-            .unwrap()
-            .render(0)
-            .unwrap()
-            .into_luma8();
-        assert_eq!(actual.as_raw(), &[255, 0, 255, 255]);
+        let mut reversed = stream.clone();
+        reversed.dict.set("Decode", Object::Array(vec![1.into(), 0.into()]));
+        reversed.dict.set("DecodeParms", Object::Array(vec![
+            Object::Null,
+            dictionary! { "K" => -1, "Columns" => 4, "BlackIs1" => true }.into(),
+        ]));
+        let path = build_multi_page_pdf(&[Some(stream), Some(reversed)]);
+        let pages = PdfPages::open(&path).unwrap();
+        for page in 0..2 {
+            let actual = pages.render(page).unwrap().into_luma8();
+            assert_eq!(actual.as_raw(), &[255, 0, 255, 255]);
+        }
         let _ = std::fs::remove_file(path);
     }
 

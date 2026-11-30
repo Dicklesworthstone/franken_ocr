@@ -296,7 +296,6 @@ impl<'a> Finder<'a> {
                 && !stream.dict.has(b"Mask")
                 && !stream.dict.has(b"SMask")
                 && !stream.dict.has(b"ImageMask")
-                && !stream.dict.has(b"Decode")
             {
                 tiles.push(candidate);
             } else {
@@ -529,6 +528,22 @@ mod tests {
             pdf.render(0).unwrap().into_luma8().into_raw(),
             vec![13, 9, 5, 1, 14, 10, 6, 2, 15, 11, 7, 3, 16, 12, 8, 4]
         );
+    }
+
+    #[test]
+    fn tiled_scan_applies_each_strips_decode_range_before_stitching() {
+        let mut doc = Document::with_version("1.5");
+        let top = gray_scan(&mut doc, &[255, 0], 2);
+        let bottom = gray_scan(&mut doc, &[5, 250], 2);
+        let stream = doc.get_object_mut(top).unwrap().as_stream_mut().unwrap();
+        stream.dict.set("Decode", Object::Array(vec![1.into(), 0.into()]));
+        let resources = dictionary! { "XObject" => dictionary! { "Top" => top, "Bottom" => bottom } };
+        let contents = page_stream(
+            &mut doc,
+            b"q 20 0 0 10 0 0 cm /Bottom Do Q q 20 0 0 10 0 10 cm /Top Do Q",
+        );
+        let pdf = pages(doc, resources, vec![contents.into()]);
+        assert_eq!(pdf.render(0).unwrap().into_luma8().into_raw(), [0, 255, 5, 250]);
     }
 
     #[test]
