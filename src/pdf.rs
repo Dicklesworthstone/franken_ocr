@@ -196,9 +196,9 @@ impl PdfPages {
     /// Render page `idx` (0-based) to a [`DynamicImage`], applying the page's
     /// `/Rotate`.
     ///
-    /// Decodes the image painted over the greatest area, including images in
-    /// Forms, and applies its orientation. This scan path does not composite
-    /// tiled images or render arbitrary vector content.
+    /// Joins a grid of adjoining scan images when their native pixels cover
+    /// the visible page exactly. On other layouts it decodes the image painted
+    /// over the greatest area, including images in Forms, and applies its orientation.
     ///
     /// # Errors
     /// [`FocrError::InputDecode`] if the page has no decodable full-page image
@@ -226,14 +226,8 @@ impl PdfPages {
             ))
         })?;
 
-        let Some((image, placement)) = scan::main_image(&self.doc, page_id)
-            .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e:#}", idx + 1)))?
-        else {
-            return Ok(None);
-        };
-        let decoded = decode_image_xobject(&self.doc, &image)
-            .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e}", idx + 1)))?;
-        Ok(Some(placement.orient(decoded, page_rotation(&self.doc, page_id))))
+        scan::render(&self.doc, page_id)
+            .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e:#}", idx + 1)))
     }
 }
 

@@ -506,7 +506,10 @@ or `1,5-9,218`; selected pages run in source order with duplicates removed.
 Out-of-range pages are usage errors that name the document page count. The native scan path follows image-paint operations through nested Form XObjects
 and selects the image placed over the greatest area. It applies axis-aligned
 rotations, reflections, and the page’s `/Rotate` before OCR or spread splitting.
-Pages assembled from multiple scan tiles still need external rasterization. `--split-spreads` is also off by default and applies only to
+For pages painted as adjoining opaque image strips or a complete rectangular
+grid, the renderer joins the tiles at their source resolution before OCR.
+The grid must cover the visible page with no gaps, overlaps or resampling.
+Other multi-image layouts use the principal scan. `--split-spreads` is also off by default and applies only to
 documents. It looks for wide raster pages with a near-blank vertical gutter
 near the center, then OCRs the left and right halves as separate logical pages;
 no qualifying gutter means the page remains unsplit. Pages are rasterized one

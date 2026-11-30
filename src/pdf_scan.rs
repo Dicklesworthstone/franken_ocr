@@ -1,16 +1,16 @@
 //! Determine which scanned image is painted by a page and its nested Forms.
 
 use anyhow::{Context, Result, ensure};
-use image::DynamicImage;
+use image::{DynamicImage, GenericImage, RgbImage};
 use lopdf::xobject::PdfImage;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use super::digital::{ContentBudget, MAX_FORMS_DEEP, MAX_STATE_DEPTH, Matrix};
 
-pub(super) struct Placement(Matrix);
+struct Placement(Matrix);
 
 impl Placement {
-    pub(super) fn orient(&self, image: DynamicImage, page_rotation: i64) -> DynamicImage {
+    fn orient(&self, image: DynamicImage, page_rotation: i64) -> DynamicImage {
         let [a, b, c, d, _, _] = self.0.0;
         // PDF's y axis points up; decoded raster rows run down. Factor the
         // transform into a source reflection and a clockwise quarter turn.
@@ -31,16 +31,14 @@ impl Placement {
     }
 }
 
-pub(super) fn main_image(
-    doc: &Document,
-    page_id: ObjectId,
-) -> Result<Option<(PdfImage<'_>, Placement)>> {
+pub(super) fn render(doc: &Document, page_id: ObjectId) -> Result<Option<DynamicImage>> {
     let page = doc.get_dictionary(page_id)?;
     let mut finder = Finder {
         doc,
         budget: ContentBudget::default(),
         forms: Vec::new(),
         best: None,
+        tiles: Some(Vec::new()),
     };
     if let Ok(contents) = page.get(b"Contents") {
         let resources = super::inherited(doc, page_id, b"Resources")
@@ -71,9 +69,18 @@ pub(super) fn main_image(
             }
         }
     }
-    finder.best.map(|best| best.finish(doc)).transpose()
+    let rotation = super::page_rotation(doc, page_id);
+    if let Some(candidates) = finder.tiles
+        && candidates.len() > 1
+        && let Some(bounds) = visible_box(doc, page_id)
+        && let Some(layout) = TileLayout::new(&candidates, bounds)
+    {
+        return Ok(Some(super::apply_rotation(layout.render(doc)?, rotation)));
+    }
+    finder.best.map(|best| best.decode(doc, rotation)).transpose()
 }
 
+#[derive(Clone, Copy)]
 struct Candidate<'a> {
     id: ObjectId,
     stream: &'a Stream,
@@ -83,6 +90,12 @@ struct Candidate<'a> {
     ctm: Matrix,
 }
 impl<'a> Candidate<'a> {
+    fn decode(self, doc: &Document, rotation: i64) -> Result<DynamicImage> {
+        let (image, placement) = self.finish(doc)?;
+        let decoded = super::decode_image_xobject(doc, &image).map_err(anyhow::Error::msg)?;
+        Ok(placement.orient(decoded, rotation))
+    }
+
     fn finish(self, doc: &Document) -> Result<(PdfImage<'a>, Placement)> {
         let stream = self.stream;
         let color_space = stream
@@ -130,11 +143,138 @@ impl<'a> Candidate<'a> {
     }
 }
 
+/// Intersect the inherited crop and media boxes. A mosaic must cover the
+/// visible page; two isolated illustrations must not become a synthetic scan.
+fn visible_box(doc: &Document, id: ObjectId) -> Option<[f64; 4]> {
+    let read = |object: &Object| -> Option<[f64; 4]> {
+        let numbers = doc.dereference(object).ok()?.1.as_array().ok()?;
+        let [x0, y0, x1, y1] = numbers.as_slice() else { return None };
+        let value = |v: &Object| Some(f64::from(doc.dereference(v).ok()?.1.as_float().ok()?));
+        Some([value(x0)?, value(y0)?, value(x1)?, value(y1)?])
+    };
+    let mut bounds = read(super::inherited(doc, id, b"MediaBox")?)?;
+    if let Some(crop) = super::inherited(doc, id, b"CropBox") {
+        let crop = read(crop)?;
+        bounds = [
+            bounds[0].max(crop[0]),
+            bounds[1].max(crop[1]),
+            bounds[2].min(crop[2]),
+            bounds[3].min(crop[3]),
+        ];
+    }
+    (bounds[2] > bounds[0] && bounds[3] > bounds[1]).then_some(bounds)
+}
+
+/// Geometry after applying a source tile's quarter turn or reflection.
+fn tile_geometry(tile: &Candidate<'_>) -> Option<([f64; 4], u32, u32)> {
+    let [a, b, c, d, x, y] = tile.ctm.0;
+    let w = u32::try_from(tile.width).ok()?;
+    let h = u32::try_from(tile.height).ok()?;
+    let (dx, dy, width, height) = if b == 0.0 && c == 0.0 {
+        (a, d, w, h)
+    } else if a == 0.0 && d == 0.0 {
+        (c, b, h, w)
+    } else {
+        return None;
+    };
+    Some(([x.min(x + dx), y.min(y + dy), x.max(x + dx), y.max(y + dy)], width, height))
+}
+
+/// PDF coordinates are often rounded to a few decimals. Allow an edge to
+/// differ by a hundredth of one source pixel, never by a full pixel.
+fn pixel_edge(value: f64) -> Option<u32> {
+    let rounded = value.round();
+    (rounded >= 0.0 && rounded <= f64::from(u32::MAX) && (value - rounded).abs() <= 0.01)
+        .then(|| rounded as u32)
+}
+
+struct Tile<'a> {
+    image: Candidate<'a>,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+struct TileLayout<'a> {
+    width: u32,
+    height: u32,
+    tiles: Vec<Tile<'a>>,
+}
+
+impl<'a> TileLayout<'a> {
+    fn new(candidates: &[Candidate<'a>], page: [f64; 4]) -> Option<Self> {
+        let (first, w, h) = tile_geometry(candidates.first()?)?;
+        let sx = f64::from(w) / (first[2] - first[0]);
+        let sy = f64::from(h) / (first[3] - first[1]);
+        let width = pixel_edge((page[2] - page[0]) * sx)?;
+        let height = pixel_edge((page[3] - page[1]) * sy)?;
+        let mut tiles = Vec::with_capacity(candidates.len());
+        for image in candidates {
+            let (bounds, w, h) = tile_geometry(image)?;
+            let x = pixel_edge((bounds[0] - page[0]) * sx)?;
+            let y = pixel_edge((page[3] - bounds[3]) * sy)?;
+            let right = pixel_edge((bounds[2] - page[0]) * sx)?;
+            let bottom = pixel_edge((page[3] - bounds[1]) * sy)?;
+            if x.checked_add(w)? != right || y.checked_add(h)? != bottom
+                || right > width || bottom > height
+            {
+                return None;
+            }
+            tiles.push(Tile { image: *image, x, y, width: w, height: h });
+        }
+
+        // A complete rectangular grid consists of adjacent full-width rows.
+        // Each row may have different tile widths. Sorting also allows the
+        // producer to paint in column order or bottom to top.
+        tiles.sort_unstable_by_key(|tile| (tile.y, tile.x));
+        let (mut x, mut y, mut row_height) = (0, 0, 0);
+        for tile in &tiles {
+            if x == 0 {
+                row_height = tile.height;
+            }
+            if (tile.x, tile.y, tile.height) != (x, y, row_height) {
+                return None;
+            }
+            x += tile.width;
+            if x == width {
+                x = 0;
+                y += row_height;
+            }
+        }
+        (x == 0 && y == height).then_some(Self { width, height, tiles })
+    }
+
+    fn render(self, doc: &Document) -> Result<DynamicImage> {
+        // Pixel data in memory consists of one finite canvas plus the current
+        // decoded tile. Refuse an oversized *recognized* mosaic as a whole.
+        const MAX_MOSAIC_PIXELS: u64 = 64 * 1024 * 1024;
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        ensure!(pixels <= MAX_MOSAIC_PIXELS, "tiled scan exceeds {MAX_MOSAIC_PIXELS} pixels");
+        let bytes = usize::try_from(pixels * 3)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(bytes).context("allocate scan mosaic")?;
+        data.resize(bytes, 0);
+        let mut page = RgbImage::from_raw(self.width, self.height, data).context("scan canvas")?;
+        for tile in self.tiles {
+            let image = tile.image.decode(doc, 0)?.into_rgb8();
+            ensure!(
+                image.dimensions() == (tile.width, tile.height),
+                "decoded scan tile disagrees with its PDF dimensions"
+            );
+            page.copy_from(&image, tile.x, tile.y)?;
+        }
+        Ok(DynamicImage::ImageRgb8(page))
+    }
+}
+
 struct Finder<'a> {
     doc: &'a Document,
     budget: ContentBudget,
     forms: Vec<ObjectId>,
     best: Option<Candidate<'a>>,
+    // A page with clipping, transparency or other graphics keeps the principal-image path.
+    tiles: Option<Vec<Candidate<'a>>>,
 }
 
 impl<'a> Finder<'a> {
@@ -150,20 +290,26 @@ impl<'a> Finder<'a> {
         ensure!(width > 0 && height > 0, "invalid scan dimensions");
         // A PDF image paints the transformed unit square regardless of its
         // native pixel size. Break equal-area ties by source resolution.
+        let candidate = Candidate { id, stream, width, height, area, ctm };
+        if let Some(tiles) = &mut self.tiles {
+            if tiles.len() < 1024
+                && !stream.dict.has(b"Mask")
+                && !stream.dict.has(b"SMask")
+                && !stream.dict.has(b"ImageMask")
+                && !stream.dict.has(b"Decode")
+            {
+                tiles.push(candidate);
+            } else {
+                self.tiles = None;
+            }
+        }
         if self.best.as_ref().is_none_or(|best| {
             area > best.area
                 || (area == best.area
                     && i128::from(width) * i128::from(height)
                         > i128::from(best.width) * i128::from(best.height))
         }) {
-            self.best = Some(Candidate {
-                id,
-                stream,
-                width,
-                height,
-                area,
-                ctm,
-            });
+            self.best = Some(candidate);
         }
         Ok(())
     }
@@ -200,11 +346,18 @@ impl<'a> Finder<'a> {
                     let stream = object.as_stream()?;
                     match stream.dict.get(b"Subtype")?.as_name()? {
                         b"Image" => self.image(id, stream, ctm)?,
-                        b"Form" => self.form(id, stream, resources, ctm)?,
-                        _ => {}
+                        b"Form" => {
+                            // The Form BBox itself clips its contents.
+                            self.tiles = None;
+                            self.form(id, stream, resources, ctm)?;
+                        }
+                        _ => self.tiles = None,
                     }
                 }
-                _ => {}
+                // Empty text objects and text positioning do not paint or clip.
+                "BT" | "ET" | "Tf" | "TL" | "Tm" | "Td" => {}
+                // Only the unadorned image painting program is composited.
+                _ => self.tiles = None,
             }
         }
         Ok(())
@@ -355,6 +508,57 @@ mod tests {
         assert_eq!(raster.dimensions(), (2, 3));
         // A 90-degree counterclockwise Form, reflected vertically on the page.
         assert_eq!(raster.as_raw(), &[1, 4, 2, 5, 3, 6]);
+    }
+
+    #[test]
+    fn adjoining_strips_render_in_page_order_then_rotate_as_one_page() {
+        let mut doc = Document::with_version("1.5");
+        let top = gray_scan(&mut doc, &[4, 3, 2, 1], 4);
+        let bottom = gray_scan(&mut doc, &(5..=16).collect::<Vec<u8>>(), 4);
+        let resources = dictionary! { "XObject" => dictionary! { "Top" => top, "Bottom" => bottom } };
+        let content = page_stream(&mut doc,
+            b"BT /F1 12 Tf ET q 20 0 0 15 0 0 cm /Bottom Do Q q -20 0 0 5 20 15 cm /Top Do Q");
+        let mut pdf = pages(doc, resources, vec![content.into()]);
+        let page = pdf.render(0).unwrap().into_luma8();
+        assert_eq!(page.dimensions(), (4, 4));
+        assert_eq!(page.into_raw(), (1..=16).collect::<Vec<u8>>());
+
+        let id = pdf.pages[0];
+        pdf.doc.get_object_mut(id).unwrap().as_dict_mut().unwrap().set("Rotate", 90);
+        assert_eq!(
+            pdf.render(0).unwrap().into_luma8().into_raw(),
+            vec![13, 9, 5, 1, 14, 10, 6, 2, 15, 11, 7, 3, 16, 12, 8, 4]
+        );
+    }
+
+    #[test]
+    fn grid_requires_every_pixel_to_be_covered_exactly_once() {
+        let mut doc = Document::with_version("1.5");
+        let a = gray_scan(&mut doc, &[1], 1);
+        let b = gray_scan(&mut doc, &[2], 1);
+        let resources = dictionary! { "XObject" => dictionary! { "A" => a, "B" => b } };
+        let full = page_stream(&mut doc, b"q 10 0 0 10 0 10 cm /A Do Q q 10 0 0 10 0 0 cm /B Do Q q 10 0 0 10 10 0 cm /A Do Q q 10 0 0 10 10 10 cm /B Do Q");
+        let overlap = page_stream(&mut doc, b"q 10 0 0 20 0 0 cm /A Do /B Do Q");
+        let gap = page_stream(&mut doc, b"q 8 0 0 20 0 0 cm /A Do Q q 8 0 0 20 12 0 cm /B Do Q");
+        let clipped = page_stream(&mut doc, b"0 0 10 10 re W n q 10 0 0 20 0 0 cm /A Do Q q 10 0 0 20 10 0 cm /B Do Q");
+        let pdf = pages(doc, resources, vec![full.into(), overlap.into(), gap.into(), clipped.into()]);
+        assert_eq!(pdf.render(0).unwrap().into_luma8().into_raw(), vec![1, 2, 2, 1]);
+        for idx in 1..pdf.len() {
+            assert_eq!(pdf.render(idx).unwrap().into_luma8().into_raw(), vec![1]);
+        }
+    }
+
+    #[test]
+    fn oversized_mosaic_is_refused_before_decoding_tiles() {
+        let mut doc = Document::with_version("1.5");
+        let tile = doc.add_object(Stream::new(dictionary! {
+            "Subtype" => "Image", "Width" => 20000, "Height" => 10000,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        }, Vec::new()));
+        let res = dictionary! { "XObject" => dictionary! { "Tile" => tile } };
+        let content = page_stream(&mut doc, b"q 20 0 0 10 0 0 cm /Tile Do Q q 20 0 0 10 0 10 cm /Tile Do Q");
+        let pdf = pages(doc, res, vec![content.into()]);
+        assert!(pdf.render(0).unwrap_err().to_string().contains("tiled scan exceeds"));
     }
 
     #[test]
