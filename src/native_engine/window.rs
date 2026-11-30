@@ -448,6 +448,40 @@ struct TailCapture {
     layers: Vec<srswa::TailRows>,
 }
 
+/// Invalid retained state is a data error; callers can report a damaged
+/// checkpoint before a slice or partial KV append consumes any of its rows.
+fn invalid_retained(message: String) -> FocrError {
+    FocrError::Other(
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("document checkpoint: retained KV: {message}"),
+        )
+        .into(),
+    )
+}
+
+impl TailCapture {
+    /// Captures concatenate the marker row, image range and text range.
+    /// A window with no generated text can store the empty range 0..0.
+    fn checkpoint_row_count(&self, prompt: usize, output: usize) -> FocrResult<usize> {
+        if self.marker >= prompt
+            || self.image.start > self.image.end
+            || self.image.end > prompt
+            || self.text.start > self.text.end
+            || self.text.end > prompt.saturating_add(output)
+        {
+            return Err(invalid_retained(format!(
+                "marker {}, image {:?}, text {:?} exceed a {prompt}-row prompt and {output}-row output",
+                self.marker, self.image, self.text
+            )));
+        }
+        1usize
+            .checked_add(self.image.len())
+            .and_then(|n| n.checked_add(self.text.len()))
+            .ok_or_else(|| invalid_retained("captured row count overflows".into()))
+    }
+}
+
 /// The successor's share of a window that ended on EOS: `prompt_ids` ran
 /// with `context_pages` leading pages it does not own and `lookahead`
 /// trailing ones it only read; `ids` is its output, forced ids included. A
@@ -523,6 +557,19 @@ struct Splice {
     copied: Vec<srswa::TailRows>,
     /// Per layer, the text tail's rows.
     text_rows: Vec<srswa::TailRows>,
+}
+
+impl Splice {
+    fn check_layer_count(&self, live: usize) -> FocrResult<()> {
+        if self.copied.len() != live || self.text_rows.len() != live {
+            return Err(invalid_retained(format!(
+                "{} copied layers and {} text layers for a {live}-layer decoder",
+                self.copied.len(),
+                self.text_rows.len()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Whether an image run of `prompt` straddles `kept_from` other than the one
@@ -817,16 +864,27 @@ impl WindowBoundary<'_> {
     /// ([`WindowResume::from_checkpoint`]).
     #[must_use]
     pub fn encode(&self) -> (serde_json::Value, Vec<Vec<u8>>) {
+        let (state, _, blobs) = self.checkpoint_parts();
+        (state, blobs.collect())
+    }
+
+    /// Encode each layer only as the checkpoint writer asks for it. The
+    /// carried page is always the first blob, even without retained rows.
+    pub(super) fn checkpoint_parts(
+        &self,
+    ) -> (serde_json::Value, usize, impl Iterator<Item = Vec<u8>> + '_) {
         let state = serde_json::json!({
             "index": self.index,
             "lo": self.lo,
             "retained": self.retained,
         });
-        let mut blobs = vec![checkpoint::mat_blob(self.carried)];
-        if let Some(rows) = self.retained.and_then(|r| r.rows.as_ref()) {
-            blobs.extend(rows.layers.iter().map(srswa::TailRows::serialize));
-        }
-        (state, blobs)
+        let tails = self
+            .retained
+            .and_then(|r| r.rows.as_ref())
+            .map_or(&[][..], |rows| rows.layers.as_slice());
+        let blobs = std::iter::once_with(|| checkpoint::mat_blob(self.carried))
+            .chain(tails.iter().map(srswa::TailRows::serialize));
+        (state, 1 + tails.len(), blobs)
     }
 }
 
@@ -871,6 +929,16 @@ impl WindowResume {
         blobs: &[Vec<u8>],
         doc: WindowedDocument,
     ) -> FocrResult<Self> {
+        Self::restore(state, blobs, doc)
+    }
+
+    /// An owned stream releases each encoded blob as soon as its rows are
+    /// decoded. Borrowed blobs preserve the public in-memory API.
+    pub(super) fn restore<B: AsRef<[u8]>>(
+        state: &serde_json::Value,
+        blobs: impl IntoIterator<Item = B>,
+        doc: WindowedDocument,
+    ) -> FocrResult<Self> {
         #[derive(serde::Deserialize)]
         struct Boundary {
             index: usize,
@@ -892,19 +960,41 @@ impl WindowResume {
                 doc.windows.len()
             )));
         }
-        let (carried, tails) = blobs
-            .split_first()
-            .ok_or_else(|| bad("no carried page".into()))?;
-        if let Some(rows) = retained.as_mut().and_then(|r| r.rows.as_mut()) {
-            rows.layers = tails
-                .iter()
-                .map(|bytes| srswa::deserialize_tail(bytes))
+        let mut blobs = blobs.into_iter();
+        let carried = match blobs.next() {
+            Some(bytes) => checkpoint::blob_mat(bytes.as_ref())?,
+            None => return Err(bad("no carried page".into())),
+        };
+        if let Some(retained) = &mut retained
+            && let Some(rows) = &mut retained.rows
+        {
+            let expected =
+                rows.checkpoint_row_count(retained.prompt_ids.len(), retained.output.len())?;
+            let width = srswa::NUM_HEADS * srswa::HEAD_DIM;
+            rows.layers = blobs
+                .enumerate()
+                .map(|(i, bytes)| {
+                    let layer = srswa::deserialize_tail(bytes.as_ref())?;
+                    for (name, mat, cols) in [
+                        ("K", &layer.k, width),
+                        ("V", &layer.v, width),
+                        ("index K", &layer.ik, srswa::HEAD_DIM),
+                    ] {
+                        if (mat.rows, mat.cols) != (expected, cols) {
+                            return Err(invalid_retained(format!(
+                                "layer {i} {name} has shape {}x{}, expected {expected}x{cols}",
+                                mat.rows, mat.cols
+                            )));
+                        }
+                    }
+                    Ok(layer)
+                })
                 .collect::<FocrResult<_>>()?;
         }
         Ok(Self {
             index,
             lo,
-            carried: Some(checkpoint::blob_mat(carried)?),
+            carried: Some(carried),
             retained,
             doc,
         })
@@ -1451,6 +1541,7 @@ impl OcrModel {
                 let coords = srswa::PageCoords::build(rewritten)?;
                 let base = page_base(span.lo - CONTEXT_PAGES)?;
                 let mut state = srswa::SrSwaState::new(router, &coords, base)?;
+                splice.check_layer_count(state.layers.len())?;
                 state.page = srswa::DecodePageState::reused_window(&coords, base)?;
                 state.domain = params.entmax_domain;
                 for (cache, rows) in state.layers.iter_mut().zip(&splice.copied) {
@@ -2134,6 +2225,115 @@ mod tests {
             lookahead: 1,
             next_page: 2,
         }
+    }
+
+    #[test]
+    fn layerwise_checkpoint_matches_the_carried_page_and_each_retained_layer() {
+        let layer = |value: f32| {
+            let mut k = Mat::zeros(1, srswa::NUM_HEADS * srswa::HEAD_DIM);
+            k.data[0] = value;
+            srswa::TailRows {
+                v: k.clone(),
+                k,
+                ik: Mat::zeros(1, srswa::HEAD_DIM),
+            }
+        };
+        let retained = Retained {
+            prompt_ids: vec![PAGE],
+            output: vec![TEXT],
+            lookahead: 1,
+            next_page: 0,
+            rows: Some(TailCapture {
+                marker: 0,
+                image: 1..1,
+                text: 1..1,
+                layers: vec![layer(-1.5), layer(7.25)],
+            }),
+        };
+        let carried = Mat::from_vec(1, 2, vec![2.0, -0.0]);
+        let boundary = WindowBoundary {
+            index: 0,
+            lo: 0,
+            carried: &carried,
+            retained: Some(&retained),
+        };
+        let layers = &retained.rows.as_ref().unwrap().layers;
+        let expected = vec![
+            checkpoint::mat_blob(&carried),
+            layers[0].serialize(),
+            layers[1].serialize(),
+        ];
+        let (state, count, blobs) = boundary.checkpoint_parts();
+        assert_eq!(count, expected.len());
+        assert_eq!(blobs.collect::<Vec<_>>(), expected);
+        let borrowed =
+            WindowResume::from_checkpoint(&state, &expected, WindowedDocument::empty()).unwrap();
+        let owned =
+            WindowResume::restore(&state, expected.clone(), WindowedDocument::empty()).unwrap();
+        for restored in [borrowed, owned] {
+            let again = WindowBoundary {
+                index: restored.index,
+                lo: restored.lo,
+                carried: restored.carried.as_ref().unwrap(),
+                retained: restored.retained.as_ref(),
+            };
+            assert_eq!(again.encode(), (state.clone(), expected.clone()));
+        }
+    }
+
+    fn assert_invalid_retained(error: FocrError, message: &str) {
+        let FocrError::Other(cause) = error else {
+            panic!("expected invalid checkpoint data");
+        };
+        let data = cause.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(data.kind(), std::io::ErrorKind::InvalidData);
+        assert!(data.to_string().contains(message), "{data}");
+    }
+
+    #[test]
+    fn checkpoint_rejects_an_invalid_range_or_one_short_layer_before_splicing() {
+        let mut state = serde_json::json!({
+            "index": 0, "lo": 0,
+            "retained": {
+                "prompt_ids": [PAGE, PAGE], "output": [TEXT],
+                "lookahead": 1, "next_page": 0,
+                "rows": {
+                    "marker": 0, "image": {"start": 1, "end": 2},
+                    "text": {"start": 2, "end": 3}
+                }
+            }
+        });
+        let tail = |rows| {
+            let width = srswa::NUM_HEADS * srswa::HEAD_DIM;
+            srswa::TailRows {
+                k: Mat::zeros(rows, width),
+                v: Mat::zeros(rows, width),
+                ik: Mat::zeros(rows, srswa::HEAD_DIM),
+            }
+            .serialize()
+        };
+        let blobs = vec![checkpoint::mat_blob(&Mat::zeros(1, 1)), tail(3), tail(2)];
+        let restore = |state: &serde_json::Value| {
+            WindowResume::from_checkpoint(state, &blobs, WindowedDocument::empty()).unwrap_err()
+        };
+        assert_invalid_retained(restore(&state), "layer 1 K has shape 2x");
+        state["retained"]["rows"]["image"] = serde_json::json!({"start": 2, "end": 1});
+        assert_invalid_retained(restore(&state), "image 2..1");
+        state["retained"]["rows"]["image"] = serde_json::json!({"start": 1, "end": 2});
+        state["retained"]["rows"]["text"] = serde_json::json!({"start": 2, "end": 4});
+        assert_invalid_retained(restore(&state), "text 2..4");
+    }
+
+    #[test]
+    fn copied_and_text_layers_must_each_match_the_live_decoder_before_append() {
+        let old = retained(2);
+        let prompt = full_prompt(&[273, 273, 273]);
+        let mut splice = plan_reuse(Some(&old), 2, &prompt, 100_000, (None, false)).unwrap();
+        splice.check_layer_count(1).unwrap();
+        assert_invalid_retained(splice.check_layer_count(2).unwrap_err(), "2-layer decoder");
+        assert_invalid_retained(splice.check_layer_count(0).unwrap_err(), "0-layer decoder");
+        splice.text_rows.clear();
+        assert_invalid_retained(splice.check_layer_count(1).unwrap_err(), "0 text layers");
     }
 
     /// §5.10.5: every reason, injected through the hook at its own check,

@@ -119,10 +119,10 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    /// The small preamble plus metadata and the total size of the encoding.
-    fn framing(&self) -> (Vec<u8>, usize) {
-        let key = serde_json::to_vec(&self.key).expect("a string map serializes");
-        let state = serde_json::to_vec(&self.state).expect("a JSON value serializes");
+    /// The small preamble preceding the streamed blobs.
+    fn prefix(key: &ResumeKey, state: &serde_json::Value, count: usize) -> Vec<u8> {
+        let key = serde_json::to_vec(key).expect("a string map serializes");
+        let state = serde_json::to_vec(state).expect("a JSON value serializes");
         let mut prefix = Vec::with_capacity(36 + key.len() + state.len());
         prefix.extend_from_slice(MAGIC);
         prefix.extend_from_slice(&VERSION.to_le_bytes());
@@ -130,32 +130,40 @@ impl Checkpoint {
             prefix.extend_from_slice(&(part.len() as u64).to_le_bytes());
             prefix.extend_from_slice(part);
         }
-        prefix.extend_from_slice(&(self.blobs.len() as u64).to_le_bytes());
-        let size = prefix.len() + DIGEST + self.blobs.iter().map(|b| 8 + b.len()).sum::<usize>();
-        (prefix, size)
+        prefix.extend_from_slice(&(count as u64).to_le_bytes());
+        prefix
     }
 
-    fn write_framed(&self, prefix: &[u8], mut writer: impl Write) -> io::Result<()> {
+    fn write_framed<B: AsRef<[u8]>>(
+        prefix: &[u8],
+        blobs: impl IntoIterator<Item = B>,
+        mut writer: impl Write,
+    ) -> io::Result<usize> {
         let mut hash = Sha256::new();
+        let mut size = DIGEST;
         let mut emit = |bytes: &[u8]| -> io::Result<()> {
             writer.write_all(bytes)?;
             hash.update(bytes);
+            size += bytes.len();
             Ok(())
         };
         emit(prefix)?;
-        for blob in &self.blobs {
-            emit(&(blob.len() as u64).to_le_bytes())?;
-            emit(blob)?;
+        for blob in blobs {
+            let bytes = blob.as_ref();
+            emit(&(bytes.len() as u64).to_le_bytes())?;
+            emit(bytes)?;
         }
-        writer.write_all(&hash.finalize())
+        writer.write_all(&hash.finalize())?;
+        Ok(size)
     }
 
     /// This checkpoint's bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let (prefix, size) = self.framing();
+        let prefix = Self::prefix(&self.key, &self.state, self.blobs.len());
+        let size = prefix.len() + DIGEST + self.blobs.iter().map(|b| 8 + b.len()).sum::<usize>();
         let mut bytes = Vec::with_capacity(size);
-        self.write_framed(&prefix, &mut bytes)
+        Self::write_framed(&prefix, &self.blobs, &mut bytes)
             .expect("writing to a Vec");
         bytes
     }
@@ -221,13 +229,8 @@ impl Checkpoint {
     /// # Errors
     /// Any I/O error; the previous file at `path` is then untouched.
     pub fn write(&self, path: &Path) -> FocrResult<()> {
-        self.write_sized(path).map(|_| ())
-    }
-
-    fn write_sized(&self, path: &Path) -> FocrResult<usize> {
-        let (prefix, size) = self.framing();
-        write_atomic_with(path, |file| self.write_framed(&prefix, file))?;
-        Ok(size)
+        let prefix = Self::prefix(&self.key, &self.state, self.blobs.len());
+        write_atomic_with(path, |file| Self::write_framed(&prefix, &self.blobs, file)).map(|_| ())
     }
 
     /// The checkpoint at `path`.
@@ -342,24 +345,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> FocrResult<()> {
     write_atomic_with(path, |file| file.write_all(bytes))
 }
 
-fn write_atomic_with(
+fn write_atomic_with<T>(
     path: &Path,
-    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
-) -> FocrResult<()> {
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<T>,
+) -> FocrResult<T> {
     let temp = temp_sibling(path);
-    let written = (|| -> std::io::Result<()> {
+    let written = (|| -> io::Result<T> {
         let mut file = std::fs::File::create(&temp)?;
-        write(&mut file)?;
+        let value = write(&mut file)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)
+        std::fs::rename(&temp, path)?;
+        Ok(value)
     })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(io_error(path, "write")(e));
+    match written {
+        Ok(value) => {
+            sync_parent(path);
+            Ok(value)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(io_error(path, "write")(e))
+        }
     }
-    sync_parent(path);
-    Ok(())
 }
 
 /// The temp sibling [`write_atomic`] writes before its rename.
@@ -973,7 +981,7 @@ impl DocumentRun {
                         "the checkpoint counts a window the journal does not close"
                     )));
                 }
-                let from = WindowResume::from_checkpoint(&state.boundary, &saved.blobs, doc)?;
+                let from = WindowResume::restore(&state.boundary, saved.blobs, doc)?;
                 Ok((pages, from))
             },
         )
@@ -1079,19 +1087,18 @@ impl DocumentRun {
             .to_value(),
         );
         journal.append(&lines)?;
-        let (boundary_state, blobs) = boundary.encode();
+        let (boundary_state, count, blobs) = boundary.checkpoint_parts();
         let state = RunState {
             journal_lines: journal.lines(),
             journal_sha256: Some(hex(&journal.digest.clone().finalize())),
             boundary: boundary_state,
             carried_page: carried.clone(),
         };
-        let checkpoint = Checkpoint {
-            key: self.key.clone(),
-            state: serde_json::to_value(&state).expect("a run state serializes"),
-            blobs,
-        };
-        let bytes = checkpoint.write_sized(&self.checkpoint_path)?;
+        let state = serde_json::to_value(&state).expect("a run state serializes");
+        let prefix = Checkpoint::prefix(&self.key, &state, count);
+        let bytes = write_atomic_with(&self.checkpoint_path, |file| {
+            Checkpoint::write_framed(&prefix, blobs, file)
+        })?;
         timing_log(&format!(
             "checkpoint: window {} written, {} bytes, {:.1} ms",
             record.stats.index,
