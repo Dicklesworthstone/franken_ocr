@@ -37,6 +37,8 @@
 
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use image::{DynamicImage, GrayImage, ImageBuffer, RgbImage};
 use lopdf::xobject::PdfImage;
 use lopdf::{Document, Object, ObjectId};
@@ -59,6 +61,12 @@ mod predict;
 mod samples;
 #[path = "pdf_scan.rs"]
 mod scan;
+#[path = "pdf_text.rs"]
+mod selectable;
+pub use selectable::{
+    PDF_SELECTABLE_TEXT_SCHEMA_V2, PdfSelectableTextEncodingV2, PdfSelectableTextError,
+    PdfSelectableTextErrorKind, PdfSelectableTextPageV2, PdfSelectableTextRunV2, PdfTextPositionV1,
+};
 #[path = "pdf_vector.rs"]
 mod vector;
 
@@ -102,6 +110,8 @@ pub fn looks_like_pdf_bytes(bytes: &[u8]) -> bool {
 /// recognizes it, and drops it before the next.
 pub struct PdfPages {
     doc: Document,
+    // The structured-text identities refer to the exact original byte stream.
+    source_sha256: [u8; 32],
     /// Page object ids in 1-based page order (the value of `get_pages`).
     pages: Vec<ObjectId>,
 }
@@ -112,9 +122,9 @@ impl PdfPages {
     /// # Errors
     /// [`FocrError::InputDecode`] if the file cannot be parsed as a PDF.
     pub fn open(path: &Path) -> FocrResult<Self> {
-        let doc = Document::load(path)
+        let bytes = std::fs::read(path)
             .map_err(|e| FocrError::InputDecode(format!("parse PDF {}: {e}", path.display())))?;
-        Self::from_document(doc, &path.display().to_string())
+        Self::parse_bytes(&bytes, &path.display().to_string())
     }
 
     /// Parse a PDF already held in memory (the browser/wasm path, where the
@@ -126,15 +136,12 @@ impl PdfPages {
     /// # Errors
     /// [`FocrError::InputDecode`] if the bytes cannot be parsed as a PDF.
     pub fn from_bytes(bytes: &[u8]) -> FocrResult<Self> {
-        let doc = Document::load_mem(bytes)
-            .map_err(|e| FocrError::InputDecode(format!("parse PDF bytes: {e}")))?;
-        Self::from_document(doc, "bytes")
+        Self::parse_bytes(bytes, "bytes")
     }
 
-    /// Shared tail of both constructors: collect the page ids in order and
-    /// reject empty documents. `what` names the input in the error message
-    /// (a path for [`Self::open`], `"bytes"` for [`Self::from_bytes`]).
-    fn from_document(doc: Document, what: &str) -> FocrResult<Self> {
+    fn parse_bytes(bytes: &[u8], what: &str) -> FocrResult<Self> {
+        let doc = Document::load_mem(bytes)
+            .map_err(|e| FocrError::InputDecode(format!("parse PDF {what}: {e}")))?;
         if doc.is_encrypted() {
             return Err(FocrError::InputDecode(format!(
                 "PDF {what} is encrypted; open a decrypted copy"
@@ -144,7 +151,11 @@ impl PdfPages {
         if pages.is_empty() {
             return Err(FocrError::InputDecode(format!("PDF {what} has no pages")));
         }
-        Ok(Self { doc, pages })
+        Ok(Self {
+            doc,
+            pages,
+            source_sha256: Sha256::digest(bytes).into(),
+        })
     }
 
     /// Number of pages.
@@ -158,6 +169,43 @@ impl PdfPages {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+
+    /// Return positional text runs for embedded Identity-H CIDFontType2 or
+    /// LilyPond Type1C fonts. Unmapped music glyphs retain their source codes
+    /// and glyph names. Matrices use the PDF's declared coordinate system.
+    ///
+    /// # Errors
+    /// Returns a classified error for unsupported fonts, operations or invalid
+    /// content. For general Unicode text extraction use [`Self::extract_text`].
+    pub fn selectable_text(
+        &self,
+        page_index: usize,
+    ) -> Result<PdfSelectableTextPageV2, PdfSelectableTextError> {
+        let error = |kind, detail| PdfSelectableTextError {
+            kind,
+            page_index,
+            operation_index: None,
+            font_resource: None,
+            detail,
+        };
+        let &page = self.pages.get(page_index).ok_or_else(|| {
+            error(
+                PdfSelectableTextErrorKind::PageOutOfRange,
+                format!("page index {page_index} out of range ({})", self.len()),
+            )
+        })?;
+        let contents = (|| -> anyhow::Result<_> {
+            let dictionary = self.doc.get_dictionary(page)?;
+            let mut budget = digital::ContentBudget::default();
+            let bytes = match dictionary.get(b"Contents") {
+                Ok(contents) => budget.page(&self.doc, contents)?,
+                Err(_) => Vec::new(),
+            };
+            budget.operations(&bytes)
+        })()
+        .map_err(|e| error(PdfSelectableTextErrorKind::PageContent, format!("{e:#}")))?;
+        selectable::extract_page(&self.doc, page, page_index, self.source_sha256, &contents)
     }
 
     /// Extract embedded Unicode text from one zero-based page without OCR.
@@ -935,7 +983,11 @@ pub(crate) mod tests {
             b.to_rgb8().into_raw(),
             "open() and from_bytes() rasters must be byte-identical"
         );
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).expect("remove input after both documents are loaded");
+        let source_digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let stored = by_path.selectable_text(0).expect("extract after input removal");
+        assert_eq!(stored.source_sha256, source_digest);
+        assert_eq!(stored, by_bytes.selectable_text(0).unwrap());
     }
 
     /// Junk bytes must surface the precise parse error, not a panic; an empty

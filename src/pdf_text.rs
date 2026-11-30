@@ -17,11 +17,12 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use ttf_parser::cff;
 
+use super::bounded_inflate;
+use super::digital::MAX_STATE_DEPTH as MAX_GRAPHICS_STATE_DEPTH;
 use super::vector::{
     CidWidths, apply_lilypond_ext_gstate, load_simple_type1c_program, parse_cid_widths,
     parse_simple_type1_widths, win_ansi_glyph_name,
 };
-use super::{MAX_GRAPHICS_STATE_DEPTH, bounded_inflate, effective_xobjects, stream_filters};
 
 /// Frozen schema identifier for [`PdfSelectableTextPageV2`].
 pub const PDF_SELECTABLE_TEXT_SCHEMA_V2: &str = "franken_ocr.pdf.selectable_text.v2";
@@ -1871,42 +1872,29 @@ impl<'a> Extractor<'a> {
                 "Do expects one XObject resource name",
             ));
         };
-        let xobjects = effective_xobjects(self.doc, self.page_id).map_err(|detail| {
+        let missing = |detail| {
             self.error(
                 PdfSelectableTextErrorKind::MissingResource,
                 Some(operation_index),
                 None,
                 detail,
             )
-        })?;
-        let id = xobjects
-            .iter()
-            .find_map(|(candidate, id)| (candidate == name).then_some(*id))
-            .ok_or_else(|| {
-                self.error(
-                    PdfSelectableTextErrorKind::MissingResource,
-                    Some(operation_index),
-                    None,
-                    format!(
-                        "content references missing XObject /{}",
-                        String::from_utf8_lossy(name)
-                    ),
-                )
-            })?;
+        };
+        let resources = super::inherited(self.doc, self.page_id, b"Resources")
+            .ok_or_else(|| missing("page has no /Resources".to_owned()))?;
         let stream = self
             .doc
-            .get_object(id)
+            .dereference(resources)
+            .and_then(|(_, obj)| obj.as_dict())
+            .and_then(|dict| dict.get_deref(b"XObject", self.doc))
+            .and_then(Object::as_dict)
+            .and_then(|dict| dict.get_deref(name, self.doc))
             .and_then(Object::as_stream)
-            .map_err(|error| {
-                self.error(
-                    PdfSelectableTextErrorKind::MissingResource,
-                    Some(operation_index),
-                    None,
-                    format!(
-                        "XObject /{} is not a stream: {error}",
-                        String::from_utf8_lossy(name)
-                    ),
-                )
+            .map_err(|e| {
+                missing(format!(
+                    "content references missing XObject /{}: {e}",
+                    String::from_utf8_lossy(name)
+                ))
             })?;
         let subtype = stream
             .dict
@@ -1944,10 +1932,9 @@ pub(super) fn extract_page(
     doc: &Document,
     page_id: ObjectId,
     page_index: usize,
-    source_bytes: &[u8],
+    source_sha256: [u8; 32],
     content: &Content<Vec<Operation>>,
 ) -> Result<PdfSelectableTextPageV2, PdfSelectableTextError> {
-    let source_sha256 = Sha256::digest(source_bytes).into();
     validate_page_annotations(doc, page_id).map_err(|detail| PdfSelectableTextError {
         kind: PdfSelectableTextErrorKind::UnsupportedTextOperator,
         page_index,
@@ -2324,16 +2311,21 @@ fn decode_cmap_stream(stream: &Stream) -> Result<Vec<u8>, (PdfSelectableTextErro
             ),
         ));
     }
-    let filters = stream_filters(&stream.dict)
-        .map_err(|detail| (PdfSelectableTextErrorKind::UnsupportedCMap, detail))?;
+    let filters = if stream.dict.has(b"Filter") {
+        stream
+            .filters()
+            .map_err(|e| (PdfSelectableTextErrorKind::UnsupportedCMap, e.to_string()))?
+    } else {
+        Vec::new()
+    };
     let decoded = match filters.as_slice() {
         [] => {
             validate_cmap_decode_parameters(&stream.dict, false)?;
             stream.content.clone()
         }
-        [filter] if filter == "FlateDecode" => {
+        [filter] if *filter == b"FlateDecode" => {
             validate_cmap_decode_parameters(&stream.dict, true)?;
-            bounded_inflate(&stream.content, MAX_CMAP_DECODED_BYTES)
+            bounded_inflate(&stream.content, MAX_CMAP_DECODED_BYTES, 0)
                 .map_err(|detail| (PdfSelectableTextErrorKind::MalformedCMap, detail))?
                 .ok_or_else(|| {
                     (
@@ -3764,7 +3756,7 @@ mod tests {
             operations,
         );
         let expected_source_hash: [u8; 32] = Sha256::digest(&bytes).into();
-        let pages = PdfPages::from_bytes(bytes).expect("parse exact MTDT fixture");
+        let pages = PdfPages::from_bytes(&bytes).expect("parse exact MTDT fixture");
 
         let first = pages.selectable_text(0).expect("extract selectable text");
         let second = pages.selectable_text(0).expect("repeat selectable text");
@@ -3848,7 +3840,7 @@ mod tests {
             Operation::new("Tj", vec![literal_string(&[0])]),
             et(),
         ];
-        let pages = PdfPages::from_bytes(build_lilypond_type1c_pdf(operations))
+        let pages = PdfPages::from_bytes(&build_lilypond_type1c_pdf(operations))
             .expect("parse Type1C fixture");
         let first = pages
             .selectable_text(0)
@@ -3929,7 +3921,7 @@ mod tests {
 
     #[test]
     fn public_identity_validation_detects_body_and_root_mutation() {
-        let pages = PdfPages::from_bytes(build_lilypond_type1c_pdf(vec![
+        let pages = PdfPages::from_bytes(&build_lilypond_type1c_pdf(vec![
             bt(),
             tf("FMusic", 12),
             tm(10, 100),
@@ -4246,7 +4238,7 @@ mod tests {
             Operation::new("Tj", vec![literal_string(&[0])]),
             et(),
         ];
-        let missing_glyph = PdfPages::from_bytes(build_lilypond_type1c_pdf_with_font(
+        let missing_glyph = PdfPages::from_bytes(&build_lilypond_type1c_pdf_with_font(
             operations.clone(),
             vec![0.into(), Object::Name(b"missingGlyph".to_vec())],
             false,
@@ -4260,7 +4252,7 @@ mod tests {
         );
         assert!(missing_glyph.detail.contains("missing CFF glyph"));
 
-        let to_unicode = PdfPages::from_bytes(build_lilypond_type1c_pdf_with_font(
+        let to_unicode = PdfPages::from_bytes(&build_lilypond_type1c_pdf_with_font(
             operations,
             vec![0.into(), Object::Name(b"A".to_vec())],
             true,
@@ -4292,7 +4284,7 @@ mod tests {
     #[test]
     fn public_path_preflights_code_count_and_unicode_growth_before_materializing_runs() {
         let oversized_codes = vec![0; MAX_TEXT_CODES + 1];
-        let type1_pages = PdfPages::from_bytes(build_lilypond_type1c_pdf(vec![
+        let type1_pages = PdfPages::from_bytes(&build_lilypond_type1c_pdf(vec![
             bt(),
             tf("FMusic", 12),
             tm(0, 0),
@@ -4314,7 +4306,7 @@ mod tests {
         for _ in 0..repetitions {
             shown.extend_from_slice(&[0, 1]);
         }
-        let type0_pages = PdfPages::from_bytes(build_pdf(
+        let type0_pages = PdfPages::from_bytes(&build_pdf(
             &[FontSpec::admitted("F0", &cmap)],
             vec![
                 bt(),
@@ -4375,7 +4367,8 @@ mod tests {
             ),
         ];
         for (operations, expected_kind, expected_operation) in cases {
-            let pages = PdfPages::from_bytes(build_pdf(&fonts, operations)).expect("parse fixture");
+            let pages =
+                PdfPages::from_bytes(&build_pdf(&fonts, operations)).expect("parse fixture");
             let error = pages.selectable_text(0).expect_err("fixture must refuse");
             assert_eq!(error.kind, expected_kind);
             assert_eq!(error.operation_index, Some(expected_operation));
@@ -4405,7 +4398,7 @@ mod tests {
         cases.push((gid, PdfSelectableTextErrorKind::UnsupportedFont));
 
         for (font, expected_kind) in cases {
-            let pages = PdfPages::from_bytes(build_pdf(&[font], vec![bt(), tf("F0", 12), et()]))
+            let pages = PdfPages::from_bytes(&build_pdf(&[font], vec![bt(), tf("F0", 12), et()]))
                 .expect("parse fixture");
             let error = pages.selectable_text(0).expect_err("font must refuse");
             assert_eq!(error.kind, expected_kind);
@@ -4419,7 +4412,7 @@ mod tests {
     fn page_state_resource_and_operand_bounds_are_typed() {
         let cmap = one_mapping_cmap("0041");
         let font = FontSpec::admitted("F0", &cmap);
-        let pages = PdfPages::from_bytes(build_pdf(std::slice::from_ref(&font), Vec::new()))
+        let pages = PdfPages::from_bytes(&build_pdf(std::slice::from_ref(&font), Vec::new()))
             .expect("parse fixture");
         let out_of_range = pages.selectable_text(1).expect_err("page bound");
         assert_eq!(
@@ -4429,7 +4422,7 @@ mod tests {
         assert_eq!(out_of_range.page_index, 1);
         assert_eq!(out_of_range.operation_index, None);
 
-        let missing_font = PdfPages::from_bytes(build_pdf(
+        let missing_font = PdfPages::from_bytes(&build_pdf(
             std::slice::from_ref(&font),
             vec![bt(), tf("Missing", 12), et()],
         ))
@@ -4447,7 +4440,7 @@ mod tests {
             Operation::new("Q", Vec::new()),
             MAX_GRAPHICS_STATE_DEPTH + 1,
         ));
-        let state_error = PdfPages::from_bytes(build_pdf(std::slice::from_ref(&font), deep_state))
+        let state_error = PdfPages::from_bytes(&build_pdf(std::slice::from_ref(&font), deep_state))
             .expect("parse fixture")
             .selectable_text(0)
             .expect_err("state bound");
@@ -4455,7 +4448,7 @@ mod tests {
         assert_eq!(state_error.operation_index, Some(MAX_GRAPHICS_STATE_DEPTH));
 
         let oversized_tj = vec![Object::Integer(0); MAX_TJ_OPERANDS + 1];
-        let tj_error = PdfPages::from_bytes(build_pdf(
+        let tj_error = PdfPages::from_bytes(&build_pdf(
             &[font],
             vec![
                 bt(),
@@ -4549,7 +4542,7 @@ mod tests {
             Operation::new("ri", vec![Object::Name(b"RelativeColorimetric".to_vec())]),
             Operation::new("Q", Vec::new()),
         ];
-        let page = PdfPages::from_bytes(build_pdf(&[], valid))
+        let page = PdfPages::from_bytes(&build_pdf(&[], valid))
             .expect("parse valid graphics-operator fixture")
             .selectable_text(0)
             .expect("accept exact nonsemantic graphics operand grammar");
@@ -4607,7 +4600,7 @@ mod tests {
             } else {
                 vec![Operation::new(operator, operands)]
             };
-            let result = PdfPages::from_bytes(build_pdf(&[], operations))
+            let result = PdfPages::from_bytes(&build_pdf(&[], operations))
                 .unwrap_or_else(|cause| panic!("parse malformed {operator} fixture: {cause}"))
                 .selectable_text(0);
             let error = result.expect_err("malformed graphics operands must refuse");
@@ -4667,7 +4660,7 @@ mod tests {
     fn form_xobjects_and_unknown_text_object_operators_refuse_instead_of_omitting_text() {
         let cmap = one_mapping_cmap("0041");
         let font = FontSpec::admitted("F0", &cmap);
-        let unknown = PdfPages::from_bytes(build_pdf(
+        let unknown = PdfPages::from_bytes(&build_pdf(
             std::slice::from_ref(&font),
             vec![
                 bt(),
@@ -4687,7 +4680,7 @@ mod tests {
 
         // A missing Do resource also fails closed with operation context. Form
         // construction itself is covered by the same subtype branch.
-        let missing_do = PdfPages::from_bytes(build_pdf(
+        let missing_do = PdfPages::from_bytes(&build_pdf(
             &[font],
             vec![Operation::new("Do", vec![Object::Name(b"Fm0".to_vec())])],
         ))
@@ -4697,7 +4690,7 @@ mod tests {
         assert_eq!(missing_do.kind, PdfSelectableTextErrorKind::MissingResource);
         assert_eq!(missing_do.operation_index, Some(0));
 
-        let malformed_marked_content = PdfPages::from_bytes(build_pdf(
+        let malformed_marked_content = PdfPages::from_bytes(&build_pdf(
             &[FontSpec::admitted("F0", &one_mapping_cmap("0041"))],
             vec![Operation::new(
                 "BDC",
@@ -4716,7 +4709,7 @@ mod tests {
         );
         assert_eq!(malformed_marked_content.operation_index, Some(0));
 
-        let actual_text = PdfPages::from_bytes(build_pdf(
+        let actual_text = PdfPages::from_bytes(&build_pdf(
             &[FontSpec::admitted("F0", &one_mapping_cmap("0041"))],
             vec![
                 bt(),
@@ -4752,7 +4745,7 @@ mod tests {
     }
 
     fn assert_real_lilypond_pdf_contract(bytes: Vec<u8>, exact_golden: bool) {
-        let pages = PdfPages::from_bytes(bytes).expect("parse retained LilyPond bytes");
+        let pages = PdfPages::from_bytes(&bytes).expect("parse retained LilyPond bytes");
         if exact_golden {
             assert_eq!(pages.len(), 1);
         }
@@ -4905,7 +4898,7 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read exact retained LilyPond PDF once");
         assert_eq!(format!("{:x}", Sha256::digest(&bytes)), SOURCE_SHA256);
 
-        let pages = PdfPages::from_bytes(bytes).expect("parse exact retained LilyPond PDF");
+        let pages = PdfPages::from_bytes(&bytes).expect("parse exact retained LilyPond PDF");
         assert_eq!(pages.len(), 1);
         let first_image = pages
             .render(0)
