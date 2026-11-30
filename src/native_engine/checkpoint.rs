@@ -6,7 +6,7 @@
 //! sibling, fsync, rename, then the parent directory's fsync), so a crash
 //! leaves the previous checkpoint or the new one, never a torn file. Its last
 //! 32 bytes are the SHA-256 of everything before them, so a damaged file is
-//! refused before any field is read.
+//! refused before its state is used.
 //!
 //! The journal is append-only NDJSON: the run's key, then per window its
 //! completed pages and a line that closes them, fsynced per append. It holds
@@ -20,7 +20,7 @@
 //! blocking `std::fs` calls ([`DocumentRun`]).
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write as _};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -119,70 +119,101 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// The small preamble plus metadata and the total size of the encoding.
+    fn framing(&self) -> (Vec<u8>, usize) {
+        let key = serde_json::to_vec(&self.key).expect("a string map serializes");
+        let state = serde_json::to_vec(&self.state).expect("a JSON value serializes");
+        let mut prefix = Vec::with_capacity(36 + key.len() + state.len());
+        prefix.extend_from_slice(MAGIC);
+        prefix.extend_from_slice(&VERSION.to_le_bytes());
+        for part in [&key, &state] {
+            prefix.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            prefix.extend_from_slice(part);
+        }
+        prefix.extend_from_slice(&(self.blobs.len() as u64).to_le_bytes());
+        let size = prefix.len() + DIGEST + self.blobs.iter().map(|b| 8 + b.len()).sum::<usize>();
+        (prefix, size)
+    }
+
+    fn write_framed(&self, prefix: &[u8], mut writer: impl Write) -> io::Result<()> {
+        let mut hash = Sha256::new();
+        let mut emit = |bytes: &[u8]| -> io::Result<()> {
+            writer.write_all(bytes)?;
+            hash.update(bytes);
+            Ok(())
+        };
+        emit(prefix)?;
+        for blob in &self.blobs {
+            emit(&(blob.len() as u64).to_le_bytes())?;
+            emit(blob)?;
+        }
+        writer.write_all(&hash.finalize())
+    }
+
     /// This checkpoint's bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let key = serde_json::to_vec(&self.key).expect("a string map serializes");
-        let state = serde_json::to_vec(&self.state).expect("a JSON value serializes");
-        let blob_bytes: usize = self.blobs.iter().map(|b| 8 + b.len()).sum();
-        let mut out =
-            Vec::with_capacity(8 + 4 + 8 + key.len() + 8 + state.len() + 8 + blob_bytes + DIGEST);
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        for part in [&key, &state] {
-            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
-            out.extend_from_slice(part);
-        }
-        out.extend_from_slice(&(self.blobs.len() as u64).to_le_bytes());
-        for blob in &self.blobs {
-            out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
-            out.extend_from_slice(blob);
-        }
-        let digest = Sha256::digest(&out);
-        out.extend_from_slice(&digest);
-        out
+        let (prefix, size) = self.framing();
+        let mut bytes = Vec::with_capacity(size);
+        self.write_framed(&prefix, &mut bytes)
+            .expect("writing to a Vec");
+        bytes
     }
 
     /// The checkpoint in `bytes`.
     ///
     /// # Errors
-    /// [`FocrError::Other`] when the SHA-256 does not match (a damaged or
-    /// truncated file), or on a bad magic, version or length.
+    /// [`FocrError::Other`] on a bad checksum, format version or framing.
     pub fn decode(bytes: &[u8]) -> FocrResult<Self> {
-        let bad = |why: &str| FocrError::Other(anyhow::anyhow!("document checkpoint: {why}"));
-        if bytes.len() < MAGIC.len() + 4 + DIGEST || &bytes[..MAGIC.len()] != MAGIC {
-            return Err(bad("not a checkpoint (bad magic or short file)"));
-        }
-        let (body, digest) = bytes.split_at(bytes.len() - DIGEST);
-        if Sha256::digest(body).as_slice() != digest {
-            return Err(bad("its SHA-256 does not match its contents"));
-        }
-        let mut cursor = Cursor {
-            bytes: body,
-            at: MAGIC.len(),
+        Self::read_framed(bytes, bytes.len() as u64)
+            .map_err(|e| FocrError::Other(anyhow::anyhow!("document checkpoint: {e}")))
+    }
+
+    /// Stream payloads into their final buffers, validating every length
+    /// against the remaining body. Interpret the saved state only after its
+    /// checksum matches the bytes read from this handle.
+    fn read_framed(reader: impl Read, len: u64) -> io::Result<Self> {
+        let invalid = |why| io::Error::new(io::ErrorKind::InvalidData, why);
+        let body_len = len
+            .checked_sub(DIGEST as u64)
+            .ok_or_else(|| invalid("not a checkpoint (short file)"))?;
+        let mut body = BodyReader {
+            input: reader.take(body_len),
+            hash: Sha256::new(),
         };
-        let version = cursor
-            .take(4)
-            .map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes")));
-        if version != Some(VERSION) {
-            return Err(bad(&format!(
-                "version {version:?}, this build reads {VERSION}"
-            )));
+        let mut magic = [0; 8];
+        body.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(invalid("not a checkpoint (bad magic)"));
         }
-        let short = || bad("a length runs past the end");
-        let key = cursor.part().ok_or_else(short)?;
-        let key = serde_json::from_slice(key).map_err(|e| bad(&format!("key: {e}")))?;
-        let state = cursor.part().ok_or_else(short)?;
-        let state = serde_json::from_slice(state).map_err(|e| bad(&format!("state: {e}")))?;
-        let count = cursor.length().ok_or_else(short)?;
-        let mut blobs = Vec::with_capacity(count.min(1024));
+        let mut version = [0; 4];
+        body.read_exact(&mut version)?;
+        if u32::from_le_bytes(version) != VERSION {
+            return Err(invalid("unsupported checkpoint version"));
+        }
+        let key = body.part()?;
+        let state = body.part()?;
+        let count = body.word()?;
+        if count > body.input.limit() / 8 {
+            return Err(invalid("blob count exceeds remaining bytes"));
+        }
+        let mut blobs = Vec::with_capacity(count.min(1024) as usize);
         for _ in 0..count {
-            blobs.push(cursor.part().ok_or_else(short)?.to_vec());
+            blobs.push(body.part()?);
         }
-        if cursor.at != body.len() {
-            return Err(bad("bytes follow the last blob"));
+        if body.input.limit() != 0 {
+            return Err(invalid("bytes follow the last blob"));
         }
-        Ok(Self { key, state, blobs })
+        let mut checksum = [0u8; DIGEST];
+        body.input.into_inner().read_exact(&mut checksum)?;
+        if body.hash.finalize().as_slice() != checksum.as_slice() {
+            return Err(invalid("its SHA-256 does not match its contents"));
+        }
+        Ok(Self {
+            key: serde_json::from_slice(&key)?,
+            state: serde_json::from_slice(&state)?,
+            blobs,
+        })
     }
 
     /// Write this checkpoint to `path` atomically ([`write_atomic`]).
@@ -190,7 +221,13 @@ impl Checkpoint {
     /// # Errors
     /// Any I/O error; the previous file at `path` is then untouched.
     pub fn write(&self, path: &Path) -> FocrResult<()> {
-        write_atomic(path, &self.encode())
+        self.write_sized(path).map(|_| ())
+    }
+
+    fn write_sized(&self, path: &Path) -> FocrResult<usize> {
+        let (prefix, size) = self.framing();
+        write_atomic_with(path, |file| self.write_framed(&prefix, file))?;
+        Ok(size)
     }
 
     /// The checkpoint at `path`.
@@ -198,38 +235,50 @@ impl Checkpoint {
     /// # Errors
     /// An I/O error, or [`Self::decode`]'s.
     pub fn read(path: &Path) -> FocrResult<Self> {
-        Self::decode(&std::fs::read(path).map_err(io_error(path, "read"))?)
+        let file = std::fs::File::open(path).map_err(io_error(path, "open"))?;
+        let len = file.metadata().map_err(io_error(path, "read"))?.len();
+        Self::read_framed(BufReader::new(file), len).map_err(io_error(path, "read"))
     }
 }
 
-/// A read position in a checkpoint's body.
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    at: usize,
+/// Hash the checkpoint body while reading it. The `Take` excludes the
+/// trailing checksum from both the framed lengths and the digest.
+struct BodyReader<R> {
+    input: io::Take<R>,
+    hash: Sha256,
 }
 
-impl<'a> Cursor<'a> {
-    /// The next `len` bytes, or `None` past the end.
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self
-            .at
-            .checked_add(len)
-            .filter(|&end| end <= self.bytes.len())?;
-        let part = &self.bytes[self.at..end];
-        self.at = end;
-        Some(part)
+impl<R: Read> Read for BodyReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl<R: Read> BodyReader<R> {
+    fn word(&mut self) -> io::Result<u64> {
+        let mut word = [0; 8];
+        self.read_exact(&mut word)?;
+        Ok(u64::from_le_bytes(word))
     }
 
-    /// A little-endian u64 length.
-    fn length(&mut self) -> Option<usize> {
-        let word = self.take(8)?;
-        usize::try_from(u64::from_le_bytes(word.try_into().ok()?)).ok()
-    }
-
-    /// A length-prefixed part.
-    fn part(&mut self) -> Option<&'a [u8]> {
-        let len = self.length()?;
-        self.take(len)
+    fn part(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.word()?;
+        if len > self.input.limit() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a length runs past the end",
+            ));
+        }
+        let len = usize::try_from(len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "part too large for this host")
+        })?;
+        let mut part = Vec::new();
+        part.try_reserve_exact(len).map_err(io::Error::other)?;
+        part.resize(len, 0);
+        self.read_exact(&mut part)?;
+        Ok(part)
     }
 }
 
@@ -290,11 +339,19 @@ pub fn blob_mat(bytes: &[u8]) -> FocrResult<Mat> {
 /// # Errors
 /// Any I/O error; the temp file is removed and `path` is untouched.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> FocrResult<()> {
+    write_atomic_with(path, |file| file.write_all(bytes))
+}
+
+fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> FocrResult<()> {
     let temp = temp_sibling(path);
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&temp)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temp, path)
     })();
     if let Err(e) = written {
@@ -1034,12 +1091,11 @@ impl DocumentRun {
             state: serde_json::to_value(&state).expect("a run state serializes"),
             blobs,
         };
-        let bytes = checkpoint.encode();
-        write_atomic(&self.checkpoint_path, &bytes)?;
+        let bytes = checkpoint.write_sized(&self.checkpoint_path)?;
         timing_log(&format!(
             "checkpoint: window {} written, {} bytes, {:.1} ms",
             record.stats.index,
-            bytes.len(),
+            bytes,
             t0.elapsed().as_secs_f64() * 1e3
         ));
         Ok(())
@@ -1127,6 +1183,53 @@ mod tests {
             .collect();
         assert_eq!(bits, want);
         assert!(blob_mat(&back.blobs[0][..20]).is_err());
+    }
+
+    #[test]
+    fn disk_checkpoint_matches_v1_bytes_and_accepts_short_reads() {
+        let checkpoint = Checkpoint {
+            key: ResumeKey::new(),
+            state: serde_json::Value::Null,
+            blobs: vec![vec![], vec![0, 1, 0xff]],
+        };
+        // Hand-built original wire format: magic, version, key and state,
+        // blob count, each length and payload, then the body's checksum.
+        let mut v1 = b"FOCRCKPT\x01\0\0\0".to_vec();
+        v1.extend_from_slice(&2u64.to_le_bytes());
+        v1.extend_from_slice(b"{}");
+        v1.extend_from_slice(&4u64.to_le_bytes());
+        v1.extend_from_slice(b"null");
+        v1.extend_from_slice(&2u64.to_le_bytes());
+        v1.extend_from_slice(&0u64.to_le_bytes());
+        v1.extend_from_slice(&3u64.to_le_bytes());
+        v1.extend_from_slice(&[0, 1, 0xff]);
+        let checksum = Sha256::digest(&v1);
+        v1.extend_from_slice(&checksum);
+
+        let path = scratch("wire-v1").join("run.focr-ckpt");
+        checkpoint.write(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), v1);
+        assert_eq!(checkpoint.encode(), v1);
+        assert_eq!(Checkpoint::read(&path).unwrap(), checkpoint);
+
+        struct Short<'a>(&'a [u8]);
+        impl Read for Short<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let len = out.len().min(3);
+                self.0.read(&mut out[..len])
+            }
+        }
+        let restored = Checkpoint::read_framed(Short(&v1), v1.len() as u64).unwrap();
+        assert_eq!(restored, checkpoint);
+
+        // A length that cannot fit in the advertised body is rejected before
+        // allocating, including when the footer genuinely hashes this frame.
+        v1.truncate(v1.len() - DIGEST);
+        v1[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+        let checksum = Sha256::digest(&v1);
+        v1.extend_from_slice(&checksum);
+        std::fs::write(&path, &v1).unwrap();
+        assert!(Checkpoint::read(&path).is_err());
     }
 
     #[test]
