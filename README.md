@@ -691,6 +691,12 @@ To watch a long batch, add `--progress-events PATH` (`-` for stderr). Each line
 is one JSON object: `batch_start` with the resolved thread budget, model and
 backend, then `image_complete` or `image_error` as each image ends, with the
 pages per hour measured so far and `eta_ms`, and `batch_end` with the outcome.
+An independent image that produced text includes its final JSON row in the
+event's `result`, so a consumer can save its Markdown before the next forward.
+The row includes any warnings and the output path after a successful save.
+A failed save preserves the Markdown and records `output_error`. If an
+Unlimited-OCR-2 decode is cancelled after producing a body, `batch_cancelled`
+carries that partial result and its input ordinal, and the batch exits 6.
 stdout does not change, so `--json` is still one final object. `eta_ms` is
 `null` until one image has ended, then the mean time per image so far times the
 images left; the first image carries the model load, so the estimate starts

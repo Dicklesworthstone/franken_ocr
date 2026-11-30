@@ -437,6 +437,9 @@ fn a_real_batch_reports_every_image_and_a_real_interrupt() {
     );
     assert_eq!(events[0]["model_id"], "unlimited-ocr");
     assert_eq!(events[1]["ordinal"], 1);
+    assert_eq!(events[1]["result"], results[0]);
+    assert_eq!(events[3]["result"], results[2]);
+    assert!(events[2].get("result").is_none());
     assert!(events[1]["eta_ms"].as_u64().is_some_and(|ms| ms > 0));
     assert!(
         events[1]["pages_per_hour"]

@@ -102,6 +102,19 @@ pub fn schema() -> Value {
     };
     let mut page = item(&["ordinal", "source_page", "image", "window"]);
     page["optional"] = json!(["text", "result", "model_id"]);
+    let image_item = |extra: &[&str]| {
+        let mut event = item(extra);
+        event["optional"] = json!(["result"]);
+        event
+    };
+    let mut cancelled = fields(&[
+        "image",
+        "total",
+        "cumulative_ms",
+        "ok_images",
+        "failed_images",
+    ]);
+    cancelled["optional"] = json!(["ordinal", "result"]);
     let mut end = fields(&[
         "outcome",
         "exit_code",
@@ -129,8 +142,8 @@ pub fn schema() -> Value {
                 "mode", "independent_images", "total", "threads", "model_path", "model_id",
                 "backend", "decode_mode",
             ]),
-            "image_complete": item(&["ordinal", "image"]),
-            "image_error": item(&["ordinal", "image", "error", "exit_code"]),
+            "image_complete": image_item(&["ordinal", "image"]),
+            "image_error": image_item(&["ordinal", "image", "error", "exit_code"]),
             "page_complete": page,
             "page_skipped": item(&["source_page", "image", "error"]),
             "window_complete": item(&[
@@ -138,12 +151,11 @@ pub fn schema() -> Value {
                 "prefill_tokens", "generated_tokens", "kv_bytes_peak", "rss_bytes_peak",
                 "finish_reason",
             ]),
-            "batch_cancelled": fields(&[
-                "image", "total", "cumulative_ms", "ok_images", "failed_images",
-            ]),
+            "batch_cancelled": cancelled,
             "batch_end": end,
         },
         "outcomes": ["completed", "cancelled", "failed"],
+        "image_results": "When an independent image produced text, result is its final JSON row, including markdown, finish reason and warnings when available. A partial cancellation retains that row on batch_cancelled.",
         "estimates": "pages_per_hour is pages done over the wall time since batch_start, \
                       including the model load. eta_ms is null until one item has ended, \
                       then the mean wall time of the items ended so far times the items left.",
@@ -244,7 +256,7 @@ impl Stream {
         }
     }
 
-    fn cancelled(&mut self, image: Option<&Path>) {
+    fn cancelled(&mut self, image: Option<&Path>, result: Option<(usize, &Value)>) {
         let now = (self.now_ms)();
         let mut fields = Map::new();
         fields.insert(
@@ -252,6 +264,10 @@ impl Stream {
             image.map(|path| path.display().to_string()).into(),
         );
         self.tally.counts(&mut fields, now);
+        if let Some((ordinal, result)) = result {
+            fields.insert("ordinal".into(), ordinal.into());
+            fields.insert("result".into(), result.clone());
+        }
         self.cancel_reported = true;
         self.write("batch_cancelled", fields);
     }
@@ -338,9 +354,19 @@ impl BatchEvents {
     /// failure if it had one: a page that stopped early has text and a failure.
     /// A cancelled image did not end, so it is `batch_cancelled`, not an error.
     pub fn image_ended(&self, ordinal: usize, image: &Path, failure: Option<&FocrError>) {
+        self.image_result(ordinal, image, failure, None);
+    }
+
+    pub(crate) fn image_result(
+        &self,
+        ordinal: usize,
+        image: &Path,
+        failure: Option<&FocrError>,
+        result: Option<&Value>,
+    ) {
         let mut stream = self.lock();
-        if matches!(failure, Some(FocrError::Cancelled)) {
-            stream.cancelled(Some(image));
+        if failure.is_some_and(|err| err.exit_code() == crate::error::EXIT_CANCELLED) {
+            stream.cancelled(Some(image), result.map(|row| (ordinal, row)));
             return;
         }
         let now = (stream.now_ms)();
@@ -348,6 +374,9 @@ impl BatchEvents {
         let mut fields = Map::new();
         fields.insert("ordinal".into(), ordinal.into());
         fields.insert("image".into(), image.display().to_string().into());
+        if let Some(result) = result {
+            fields.insert("result".into(), result.clone());
+        }
         stream.tally.progress(&mut fields, now, elapsed);
         let event = match failure {
             None => "image_complete",
@@ -460,7 +489,7 @@ impl BatchEvents {
         let cancelled = matches!(outcome, Err(FocrError::Cancelled))
             || matches!(outcome, Err(FocrError::Partial(partial)) if partial.cancelled());
         if cancelled && !stream.cancel_reported {
-            stream.cancelled(None);
+            stream.cancelled(None, None);
         }
         let now = (stream.now_ms)();
         let (name, exit_code, error) = match outcome {
