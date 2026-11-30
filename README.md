@@ -521,7 +521,13 @@ rotations, reflections, and the page’s `/Rotate` before OCR or spread splittin
 For pages painted as adjoining opaque image strips or a complete rectangular
 grid, the renderer joins the tiles at their source resolution before OCR.
 The grid must cover the visible page with no gaps, overlaps or resampling.
-Other multi-image layouts use the principal scan. `--split-spreads` is also off by default and applies only to
+Other multi-image layouts use the principal scan. On image-free pages, visual
+OCR can rasterize vector paths and embedded glyph outlines, including score PDFs
+from LilyPond. Rendering respects the visible page box and page rotation. An
+unsupported paint operator, font, or annotation appearance produces a diagnostic
+for that page. Use `focr pdf-text` to extract selectable text directly.
+
+`--split-spreads` is also off by default and applies only to
 documents. It looks for wide raster pages with a near-blank vertical gutter
 near the center, then OCRs the left and right halves as separate logical pages;
 no qualifying gutter means the page remains unsplit. Pages are rasterized one

@@ -1013,6 +1013,44 @@ impl OutlineBuilder for GlyphOutline<'_> {
     }
 }
 
+/// Only the page content is rendered. Link hotspots with an explicitly
+/// invisible border are safe to omit. Other annotation appearances need a
+/// compositor and must not silently disappear.
+pub(super) fn check_page(doc: &Document, page: &Dictionary) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    if page.has(b"UserUnit") {
+        ensure!(
+            page.get_deref(b"UserUnit", doc)?.as_float()? == 1.0,
+            "non-default UserUnit is unsupported for vector pages"
+        );
+    }
+    if page.has(b"Annots") {
+        let annotations = page.get_deref(b"Annots", doc)?.as_array()?;
+        ensure!(
+            annotations.len() <= 256,
+            "vector page has too many annotations"
+        );
+        for annot in annotations {
+            let annot = doc.dereference(annot)?.1.as_dict()?;
+            let borderless = annot
+                .get_deref(b"Border", doc)
+                .and_then(Object::as_array)
+                .ok()
+                .and_then(|border| border.get(2))
+                .and_then(|v| v.as_float().ok())
+                == Some(0.0);
+            ensure!(
+                annot.get_deref(b"Subtype", doc)?.as_name()? == b"Link"
+                    && !annot.has(b"AP")
+                    && !annot.has(b"BS")
+                    && borderless,
+                "vector page contains an unsupported annotation appearance"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Render the exact vector/text content dialect emitted by MTDT's score-PDF
 /// writer. The caller owns bounded content decoding and page rotation.
 pub(crate) fn render_mtdt_vector_page(
@@ -2943,8 +2981,30 @@ mod tests {
     }
 
     #[test]
+    fn lilypond_score_renders_from_page_content_without_a_scan() {
+        let bytes = include_bytes!("../tests/fixtures/lilypond_selectable_text.pdf");
+        let pages = PdfPages::from_bytes(bytes).unwrap();
+        assert!(pages.render_scan(0).unwrap().is_none());
+        let score = pages.render(0).unwrap().into_luma8();
+        assert_eq!(score.dimensions(), (596, 842));
+        // The title, score systems and footer occupy all eight horizontal bands.
+        for band in 0..8 {
+            let y0 = band * score.height() as usize / 8;
+            let y1 = (band + 1) * score.height() as usize / 8;
+            let w = score.width() as usize;
+            assert!(
+                score.as_raw()[y0 * w..y1 * w]
+                    .iter()
+                    .filter(|&&v| v < 180)
+                    .count()
+                    > 500
+            );
+        }
+    }
+
+    #[test]
     fn compressed_type1c_binary_codes_and_lilypond_operators_render_deterministically() {
-        let pages = PdfPages::from_bytes(type1c_pdf(false)).expect("open constructed PDF");
+        let pages = PdfPages::from_bytes(&type1c_pdf(false)).expect("open constructed PDF");
         let first = pages
             .render(0)
             .expect("render constructed Type1C page")
@@ -2972,7 +3032,7 @@ mod tests {
 
     #[test]
     fn ext_gstate_with_unimplemented_paint_semantics_refuses_in_context() {
-        let pages = PdfPages::from_bytes(type1c_pdf(true)).expect("open constructed PDF");
+        let pages = PdfPages::from_bytes(&type1c_pdf(true)).expect("open constructed PDF");
         let error = pages.render(0).expect_err("fill alpha must not be ignored");
         let message = error.to_string();
         assert!(message.contains("operation 1 (gs)"), "{message}");

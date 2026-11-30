@@ -31,7 +31,11 @@ impl Placement {
     }
 }
 
-pub(super) fn render(doc: &Document, page_id: ObjectId) -> Result<Option<DynamicImage>> {
+pub(super) fn render(
+    doc: &Document,
+    page_id: ObjectId,
+    allow_vector: bool,
+) -> Result<Option<DynamicImage>> {
     let page = doc.get_dictionary(page_id)?;
     let mut finder = Finder {
         doc,
@@ -45,7 +49,16 @@ pub(super) fn render(doc: &Document, page_id: ObjectId) -> Result<Option<Dynamic
             .map(|r| doc.dereference(r)?.1.as_dict())
             .transpose()?;
         let bytes = finder.budget.page(doc, contents)?;
-        finder.walk(&bytes, resources, Matrix::IDENTITY)?;
+        let content = finder.walk(&bytes, resources, Matrix::IDENTITY)?;
+        if allow_vector && finder.best.is_none()
+            && content.operations.iter().any(|op| !matches!(op.operator.as_str(), "q" | "Q" | "BT" | "ET"))
+        {
+            let bounds = visible_box(doc, page_id).context("invalid visible vector page bounds")?;
+            super::vector::check_page(doc, page)?;
+            let image = super::vector::render_mtdt_vector_page(doc, page_id, &content, bounds)
+                .map_err(anyhow::Error::msg)?;
+            return Ok(Some(super::apply_rotation(image, super::page_rotation(doc, page_id))));
+        }
     } else {
         // Preserve the resource-only single-scan input accepted by older
         // callers. Never guess among resources or borrow an inherited scan.
@@ -318,7 +331,7 @@ impl<'a> Finder<'a> {
         bytes: &[u8],
         resources: Option<&'a Dictionary>,
         mut ctm: Matrix,
-    ) -> Result<()> {
+    ) -> Result<lopdf::content::Content> {
         let content = self.budget.operations(bytes)?;
         let mut stack = Vec::new();
         for op in &content.operations {
@@ -359,7 +372,7 @@ impl<'a> Finder<'a> {
                 _ => self.tiles = None,
             }
         }
-        Ok(())
+        Ok(content)
     }
 
     fn form(

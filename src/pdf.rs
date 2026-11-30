@@ -31,12 +31,9 @@
 //! * `JPXDecode` (JPEG 2000) — every working decoder wraps OpenJPEG (C / FFI).
 //! * `JBIG2Decode` — only C (`jbig2dec`) bindings exist.
 //!
-//! Born-digital PDFs whose pages are *vector / text* content (no full-page image
-//! XObject) also fall outside this fast path: rasterizing arbitrary PDF vector
-//! graphics needs a full content-stream interpreter + glyph rasterizer, tracked
-//! separately. Such pages, and the two unsupported codecs, surface as
-//! [`FocrError::InputDecode`] naming exactly what was unsupported, so the caller
-//! can rasterize that PDF out of band and retry.
+//! Pages without a painted scan can instead use the bounded vector renderer
+//! for paths and embedded Type1C or Identity-H TrueType glyphs. Unsupported
+//! operators or fonts produce a page-specific error.
 
 use std::path::Path;
 
@@ -60,6 +57,8 @@ mod predict;
 mod samples;
 #[path = "pdf_scan.rs"]
 mod scan;
+#[path = "pdf_vector.rs"]
+mod vector;
 
 /// The 5-byte header every PDF begins with (`%PDF-`).
 const PDF_MAGIC: &[u8] = b"%PDF-";
@@ -212,14 +211,14 @@ impl PdfPages {
     ///
     /// Joins a grid of adjoining scan images when their native pixels cover
     /// the visible page exactly. On other layouts it decodes the image painted
-    /// over the greatest area, including images in Forms, and applies its orientation.
+    /// over the greatest area, including images in Forms. Image-free pages with
+    /// supported vector paths or embedded glyph outlines are rasterized in page space.
     ///
     /// # Errors
-    /// [`FocrError::InputDecode`] if the page has no decodable full-page image
-    /// (vector/text page), or its image uses an unsupported codec
-    /// (`JPXDecode` / `JBIG2Decode`) or color space.
+    /// [`FocrError::InputDecode`] for an unsupported codec, color space, vector
+    /// operator or font, or for a page without renderable content.
     pub fn render(&self, idx: usize) -> FocrResult<DynamicImage> {
-        self.render_scan(idx)?.ok_or_else(|| {
+        self.raster(idx, true)?.ok_or_else(|| {
             FocrError::InputDecode(format!(
                 "PDF page {} has no image XObject painted on it; use focr pdf-text for embedded text, or \
                  rasterize with pdftoppm and pass the page images for visual OCR",
@@ -233,6 +232,10 @@ impl PdfPages {
     /// # Errors
     /// As [`Self::render`] for invalid page indices and undecodable scans.
     pub fn render_scan(&self, idx: usize) -> FocrResult<Option<DynamicImage>> {
+        self.raster(idx, false)
+    }
+
+    fn raster(&self, idx: usize, allow_vector: bool) -> FocrResult<Option<DynamicImage>> {
         let page_id = *self.pages.get(idx).ok_or_else(|| {
             FocrError::InputDecode(format!(
                 "PDF page index {idx} out of range ({})",
@@ -240,7 +243,7 @@ impl PdfPages {
             ))
         })?;
 
-        scan::render(&self.doc, page_id)
+        scan::render(&self.doc, page_id, allow_vector)
             .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e:#}", idx + 1)))
     }
 }
