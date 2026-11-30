@@ -267,7 +267,8 @@ pub struct OcrBatchArgs {
     #[arg(long)]
     pub model: Option<PathBuf>,
     /// Emit one machine-readable JSON object when the run ends: every image's
-    /// result, then the run's timing.
+    /// result, then the run's timing. A --multi-page run includes the source
+    /// mapping, text and layout of each mapped page, and its decode windows.
     #[arg(long)]
     pub json: bool,
     /// Use the experimental all-int8 decoder. This also requires
@@ -290,8 +291,10 @@ pub struct OcrBatchArgs {
     /// Write one JSON object per line to PATH (`-` for stderr) as the run
     /// goes: the resolved threads, model and backend, then each image or page
     /// as it ends with the measured pages per hour and an estimate of the time
-    /// left, then how the run ended. stdout does not change. `focr robot
-    /// schema` lists the events under `batch_progress`.
+    /// left, then how the run ended. With --multi-page, page events also carry
+    /// decoded text and source-mapped layout, and each decode window is
+    /// reported after its pages. stdout does not change. `focr robot schema`
+    /// lists the events under `batch_progress`.
     #[arg(long, value_name = "PATH")]
     pub progress_events: Option<PathBuf>,
     /// The kernel thread budget for this run; outranks FOCR_THREADS. Default:
@@ -1920,7 +1923,9 @@ fn run_pdf_text(
                 }
                 .map_err(|error| match error {
                     FocrError::ModelNotFound(msg) => FocrError::ModelNotFound(format!(
-                        "PDF page {}: {}", index + 1, with_pull_hint(&msg, model)
+                        "PDF page {}: {}",
+                        index + 1,
+                        with_pull_hint(&msg, model)
                     )),
                     other => other,
                 })?;
@@ -3780,6 +3785,65 @@ fn save_batch_markdown(saved: Option<&Path>, markdown: &str) -> FocrResult<()> {
     })
 }
 
+/// The batch document's one final JSON object, including the pages already
+/// produced when a cooperative budget or cancellation stops the run. `pages`
+/// stays the input count; `results` contains only source-mapped output pages,
+/// so a skipped input never shifts a later page onto the wrong image. v1 can
+/// merge page bodies: in that case the markdown remains available and
+/// `results` is empty, as for `focr ocr --multi-page --json`.
+fn batch_document_json(
+    images: &[PathBuf],
+    document: &native_engine::DocumentResult,
+    seconds: f64,
+    decode_mode: &str,
+    warnings: &[native_engine::RunWarning],
+) -> serde_json::Value {
+    let image_at = |page: usize| {
+        page.checked_sub(1)
+            .and_then(|index| images.get(index))
+            .map(|image| image.display().to_string())
+    };
+    let results: Vec<_> = document
+        .pages
+        .iter()
+        .map(|page| {
+            let mut result = page.to_json();
+            result["image"] = image_at(page.source_page).into();
+            result
+        })
+        .collect();
+    let mut value = serde_json::json!({
+        "schema_version": robot::ROBOT_SCHEMA_VERSION,
+        "command": "batch.multi_page",
+        "pages": images.len(),
+        "pages_out": document.pages_out,
+        "pages_skipped": document.skipped.len(),
+        "extra_markers": document.extra_markers,
+        "seconds": seconds,
+        "decode_mode": decode_mode,
+        "markdown": document.markdown,
+        "finish_reason": document.finish_reason.as_str(),
+        "results": results,
+        "windows": document.windows,
+    });
+    if !document.skipped.is_empty() {
+        value["skipped"] = document
+            .skipped
+            .iter()
+            .map(|skip| {
+                serde_json::json!({
+                    "page": skip.page,
+                    "image": image_at(skip.page),
+                    "reason": skip.reason,
+                })
+            })
+            .collect();
+    }
+    merge_run_warnings(&mut value, warnings);
+    document.model.merge_into(&mut value);
+    value
+}
+
 /// Load-once batch OCR: reuse one model across every image in the process. The
 /// conservative quant recipe is the default. `--experimental-full-int8` arms
 /// the legacy all-int8 cache only when both independent accuracy gates are also
@@ -3917,63 +3981,40 @@ fn run_batch_images(
             ),
             events.map(|events| events.document_sink(images.to_vec())),
         )?;
-        let markdown = document.markdown;
-        let skipped: Vec<serde_json::Value> = document
-            .skipped
-            .iter()
-            .map(|skip| {
-                let image = images[skip.page - 1].display().to_string();
-                eprintln!(
-                    "[focr] image {} ({image}) skipped: {}",
-                    skip.page, skip.reason
+        for skip in &document.skipped {
+            let image = skip
+                .page
+                .checked_sub(1)
+                .and_then(|index| images.get(index))
+                .map_or_else(
+                    || "unknown input".into(),
+                    |image| image.display().to_string(),
                 );
-                serde_json::json!({"page": skip.page, "image": image, "reason": skip.reason})
-            })
-            .collect();
+            eprintln!(
+                "[focr] image {} ({image}) skipped: {}",
+                skip.page, skip.reason
+            );
+        }
         let elapsed = total.elapsed().as_secs_f64();
         let report = engine.take_last_decode_report();
-        let ran = engine.loaded_model_identity();
         let mut run_warnings: Vec<native_engine::RunWarning> = pull_hint.into_iter().collect();
-        run_warnings.extend(
-            report
-                .as_ref()
-                .map(native_engine::decode_warnings)
-                .unwrap_or_default(),
-        );
-        // The capped pages' re-read (bd-yrr1) is the run's, not the decode's.
-        run_warnings.extend(
-            document
-                .warnings
-                .into_iter()
-                .filter(|w| w.kind == "v2_page_reread"),
-        );
-        let partial = report
-            .as_ref()
-            .zip(ran.as_ref())
-            .and_then(|(report, ran)| native_engine::partial_output(report, &run_warnings, ran));
+        // DocumentResult includes both decode warnings and run-level
+        // warnings (re-read, resume and checkpoint), so none are lost by
+        // reconstructing only the last decode's warnings here.
+        run_warnings.extend(document.warnings.iter().cloned());
+        let partial = report.as_ref().and_then(|report| {
+            native_engine::partial_output(report, &run_warnings, &document.model)
+        });
         print_run_warnings(&run_warnings);
         if args.json {
-            let mut value = serde_json::json!({
-                "schema_version": robot::ROBOT_SCHEMA_VERSION,
-                "command": "batch.multi_page",
-                "pages": count,
-                "seconds": elapsed,
-                "decode_mode": decode_mode,
-                "markdown": markdown,
-            });
+            let mut value =
+                batch_document_json(images, &document, elapsed, decode_mode, &run_warnings);
             if let Some(report) = &report {
                 value["finish_reason"] = report.run_finish_reason().as_str().into();
             }
-            if !skipped.is_empty() {
-                value["skipped"] = skipped.into();
-            }
-            merge_run_warnings(&mut value, &run_warnings);
-            if let Some(ran) = &ran {
-                ran.merge_into(&mut value);
-            }
             emit(&value);
         } else {
-            println!("{markdown}");
+            println!("{}", document.markdown);
             let read = count - document.skipped.len();
             let parse = match document.windows.len() {
                 0 => "one cross-page pass".to_string(),
@@ -4341,7 +4382,12 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
     };
     let (output_bytes, digest) =
         write_conversion_output(&args.output, |file| builder.write_hashed_to(file)).map_err(
-            |e| FocrError::Other(anyhow::anyhow!("writing .focrq to {}: {e}", args.output.display())),
+            |e| {
+                FocrError::Other(anyhow::anyhow!(
+                    "writing .focrq to {}: {e}",
+                    args.output.display()
+                ))
+            },
         )?;
     let output_sha256 = hex_encode32(&digest);
 
@@ -6871,6 +6917,106 @@ mod tests {
         assert_eq!(rows[2]["finish_reason"], "budget");
         assert_eq!(rows[2]["markdown"], "text");
         assert!(rows[2]["error"].as_str().unwrap().contains("stopped early"));
+    }
+
+    #[test]
+    fn a_batch_document_preserves_mapped_results_and_windows_when_stopped() {
+        use native_engine::{FinishReason, PageFinish};
+
+        let images = vec!["first.png".into(), "broken.png".into(), "third.png".into()];
+        let page = |run_index, source_page, finish| native_engine::PageResult {
+            run_index,
+            source_page,
+            half: None,
+            window: Some(0),
+            text: format!("page {source_page}"),
+            raw: format!("raw {source_page}"),
+            size: (640, 480),
+            layout: vec![native_engine::LayoutSpan {
+                label: "text".into(),
+                boxes: vec![[10, 20, 30, 40]],
+                level: None,
+                text: Some(format!("page {source_page}")),
+            }],
+            figures: Vec::new(),
+            tokens: Some(23),
+            finish: Some(finish),
+            elapsed_ms: Some(1_000),
+            model_id: "unlimited-ocr-2",
+        };
+        for (finish, page_finish) in [
+            (FinishReason::Length, PageFinish::Length),
+            (FinishReason::Budget, PageFinish::Budget),
+            (FinishReason::Cancelled, PageFinish::Cancelled),
+        ] {
+            let document = native_engine::DocumentResult {
+                markdown: "<PAGE>\npage 1\n<PAGE>\npage 3".into(),
+                raw: "<PAGE>\nraw 1\n<PAGE>\nraw 3".into(),
+                pages: vec![page(1, 1, PageFinish::Marker), page(2, 3, page_finish)],
+                pages_out: 2,
+                skipped: vec![crate::page_source::SkippedPage {
+                    page: 2,
+                    reason: "broken image".into(),
+                }],
+                finish_reason: finish,
+                extra_markers: 0,
+                windows: vec![native_engine::window::WindowStats {
+                    index: 0,
+                    pages: 0..2,
+                    lookahead: false,
+                    reused: false,
+                    fallback_reason: None,
+                    straddle: false,
+                    prefill_tokens: 550,
+                    copied_rows: 0,
+                    forced_tokens: 0,
+                    generated_tokens: 46,
+                    finish,
+                    kv_bytes_peak: 1_024,
+                    rss_bytes_peak: Some(2_048),
+                    retire_fallbacks: 0,
+                    elapsed_ms: 2_000,
+                }],
+                resumed_from: None,
+                warnings: vec![native_engine::RunWarning {
+                    kind: "checkpoint_failed",
+                    message: "checkpoint could not be written".into(),
+                    recovery: "free space",
+                    fields: serde_json::Map::new(),
+                }],
+                model: native_engine::ModelIdentity {
+                    model_id: "unlimited-ocr-2",
+                    source_sha256: Some("abcd".into()),
+                },
+            };
+            let value = batch_document_json(
+                &images,
+                &document,
+                2.0,
+                "conservative_recipe",
+                &document.warnings,
+            );
+            assert_eq!(value["pages"], 3, "the input count stays numeric");
+            assert_eq!(value["pages_out"], 2);
+            assert_eq!(value["pages_skipped"], 1);
+            assert_eq!(value["finish_reason"], finish.as_str());
+            assert_eq!(value["markdown"], document.markdown);
+            assert_eq!(value["results"][1]["page"], 3);
+            assert_eq!(value["results"][1]["run_index"], 2);
+            assert_eq!(value["results"][1]["image"], "third.png");
+            assert_eq!(value["results"][1]["finish"], page_finish.as_str());
+            assert_eq!(value["results"][1]["text"], "page 3");
+            assert_eq!(
+                value["results"][1]["layout"][0]["boxes"],
+                serde_json::json!([[10, 20, 30, 40]])
+            );
+            assert_eq!(value["skipped"][0]["image"], "broken.png");
+            assert_eq!(value["windows"][0]["finish"], finish.as_str());
+            assert_eq!(value["windows"][0]["generated_tokens"], 46);
+            assert_eq!(value["warnings"][0]["kind"], "checkpoint_failed");
+            assert_eq!(value["model_id"], "unlimited-ocr-2");
+            assert_eq!(value["source_sha256"], "abcd");
+        }
     }
 
     #[test]

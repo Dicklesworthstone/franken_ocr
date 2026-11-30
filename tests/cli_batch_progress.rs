@@ -52,7 +52,7 @@ fn kinds(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-/// Every line carries exactly what `focr robot schema` declares for its event.
+/// Every required field is present, and no undeclared field is emitted.
 fn assert_declared(events: &[Value]) {
     let out = focr()
         .args(["robot", "schema"])
@@ -62,21 +62,28 @@ fn assert_declared(events: &[Value]) {
     let contract = &schema["batch_progress"];
     for event in events {
         let kind = event["event"].as_str().expect("event");
-        let mut declared: Vec<&str> = contract["event_fields"][kind]["required"]
+        let fields = &contract["event_fields"][kind];
+        let required: Vec<&str> = fields["required"]
             .as_array()
             .unwrap_or_else(|| panic!("{kind} undeclared"))
             .iter()
             .map(|field| field.as_str().expect("field"))
             .collect();
-        declared.sort_unstable();
-        let mut keys: Vec<&str> = event
-            .as_object()
-            .expect("object")
-            .keys()
-            .map(String::as_str)
+        let optional: Vec<&str> = fields["optional"]
+            .as_array()
+            .expect("optional fields")
+            .iter()
+            .map(|field| field.as_str().expect("field"))
             .collect();
-        keys.sort_unstable();
-        assert_eq!(keys, declared, "{event}");
+        for field in &required {
+            assert!(event.get(*field).is_some(), "missing {field}: {event}");
+        }
+        for key in event.as_object().expect("object").keys() {
+            assert!(
+                required.contains(&key.as_str()) || optional.contains(&key.as_str()),
+                "undeclared {key}: {event}"
+            );
+        }
         assert_eq!(event["schema_version"], contract["schema_version"]);
     }
 }
@@ -457,7 +464,12 @@ fn a_real_batch_reports_every_image_and_a_real_interrupt() {
         .output()
         .expect("focr");
     assert_eq!(out.status.code(), Some(0));
-    final_object(&out);
+    let document = final_object(&out);
+    assert_eq!(document["pages"], 3);
+    assert_eq!(document["pages_skipped"], 1);
+    assert!(document["results"].is_array());
+    assert!(document["windows"].is_array());
+    assert_eq!(document["skipped"][0]["image"].as_str(), broken.to_str());
     let events = events_at(&path);
     assert_declared(&events);
     let names = kinds(&events);
@@ -468,6 +480,15 @@ fn a_real_batch_reports_every_image_and_a_real_interrupt() {
         1
     );
     assert!(names.contains(&"page_complete"), "{names:?}");
+    for page in events
+        .iter()
+        .filter(|event| event["event"] == "page_complete")
+    {
+        assert!(page["text"].as_str().is_some_and(|text| !text.is_empty()));
+        // A v1 streamed body has no trustworthy source-page assignment.
+        assert_eq!(page["source_page"], Value::Null);
+        assert_eq!(page["image"], Value::Null);
+    }
     assert_eq!(names.last(), Some(&"batch_end"));
     assert_eq!(events[events.len() - 1]["outcome"], "completed");
 

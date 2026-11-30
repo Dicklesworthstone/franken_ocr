@@ -688,8 +688,36 @@ pages per hour measured so far and `eta_ms`, and `batch_end` with the outcome.
 stdout does not change, so `--json` is still one final object. `eta_ms` is
 `null` until one image has ended, then the mean time per image so far times the
 images left; the first image carries the model load, so the estimate starts
-high. With `--multi-page` the lines are `page_complete` and `page_skipped`, and
-`batch_start` says the pages are one cross-page pass, not independent images.
+high. With `--multi-page` the stream reports `page_complete`, `page_skipped`,
+and `window_complete` after each decode window's pages. `batch_start` identifies
+the cross-page document mode. A `page_complete` line includes the raw decoded
+`text`; when the model maps the body to a source page, `result` also contains
+its Markdown, layout boxes, dimensions, source page, token count and `finish`.
+These results are flushed as they arrive, so they remain available if a later
+page fails or the run is interrupted. When `result.finish` identifies a capped
+or interrupted page, its text is retained and it counts toward `failed_images`.
+For v1 streamed bodies, `source_page` and `image` are `null` and `result` is
+absent. Their `ok_images` counts bodies emitted, including a truncated final
+body; use the final `finish_reason`, warnings, or cancellation event to judge
+the run. A v1 cancellation preserves previously emitted bodies but does not
+flush the unfinished tail.
+
+`window_complete` includes the run-page range (zero-based, end-exclusive),
+reused-context status, token counts, elapsed time, memory measurements and
+finish reason. It does not count its pages a second time. A cancelled document
+ends with `batch_cancelled` and `batch_end` with `outcome: cancelled` and exit 6,
+including when it has already produced partial output.
+
+The final `ocr-batch --multi-page --json` object retains `pages` as the input
+count and adds `results` with source-mapped page output and input filenames,
+`windows`, `pages_out`, `pages_skipped` and `extra_markers`. Its `finish_reason`
+and warnings describe a partial run as well as a completed one. The results
+array is empty when v1 merged page bodies without a reliable source mapping;
+the document's `markdown` is still available.
+Progress events describe the original pass. If capped pages are re-read, the
+final JSON results and `v2_page_reread` warnings describe their replacements;
+previously streamed text and counts are not rewritten.
+
 `focr robot schema` lists every field under `batch_progress`. The flag refuses
 `FOCR_BATCH_SPINE`, which decodes the images together and has no per-image end
 to report.

@@ -8,6 +8,7 @@
     "triage": "focr robot triage"
   },
   "batch_progress": {
+    "document_results": "page_complete.text is the raw decoded body. When its source is known, result is the page's markdown, layout, dimensions, source page, token count and finish. A body whose result.finish identifies a cap or interruption counts toward failed_images, with its text retained. Unmapped v1 bodies count toward ok_images, including a truncated final body; use the final finish_reason, warnings, or cancellation event to judge the run. window_complete.pages is a zero-based half-open run-page range.",
     "estimates": "pages_per_hour is pages done over the wall time since batch_start, including the model load. eta_ms is null until one item has ended, then the mean wall time of the items ended so far times the items left.",
     "event_fields": {
       "batch_cancelled": {
@@ -23,7 +24,13 @@
         ]
       },
       "batch_end": {
-        "optional": [],
+        "optional": [
+          "finish_reason",
+          "pages_out",
+          "warnings",
+          "model_id",
+          "source_sha256"
+        ],
         "required": [
           "schema_version",
           "event",
@@ -87,7 +94,11 @@
         ]
       },
       "page_complete": {
-        "optional": [],
+        "optional": [
+          "text",
+          "result",
+          "model_id"
+        ],
         "required": [
           "schema_version",
           "event",
@@ -120,6 +131,30 @@
           "eta_ms",
           "elapsed_ms"
         ]
+      },
+      "window_complete": {
+        "optional": [],
+        "required": [
+          "schema_version",
+          "event",
+          "index",
+          "pages",
+          "lookahead",
+          "reused",
+          "fallback_reason",
+          "prefill_tokens",
+          "generated_tokens",
+          "kv_bytes_peak",
+          "rss_bytes_peak",
+          "finish_reason",
+          "total",
+          "cumulative_ms",
+          "ok_images",
+          "failed_images",
+          "pages_per_hour",
+          "eta_ms",
+          "elapsed_ms"
+        ]
       }
     },
     "events": [
@@ -128,6 +163,7 @@
       "image_error",
       "page_complete",
       "page_skipped",
+      "window_complete",
       "batch_cancelled",
       "batch_end"
     ],

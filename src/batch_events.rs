@@ -11,7 +11,10 @@
 //!   batch, as it ends.
 //! - `page_complete` and `page_skipped` report one page of a `--multi-page`
 //!   document. Those pages are one cross-page pass, not independent images,
-//!   and `batch_start` says so.
+//!   and `batch_start` says so. Completed page bodies carry their raw text
+//!   and, when the model can map them to source pages, their markdown and
+//!   layout. A body that stopped early carries its `finish` in that result.
+//! - `window_complete` reports a decode window after its pages and checkpoint.
 //! - `batch_cancelled` names what a Ctrl+C interrupted.
 //! - `batch_end` is the last line of a started run, with its outcome.
 //!
@@ -29,10 +32,10 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 
-use crate::DocumentEvent;
 use crate::error::{FocrError, FocrResult};
 use crate::page_source::PageItem;
 use crate::progress::{self, PageEta};
+use crate::{DocumentEvent, PageFinish};
 
 /// The stream's own version, independent of the robot schema's.
 pub const BATCH_EVENTS_SCHEMA_VERSION: u32 = 1;
@@ -47,6 +50,7 @@ pub const BATCH_EVENT_KINDS: &[&str] = &[
     "image_error",
     "page_complete",
     "page_skipped",
+    "window_complete",
     "batch_cancelled",
     "batch_end",
 ];
@@ -96,6 +100,25 @@ pub fn schema() -> Value {
         required.extend_from_slice(&PROGRESS_FIELDS);
         fields(&required)
     };
+    let mut page = item(&["ordinal", "source_page", "image", "window"]);
+    page["optional"] = json!(["text", "result", "model_id"]);
+    let mut end = fields(&[
+        "outcome",
+        "exit_code",
+        "error",
+        "total",
+        "cumulative_ms",
+        "ok_images",
+        "failed_images",
+        "pages_per_hour",
+    ]);
+    end["optional"] = json!([
+        "finish_reason",
+        "pages_out",
+        "warnings",
+        "model_id",
+        "source_sha256",
+    ]);
     json!({
         "schema_version": BATCH_EVENTS_SCHEMA_VERSION,
         "flag": "focr ocr-batch --progress-events <PATH>",
@@ -108,20 +131,30 @@ pub fn schema() -> Value {
             ]),
             "image_complete": item(&["ordinal", "image"]),
             "image_error": item(&["ordinal", "image", "error", "exit_code"]),
-            "page_complete": item(&["ordinal", "source_page", "image", "window"]),
+            "page_complete": page,
             "page_skipped": item(&["source_page", "image", "error"]),
+            "window_complete": item(&[
+                "index", "pages", "lookahead", "reused", "fallback_reason",
+                "prefill_tokens", "generated_tokens", "kv_bytes_peak", "rss_bytes_peak",
+                "finish_reason",
+            ]),
             "batch_cancelled": fields(&[
                 "image", "total", "cumulative_ms", "ok_images", "failed_images",
             ]),
-            "batch_end": fields(&[
-                "outcome", "exit_code", "error", "total", "cumulative_ms", "ok_images",
-                "failed_images", "pages_per_hour",
-            ]),
+            "batch_end": end,
         },
         "outcomes": ["completed", "cancelled", "failed"],
         "estimates": "pages_per_hour is pages done over the wall time since batch_start, \
                       including the model load. eta_ms is null until one item has ended, \
                       then the mean wall time of the items ended so far times the items left.",
+        "document_results": "page_complete.text is the raw decoded body. When its source \
+                             is known, result is the page's markdown, layout, dimensions, \
+                             source page, token count and finish. A body whose result.finish \
+                             identifies a cap or interruption counts toward failed_images, \
+                             with its text retained. Unmapped v1 bodies count toward \
+                             ok_images, including a truncated final body; use the final \
+                             finish_reason, warnings, or cancellation event to judge the run. \
+                             window_complete.pages is a zero-based half-open run-page range.",
     })
 }
 
@@ -331,27 +364,64 @@ impl BatchEvents {
     /// `images` are the batch's inputs, in the document's order.
     pub fn document_sink(&self, images: Vec<PathBuf>) -> crate::DocumentSink {
         let events = self.clone();
-        Box::new(move |event: &DocumentEvent<'_>| {
-            let DocumentEvent::Page(streamed) = event else {
-                return;
-            };
-            let page = streamed.page;
-            let source_page = page.map(|page| page.source_page);
-            let image = source_page.and_then(|n| images.get(n - 1));
-            let mut stream = events.lock();
-            let now = (stream.now_ms)();
-            let elapsed = stream.tally.ended(true, now);
-            let mut fields = Map::new();
-            fields.insert("ordinal".into(), streamed.index.into());
-            fields.insert("source_page".into(), source_page.into());
-            fields.insert(
-                "image".into(),
-                image.map(|path| path.display().to_string()).into(),
-            );
-            fields.insert("window".into(), page.and_then(|page| page.window).into());
-            stream.tally.progress(&mut fields, now, elapsed);
-            stream.write("page_complete", fields);
+        Box::new(move |event: &DocumentEvent<'_>| match event {
+            DocumentEvent::Page(streamed) => {
+                let page = streamed.page;
+                let source_page = page.map(|page| page.source_page);
+                let image = source_page
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|index| images.get(index));
+                let complete = page
+                    .and_then(|page| page.finish)
+                    .is_none_or(|finish| matches!(finish, PageFinish::Marker | PageFinish::Eos));
+                let mut stream = events.lock();
+                let now = (stream.now_ms)();
+                let elapsed = stream.tally.ended(complete, now);
+                let mut fields = Map::new();
+                fields.insert("ordinal".into(), streamed.index.into());
+                fields.insert("source_page".into(), source_page.into());
+                fields.insert(
+                    "image".into(),
+                    image.map(|path| path.display().to_string()).into(),
+                );
+                fields.insert("window".into(), page.and_then(|page| page.window).into());
+                fields.insert("text".into(), streamed.body.into());
+                if let Some(page) = page {
+                    fields.insert("result".into(), page.to_json());
+                    fields.insert("model_id".into(), page.model_id.into());
+                }
+                stream.tally.progress(&mut fields, now, elapsed);
+                stream.write("page_complete", fields);
+            }
+            DocumentEvent::Window(window) => events.window_ended(window),
         })
+    }
+
+    /// A window is bookkeeping for pages already emitted; it must not count
+    /// them again or advance the item timer. Its time includes vision and
+    /// prefill, as the robot `window` event's does.
+    fn window_ended(&self, window: &crate::native_engine::window::WindowStats) {
+        let mut stream = self.lock();
+        let now = (stream.now_ms)();
+        let mut fields = Map::new();
+        fields.insert("index".into(), window.index.into());
+        fields.insert(
+            "pages".into(),
+            json!([window.pages.start, window.pages.end]),
+        );
+        fields.insert("lookahead".into(), u8::from(window.lookahead).into());
+        fields.insert("reused".into(), window.reused.into());
+        fields.insert(
+            "fallback_reason".into(),
+            window.fallback_reason.map(|reason| reason.as_str()).into(),
+        );
+        fields.insert("prefill_tokens".into(), window.prefill_tokens.into());
+        fields.insert("generated_tokens".into(), window.generated_tokens.into());
+        fields.insert("kv_bytes_peak".into(), window.kv_bytes_peak.into());
+        fields.insert("rss_bytes_peak".into(), window.rss_bytes_peak.into());
+        fields.insert("finish_reason".into(), window.finish.as_str().into());
+        stream.tally.progress(&mut fields, now, window.elapsed_ms);
+        stream.write("window_complete", fields);
     }
 
     /// The sink that reports a `--multi-page` input that did not decode.
@@ -361,7 +431,10 @@ impl BatchEvents {
             let Err(err) = &item.raster else {
                 return;
             };
-            let image = images.get(item.source_page - 1);
+            let image = item
+                .source_page
+                .checked_sub(1)
+                .and_then(|index| images.get(index));
             let mut stream = events.lock();
             let now = (stream.now_ms)();
             let elapsed = stream.tally.ended(false, now);
@@ -384,19 +457,28 @@ impl BatchEvents {
         if !stream.started {
             return;
         }
-        if matches!(outcome, Err(FocrError::Cancelled)) && !stream.cancel_reported {
+        let cancelled = matches!(outcome, Err(FocrError::Cancelled))
+            || matches!(outcome, Err(FocrError::Partial(partial)) if partial.cancelled());
+        if cancelled && !stream.cancel_reported {
             stream.cancelled(None);
         }
         let now = (stream.now_ms)();
         let (name, exit_code, error) = match outcome {
             Ok(()) => ("completed", 0, None),
-            Err(FocrError::Cancelled) => ("cancelled", FocrError::Cancelled.exit_code(), None),
+            Err(err) if cancelled => ("cancelled", err.exit_code(), None),
             Err(err) => ("failed", err.exit_code(), Some(err.to_string())),
         };
         let mut fields = Map::new();
         fields.insert("outcome".into(), name.into());
         fields.insert("exit_code".into(), exit_code.into());
         fields.insert("error".into(), error.into());
+        if let Err(FocrError::Partial(partial)) = outcome {
+            fields.insert("finish_reason".into(), partial.finish_reason.into());
+            fields.insert("pages_out".into(), partial.pages_out.into());
+            fields.insert("warnings".into(), partial.warnings.clone().into());
+            fields.insert("model_id".into(), partial.model_id.into());
+            fields.insert("source_sha256".into(), partial.source_sha256.clone().into());
+        }
         stream.tally.counts(&mut fields, now);
         fields.insert(
             "pages_per_hour".into(),
@@ -483,33 +565,242 @@ mod tests {
         }
     }
 
-    /// Every line carries exactly the fields [`schema`] declares for it.
+    /// Every required field is present, and no undeclared field is emitted.
     fn assert_matches_schema(lines: &[Value]) {
         let schema = schema();
         for line in lines {
             let event = line["event"].as_str().expect("event");
-            let declared = &schema["event_fields"][event]["required"];
-            let mut declared: Vec<&str> = declared
+            let contract = &schema["event_fields"][event];
+            let required: Vec<&str> = contract["required"]
                 .as_array()
                 .unwrap_or_else(|| panic!("{event} undeclared"))
                 .iter()
                 .map(|field| field.as_str().expect("field"))
                 .collect();
-            declared.sort_unstable();
-            let mut keys: Vec<&str> = line
-                .as_object()
-                .expect("object")
-                .keys()
-                .map(String::as_str)
+            let optional: Vec<&str> = contract["optional"]
+                .as_array()
+                .expect("optional fields")
+                .iter()
+                .map(|field| field.as_str().expect("field"))
                 .collect();
-            keys.sort_unstable();
-            assert_eq!(keys, declared, "{line}");
+            for field in &required {
+                assert!(line.get(*field).is_some(), "missing {field}: {line}");
+            }
+            for key in line.as_object().expect("object").keys() {
+                assert!(
+                    required.contains(&key.as_str()) || optional.contains(&key.as_str()),
+                    "undeclared {key}: {line}"
+                );
+            }
             assert_eq!(line["schema_version"], BATCH_EVENTS_SCHEMA_VERSION);
         }
     }
 
     fn kinds(lines: &[Value]) -> Vec<&str> {
         lines.iter().map(|l| l["event"].as_str().unwrap()).collect()
+    }
+
+    fn document_page(
+        run_index: usize,
+        source_page: usize,
+        finish: PageFinish,
+    ) -> crate::PageResult {
+        crate::PageResult {
+            run_index,
+            source_page,
+            half: None,
+            window: Some(0),
+            text: "# 中文 title\nBody.".into(),
+            raw: "<|ref|>title<|/ref|>中文 title".into(),
+            size: (100, 200),
+            layout: vec![crate::LayoutSpan {
+                label: "title".into(),
+                boxes: vec![[1, 2, 30, 40]],
+                level: Some(1),
+                text: Some("中文 title".into()),
+            }],
+            figures: Vec::new(),
+            tokens: Some(19),
+            finish: Some(finish),
+            elapsed_ms: Some(5_000),
+            model_id: "unlimited-ocr-2",
+        }
+    }
+
+    fn partial_error(finish_reason: &'static str, pages_out: usize) -> FocrError {
+        FocrError::Partial(Box::new(crate::error::PartialOutput {
+            finish_reason,
+            pages_out,
+            warnings: Vec::new(),
+            model_id: "unlimited-ocr-2",
+            source_sha256: Some("abcd".into()),
+            message: format!("the document stopped early ({finish_reason})"),
+            checkpoint: None,
+            resumed_from: None,
+        }))
+    }
+
+    #[test]
+    fn document_pages_keep_text_and_layout_before_a_later_window_fails() {
+        use crate::native_engine::{FinishReason, window::WindowStats};
+
+        let run = Harness::new();
+        run.start(BatchMode::Document, 3);
+        let images = vec!["a.png".into(), "bad.png".into(), "c.png".into()];
+        let mut pages = run.events.document_sink(images.clone());
+        let mut reads = run.events.page_read_sink(images);
+        let first = document_page(1, 1, PageFinish::Marker);
+        run.at(20_000);
+        pages(&DocumentEvent::Page(crate::StreamedPage {
+            index: 1,
+            body: &first.raw,
+            page: Some(&first),
+        }));
+
+        // The body is already available while the window is still decoding.
+        let lines = run.lines();
+        assert_eq!(kinds(&lines), ["batch_start", "page_complete"]);
+        assert_eq!(lines[1]["text"], first.raw);
+        assert_eq!(lines[1]["result"]["text"], first.text);
+        assert_eq!(
+            lines[1]["result"]["layout"][0]["boxes"],
+            json!([[1, 2, 30, 40]])
+        );
+        assert_eq!(lines[1]["result"]["width"], 100);
+        assert_eq!(lines[1]["model_id"], "unlimited-ocr-2");
+
+        run.at(20_500);
+        reads(&PageItem {
+            index: 1,
+            source_page: 2,
+            half: None,
+            raster: Err(FocrError::InputDecode("broken image".into())),
+            walk: crate::page_source::WalkCursor {
+                next: 2,
+                held: false,
+            },
+        });
+        run.at(30_000);
+        let last = document_page(2, 3, PageFinish::Length);
+        pages(&DocumentEvent::Page(crate::StreamedPage {
+            index: 2,
+            body: &last.raw,
+            page: Some(&last),
+        }));
+        let window = WindowStats {
+            index: 0,
+            pages: 0..2,
+            lookahead: false,
+            reused: false,
+            fallback_reason: None,
+            straddle: false,
+            prefill_tokens: 550,
+            copied_rows: 0,
+            forced_tokens: 0,
+            generated_tokens: 38,
+            finish: FinishReason::Length,
+            kv_bytes_peak: 1_024,
+            rss_bytes_peak: Some(2_048),
+            retire_fallbacks: 0,
+            elapsed_ms: 30_000,
+        };
+        pages(&DocumentEvent::Window(&window));
+        run.events.end(&Err(partial_error("length", 2)));
+
+        let lines = run.lines();
+        assert_matches_schema(&lines);
+        assert_eq!(
+            kinds(&lines),
+            [
+                "batch_start",
+                "page_complete",
+                "page_skipped",
+                "page_complete",
+                "window_complete",
+                "batch_end",
+            ]
+        );
+        assert_eq!(lines[3]["ordinal"], 2);
+        assert_eq!(lines[3]["source_page"], 3);
+        assert_eq!(lines[3]["image"], "c.png");
+        assert_eq!(lines[3]["result"]["finish"], "length");
+        assert_eq!(lines[4]["pages"], json!([0, 2]));
+        assert_eq!(lines[4]["finish_reason"], "length");
+        // Window telemetry has the robot window's meanings and does not
+        // count those page bodies a second time.
+        let robot = crate::robot::window_event(&window, Some(0));
+        for (field, expected) in robot.as_object().expect("robot event") {
+            if field != "event" && field != "schema_version" {
+                assert_eq!(&lines[4][field], expected, "{field}");
+            }
+        }
+        assert_eq!(lines[4]["ok_images"], 1);
+        assert_eq!(lines[4]["failed_images"], 2);
+        assert_eq!(lines[5]["outcome"], "failed");
+        assert_eq!(lines[5]["exit_code"], 5);
+        assert_eq!(lines[5]["finish_reason"], "length");
+        assert_eq!(lines[5]["pages_out"], 2);
+        assert_eq!(lines[5]["model_id"], "unlimited-ocr-2");
+    }
+
+    #[test]
+    fn an_unmapped_v1_body_streams_without_inventing_a_source_page() {
+        let run = Harness::new();
+        run.start(BatchMode::Document, 3);
+        let mut sink =
+            run.events
+                .document_sink(vec!["a.png".into(), "b.png".into(), "c.png".into()]);
+        sink(&DocumentEvent::Page(crate::StreamedPage {
+            index: 1,
+            body: "A merged body from multiple source pages.",
+            page: None,
+        }));
+        let lines = run.lines();
+        assert_matches_schema(&lines);
+        assert_eq!(
+            lines[1]["text"],
+            "A merged body from multiple source pages."
+        );
+        assert_eq!(lines[1]["source_page"], Value::Null);
+        assert_eq!(lines[1]["image"], Value::Null);
+        assert!(lines[1].get("result").is_none());
+    }
+
+    #[test]
+    fn partial_cancellation_preserves_the_page_and_reports_cancellation() {
+        let run = Harness::new();
+        run.start(BatchMode::Document, 2);
+        let mut sink = run
+            .events
+            .document_sink(vec!["a.png".into(), "b.png".into()]);
+        let page = document_page(1, 1, PageFinish::Cancelled);
+        run.at(15_000);
+        sink(&DocumentEvent::Page(crate::StreamedPage {
+            index: 1,
+            body: &page.raw,
+            page: Some(&page),
+        }));
+        run.events.end(&Err(partial_error("cancelled", 1)));
+
+        let lines = run.lines();
+        assert_matches_schema(&lines);
+        assert_eq!(
+            kinds(&lines),
+            [
+                "batch_start",
+                "page_complete",
+                "batch_cancelled",
+                "batch_end"
+            ]
+        );
+        assert_eq!(lines[1]["result"]["text"], page.text);
+        assert_eq!(lines[1]["result"]["finish"], "cancelled");
+        assert_eq!(lines[3]["outcome"], "cancelled");
+        assert_eq!(lines[3]["exit_code"], 6);
+        assert_eq!(lines[3]["error"], Value::Null);
+        assert_eq!(lines[3]["pages_out"], 1);
+        assert_eq!(lines[3]["ok_images"], 0);
+        assert_eq!(lines[3]["failed_images"], 1);
     }
 
     #[test]
