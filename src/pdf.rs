@@ -168,6 +168,31 @@ impl PdfPages {
         })
     }
 
+    /// Read a page's embedded text, recognizing its scan only when it has no
+    /// usable text layer. The callback receives one oriented raster and is
+    /// never called for a page containing non-whitespace embedded text.
+    ///
+    /// A page without either source keeps its empty extracted text. An
+    /// unreadable text layer can be recovered from a painted scan.
+    ///
+    /// # Errors
+    /// Returns the extraction error when there is no scan to recover it from,
+    /// or the rendering or recognition error when a scan cannot be read.
+    pub fn extract_text_or_ocr(
+        &self,
+        idx: usize,
+        recognize: impl FnOnce(DynamicImage) -> FocrResult<String>,
+    ) -> FocrResult<String> {
+        let embedded = self.extract_text(idx);
+        if embedded.as_ref().is_ok_and(|text| !text.trim().is_empty()) {
+            return embedded;
+        }
+        match self.render_scan(idx)? {
+            Some(image) => recognize(image),
+            None => embedded,
+        }
+    }
+
     /// Render page `idx` (0-based) to a [`DynamicImage`], applying the page's
     /// `/Rotate`.
     ///
@@ -180,6 +205,20 @@ impl PdfPages {
     /// (vector/text page), or its image uses an unsupported codec
     /// (`JPXDecode` / `JBIG2Decode`) or color space.
     pub fn render(&self, idx: usize) -> FocrResult<DynamicImage> {
+        self.render_scan(idx)?.ok_or_else(|| {
+            FocrError::InputDecode(format!(
+                "PDF page {} has no image XObject painted on it; use focr pdf-text for embedded text, or \
+                 rasterize with pdftoppm and pass the page images for visual OCR",
+                idx + 1
+            ))
+        })
+    }
+
+    /// Render a painted scan, returning `None` for a page with no scan.
+    ///
+    /// # Errors
+    /// As [`Self::render`] for invalid page indices and undecodable scans.
+    pub fn render_scan(&self, idx: usize) -> FocrResult<Option<DynamicImage>> {
         let page_id = *self.pages.get(idx).ok_or_else(|| {
             FocrError::InputDecode(format!(
                 "PDF page index {idx} out of range ({})",
@@ -187,18 +226,14 @@ impl PdfPages {
             ))
         })?;
 
-        let (image, placement) = scan::main_image(&self.doc, page_id)
+        let Some((image, placement)) = scan::main_image(&self.doc, page_id)
             .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e:#}", idx + 1)))?
-            .ok_or_else(|| {
-                FocrError::InputDecode(format!(
-                    "PDF page {} has no image XObject painted on it; use focr pdf-text for embedded text, or \
-                     rasterize with pdftoppm and pass the page images for visual OCR",
-                    idx + 1
-                ))
-            })?;
+        else {
+            return Ok(None);
+        };
         let decoded = decode_image_xobject(&self.doc, &image)
             .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e}", idx + 1)))?;
-        Ok(placement.orient(decoded, page_rotation(&self.doc, page_id)))
+        Ok(Some(placement.orient(decoded, page_rotation(&self.doc, page_id))))
     }
 }
 
