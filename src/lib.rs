@@ -46,6 +46,8 @@ pub mod simd;
 #[cfg(feature = "native")]
 pub mod storage;
 pub mod tall;
+#[cfg(feature = "tiff")]
+pub mod tiff;
 pub mod tokenizer;
 
 #[cfg(feature = "native")]

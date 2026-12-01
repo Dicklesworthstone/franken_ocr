@@ -490,6 +490,19 @@ fn validate_edge(name: &str, value: usize, max: usize) -> FocrResult<u32> {
 /// source with the EXACT same EXIF transform the forward used — the layout boxes
 /// are in this image's pixel space, so the crop must come from this same decode.
 pub(crate) fn decode_path(path: &Path) -> FocrResult<DynamicImage> {
+    #[cfg(feature = "tiff")]
+    if crate::tiff::looks_like_tiff(path) {
+        let pages = crate::tiff::TiffPages::open(path)?;
+        if pages.len() > 1 {
+            return Err(FocrError::InputDecode(format!(
+                "{} contains {} TIFF pages; read the whole document with `focr ocr <file.tiff>` \
+                 or PageSource::tiff instead of treating it as one page image",
+                path.display(),
+                pages.len()
+            )));
+        }
+        return pages.render(0);
+    }
     let reader = ImageReader::open(path)
         .map_err(|e| FocrError::InputDecode(format!("open {}: {e}", path.display())))?
         .with_guessed_format()
@@ -510,7 +523,7 @@ fn decode_bytes(bytes: &[u8]) -> FocrResult<DynamicImage> {
 /// PIL's `ImageOps.exif_transpose` ([SPEC-020],
 /// `modeling_unlimitedocr.py:27-34`). `image::decode()` does NOT auto-apply
 /// orientation, so we pull it from the decoder and `apply_orientation`.
-fn decode_reader<R: std::io::BufRead + std::io::Seek>(
+pub(crate) fn decode_reader<R: std::io::BufRead + std::io::Seek>(
     reader: ImageReader<R>,
 ) -> image::ImageResult<DynamicImage> {
     let mut decoder = reader.into_decoder()?;

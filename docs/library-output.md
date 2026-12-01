@@ -47,7 +47,7 @@ use franken_ocr::native_engine::OcrModel;
 use franken_ocr::page_source::PageSource;
 
 let model = OcrModel::load(&model_path)?;
-let mut source = PageSource::open(&input)?; // a PDF, an image or a directory of images
+let mut source = PageSource::open(&input)?; // a PDF, TIFF or directory of images
 let document =
     model.recognize_document(&mut source, &DocumentOptions::default(), &mut |_| {}, None)?;
 for page in &document.pages {
@@ -62,6 +62,14 @@ pages. `recognize_document` blocks until the document ends. The two callbacks re
 pages as they are read, and a windowed run delivers finished pages at the end of each
 window, not one by one. Models outside the Unlimited-OCR family return
 `FocrError::NotImplemented`.
+
+The `library` feature also includes TIFF documents. `PageSource::tiff` and
+`PageSource::open` read all main image directories of classic TIFF or BigTIFF
+files without holding all rasters. Selection, page numbering, split spreads,
+resume and figure re-fetch work as for PDFs; each frame applies its own EXIF
+orientation. Unsupported or corrupt frame data is a per-page error. A TIFF
+containing multiple pages is refused by the one-image-per-path APIs, including
+directory sources, with guidance to open it as a document instead.
 
 ## A page
 

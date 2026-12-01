@@ -345,11 +345,11 @@ pub struct RobotRunArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct OcrRequestArgs {
-    /// Input document path — an image (PNG/JPG/…), a PDF (each page is
-    /// rasterized natively and OCR'd as one document), or a directory of page
+    /// Input document path — an image (PNG/JPG/…), a PDF or multipage TIFF
+    /// (each page is decoded natively), or a directory of page
     /// images (read in natural order, `p2` before `p10`, as one document;
     /// other files are left out with an `ignored_files` warning). `-` reads an
-    /// image or a PDF from stdin (a file named `-` is `./-`).
+    /// image, PDF or TIFF from stdin (a file named `-` is `./-`).
     pub image: PathBuf,
     /// The model to run: a model id (`unlimited-ocr`, `unlimited-ocr-2`, …)
     /// found in the model directories, or an artifact path. Default: the
@@ -444,12 +444,12 @@ pub struct OcrRequestArgs {
     #[arg(long, value_enum, value_name = "COLOR", conflicts_with = "region_box")]
     pub color: Option<RegionColor>,
     /// Page selection: a comma list of 1-based pages and inclusive ranges
-    /// ("3", "3-7", "1,5-9,218"). PDF and directory inputs only — on an image
+    /// ("3", "3-7", "1,5-9,218"). PDF, TIFF and directory inputs only — on an image
     /// input this is a usage error. Out-of-range pages error naming the
     /// document's page count; pages run in source order, deduplicated.
     #[arg(long)]
     pub pages: Option<String>,
-    /// Split two-page book spreads (PDF and directory inputs only): when a
+    /// Split two-page book spreads (PDF, TIFF and directory inputs only): when a
     /// page is much wider than tall AND a near-blank vertical gutter sits
     /// near the center, OCR the left and right halves as separate logical
     /// pages (labelled `"half": "left"|"right"` in JSON / robot page events).
@@ -457,7 +457,7 @@ pub struct OcrRequestArgs {
     /// unsplit.
     #[arg(long)]
     pub split_spreads: bool,
-    /// A cross-page parse of the whole document (PDF and directory inputs
+    /// A cross-page parse of the whole document (PDF, TIFF and directory inputs
     /// only; the Unlimited-OCR `infer_multi` contract): page N can reference
     /// the pages before it, output is one markdown with `<PAGE>` separators.
     /// Pages are read as the parse needs them, so a long document never
@@ -1275,7 +1275,13 @@ pub fn run(cli: Cli) -> FocrResult<()> {
             ocr_fallback,
             glyphs_jsonl,
             model,
-        } => run_pdf_text(&path, pages.as_deref(), ocr_fallback, glyphs_jsonl, model.as_deref()),
+        } => run_pdf_text(
+            &path,
+            pages.as_deref(),
+            ocr_fallback,
+            glyphs_jsonl,
+            model.as_deref(),
+        ),
         Command::Convert(args) => run_convert(&args),
         Command::Pull(args) => run_pull(&args),
         Command::Models(args) => run_models(&args),
@@ -1869,6 +1875,8 @@ impl StdinInput {
             .map_err(unwritable)?;
         let extension = if pdf::looks_like_pdf_bytes(&head[..read]) {
             "pdf"
+        } else if crate::tiff::looks_like_tiff_bytes(&head[..read]) {
+            "tiff"
         } else {
             image::guess_format(&head[..read])
                 .ok()
@@ -1917,7 +1925,8 @@ fn run_pdf_text(
             return Err(FocrError::Cancelled);
         }
         if glyphs_jsonl {
-            let record = pdf.selectable_text(index)
+            let record = pdf
+                .selectable_text(index)
                 .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e}", index + 1)))?;
             serde_json::to_writer(&mut stdout, &record)
                 .map_err(|e| write_error(std::io::Error::other(e)))?;
@@ -1984,7 +1993,13 @@ fn check_input(
 ) -> FocrResult<serde_json::Value> {
     let path = &request.image;
     if let Some(source) = source {
-        let kind = if path.is_dir() { "directory" } else { "pdf" };
+        let kind = if path.is_dir() {
+            "directory"
+        } else if crate::tiff::looks_like_tiff(path) {
+            "tiff"
+        } else {
+            "pdf"
+        };
         return Ok(serde_json::json!({
             "path": named,
             "kind": kind,
@@ -2115,7 +2130,7 @@ fn run_ocr_inner(
     let figure_plan = FigurePlan::resolve(&args)?;
 
     let engine = OcrEngine::new()?;
-    // A `.pdf` (or `%PDF-`-magic) input or a directory of page images is a
+    // A PDF, TIFF or directory of page images is a
     // document: its pages are read one at a time from a [`PageSource`] and
     // OCR'd as one document (U2-D0). Everything else is a single decoded image.
     // Both funnel through `recognize_with_autodownload` so model resolution +
@@ -2125,7 +2140,9 @@ fn run_ocr_inner(
     // ignore it. With `--extract-figures` the figure-aware variants additionally
     // crop the `![](images/…)` regions out of the source and rewrite the
     // markdown references to the saved files.
-    let is_document = pdf::looks_like_pdf(&request.image) || request.image.is_dir();
+    let is_document = pdf::looks_like_pdf(&request.image)
+        || crate::tiff::looks_like_tiff(&request.image)
+        || request.image.is_dir();
     // Human-mode progress (GH #2): a stderr-only bar for the long per-page
     // document drivers. NEVER in robot/`--json` mode — those stdout contracts
     // are machine-consumed — and `progress::Progress` additionally
@@ -2134,7 +2151,7 @@ fn run_ocr_inner(
     let show_progress = !robot_mode && !args.json;
     if !is_document && (request.pages.is_some() || request.split_spreads || request.multi_page) {
         return Err(FocrError::Usage(format!(
-            "--pages/--split-spreads/--multi-page operate on the pages of a PDF or of a \
+            "--pages/--split-spreads/--multi-page operate on the pages of a PDF, TIFF or a \
              directory of page images, but {} is neither (for an image list, use `focr \
              ocr-batch --multi-page`)",
             request.image.display()
@@ -2639,9 +2656,11 @@ enum RunMode {
     SinglePage,
     /// `focr ocr <pdf>`, page by page.
     PdfDocument,
+    /// `focr ocr <tiff>`, page by page.
+    TiffDocument,
     /// `focr ocr <dir>`, page by page.
     DirectoryDocument,
-    /// `focr ocr <pdf|dir> --multi-page`.
+    /// `focr ocr <pdf|tiff|dir> --multi-page`.
     MultiPage,
     /// `focr ocr-batch`.
     Batch,
@@ -2660,6 +2679,8 @@ impl RunMode {
             Self::MultiPage
         } else if request.image.is_dir() {
             Self::DirectoryDocument
+        } else if crate::tiff::looks_like_tiff(&request.image) {
+            Self::TiffDocument
         } else {
             Self::PdfDocument
         }
@@ -2669,6 +2690,7 @@ impl RunMode {
         match self {
             Self::SinglePage => "single-page",
             Self::PdfDocument => "pdf",
+            Self::TiffDocument => "tiff",
             Self::DirectoryDocument => "directory",
             Self::MultiPage => "multi-page",
             Self::Batch => "ocr-batch",
@@ -2681,13 +2703,17 @@ impl RunMode {
 /// The model each mode runs when neither `--model` nor `FOCR_MODEL_PATH`
 /// names one (D25). Every entry is Unlimited-OCR v1 until a default gate
 /// passes; U2-E5a and U2-E5b only edit this table.
-const MODE_DEFAULTS: [(RunMode, &str); 7] = [
+const MODE_DEFAULTS: [(RunMode, &str); 8] = [
     (
         RunMode::SinglePage,
         native_engine::model_arch::UNLIMITED_OCR_V1_ID,
     ),
     (
         RunMode::PdfDocument,
+        native_engine::model_arch::UNLIMITED_OCR_V1_ID,
+    ),
+    (
+        RunMode::TiffDocument,
         native_engine::model_arch::UNLIMITED_OCR_V1_ID,
     ),
     (
@@ -2950,7 +2976,7 @@ fn recognize_tall_capture(
     })
 }
 
-/// The page source of a document input (a PDF or a directory of page
+/// The page source of a document input (a PDF, TIFF or directory of page
 /// images), narrowed to `--pages` (the grammar of
 /// [`select_pages`](crate::page_source::select_pages),
 /// shared with the library, the iOS app and the browser playground) and
@@ -2983,6 +3009,8 @@ fn attempt_source(
 fn page_noun(request: &OcrRequest) -> &'static str {
     if request.image.is_dir() {
         "page"
+    } else if crate::tiff::looks_like_tiff(&request.image) {
+        "TIFF page"
     } else {
         "PDF page"
     }
@@ -5390,9 +5418,10 @@ mod tests {
 
     const V1: &str = native_engine::model_arch::UNLIMITED_OCR_V1_ID;
     const V2: &str = native_engine::model_arch::UNLIMITED_OCR_V2_ID;
-    const MODES: [RunMode; 7] = [
+    const MODES: [RunMode; 8] = [
         RunMode::SinglePage,
         RunMode::PdfDocument,
+        RunMode::TiffDocument,
         RunMode::DirectoryDocument,
         RunMode::MultiPage,
         RunMode::Batch,
@@ -5401,7 +5430,7 @@ mod tests {
     ];
 
     /// A test-only table with v2 as every mode's default (D25, plan R6).
-    fn v2_table() -> [(RunMode, &'static str); 7] {
+    fn v2_table() -> [(RunMode, &'static str); 8] {
         MODES.map(|mode| (mode, V2))
     }
 
@@ -5433,6 +5462,10 @@ mod tests {
         assert_eq!(
             mode(&["focr", "ocr", "doc.pdf"], true),
             RunMode::PdfDocument
+        );
+        assert_eq!(
+            mode(&["focr", "ocr", "scan.tiff"], true),
+            RunMode::TiffDocument
         );
         assert_eq!(
             mode(&["focr", "ocr", &dir], true),

@@ -1,5 +1,5 @@
-//! Lazy page sources (U2-D0): the pages of a PDF, a list of page images or a
-//! directory of them, read one at a time.
+//! Lazy page sources (U2-D0): the pages of a PDF or TIFF, a list of page
+//! images or a directory of them, read one at a time.
 //!
 //! A document run used to rasterize every selected page up front and then
 //! clone the whole vector, so a 300-page book held every raster twice before
@@ -349,6 +349,17 @@ impl Rasterize for PdfPages {
     }
 }
 
+#[cfg(feature = "tiff")]
+impl Rasterize for crate::tiff::TiffPages {
+    fn len(&self) -> usize {
+        crate::tiff::TiffPages::len(self)
+    }
+
+    fn render(&self, idx: usize) -> FocrResult<DynamicImage> {
+        crate::tiff::TiffPages::render(self, idx)
+    }
+}
+
 /// Page image files, decoded with the shared EXIF-aware decoder.
 struct ImageFiles(Vec<PathBuf>);
 
@@ -394,6 +405,7 @@ impl Rasterize for Rasters {
 /// [`PageSource::rasters`], narrow it with
 /// [`PageSource::select`] and [`PageSource::split_spreads`] before the walk,
 /// then iterate it: each [`PageItem`] carries one page's raster or its error.
+/// With the `tiff` feature, `PageSource::tiff` also reads multipage TIFFs.
 pub struct PageSource {
     pages: Box<dyn Rasterize>,
     /// 0-based source pages to walk, in source order.
@@ -410,15 +422,19 @@ pub struct PageSource {
 }
 
 impl PageSource {
-    /// Open `path` as a page source: a directory of page images, or else a
-    /// PDF. Nothing is rasterized yet.
+    /// Open `path` as a page source: a directory of page images, a TIFF
+    /// (including BigTIFF), or a PDF. Nothing is rasterized yet.
     ///
     /// # Errors
-    /// As [`PageSource::directory`] or `PageSource::pdf`; without the `pdf`
-    /// feature, [`FocrError::NotImplemented`] for anything but a directory.
+    /// As [`PageSource::directory`], `PageSource::tiff` or `PageSource::pdf`;
+    /// [`FocrError::NotImplemented`] when the needed format is disabled.
     pub fn open(path: &Path) -> FocrResult<Self> {
         if path.is_dir() {
             return Self::directory(path);
+        }
+        #[cfg(feature = "tiff")]
+        if crate::tiff::looks_like_tiff(path) {
+            return Self::tiff(path);
         }
         #[cfg(feature = "pdf")]
         return Self::pdf(path);
@@ -436,6 +452,17 @@ impl PageSource {
     #[cfg(feature = "pdf")]
     pub fn pdf(path: &Path) -> FocrResult<Self> {
         Ok(Self::new(Box::new(PdfPages::open(path)?)))
+    }
+
+    /// The pages of a classic TIFF or BigTIFF at `path`, decoded lazily.
+    /// Selection, split spreads, seek/resume and figure re-fetch use the same
+    /// source-page map as PDF documents.
+    ///
+    /// # Errors
+    /// As [`crate::tiff::TiffPages::open`].
+    #[cfg(feature = "tiff")]
+    pub fn tiff(path: &Path) -> FocrResult<Self> {
+        Ok(Self::new(Box::new(crate::tiff::TiffPages::open(path)?)))
     }
 
     /// Page image files, in the order given. Each decodes with its EXIF

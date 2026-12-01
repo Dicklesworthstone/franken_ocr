@@ -67,6 +67,9 @@ use franken_ocr::native_engine::model_arch::arch_by_id;
 use franken_ocr::native_engine::weights::{FOCRQ_FORMAT_VERSION, FOCRQ_MAGIC};
 use franken_ocr::quant::focrq::{FocrqBuilder, WriteDType};
 
+#[path = "support/tiff.rs"]
+mod tiff_fixtures;
+
 const FORCE_TEST_ERROR_ENV: &str = "FOCR_TEST_FORCE_ERROR";
 const MODEL_DIR_ENV: &str = "FOCR_MODEL_DIR";
 const RUN_STORE_ENV: &str = "FOCR_RUN_STORE";
@@ -2677,6 +2680,59 @@ fn ocr_check_counts_the_pages_a_document_would_read() {
         "result": if pass { "pass" } else { "fail" },
     );
     assert!(pass, "{report}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn ocr_check_counts_all_tiff_pages_from_files_and_stdin() {
+    let model = write_compatible_focrq();
+    for big in [false, true] {
+        let bytes = tiff_fixtures::grayscale(
+            &[(2, 1, 1, &[10, 20]), (1, 2, 6, &[30, 40]), (1, 1, 1, &[50])],
+            big,
+            true,
+        );
+        // Extensionless input exercises signature dispatch, not just .tiff.
+        let path = fresh_run_store_path().with_extension("scan");
+        std::fs::write(&path, &bytes).expect("write TIFF document");
+        let args = [
+            "ocr",
+            path.to_str().unwrap(),
+            "--pages",
+            "2-3",
+            "--check",
+            "--json",
+        ];
+        let named = run_focr_with_model_path(&args, &model);
+        let tmp = fresh_run_store_path().with_extension("tmp");
+        let piped = run_focr_on_stdin(
+            &bytes,
+            &model,
+            &tmp,
+            &["--pages", "2-3", "--check", "--json"],
+        );
+        for (case, out) in [("file", named), ("stdin", piped)] {
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{case}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let report: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("check JSON");
+            assert_eq!(report["input"]["kind"], "tiff");
+            assert_eq!(report["input"]["pages"], 2);
+            assert_eq!(report["input"]["source_pages"], 3);
+            tlog!("ocr_check_counts_all_tiff_pages_from_files_and_stdin",
+                "case": case, "bigtiff": big, "event": "result", "result": "pass",
+            );
+        }
+        let bad_range = run_focr_with_model_path(
+            &["ocr", path.to_str().unwrap(), "--pages", "4", "--check"],
+            &model,
+        );
+        assert_eq!(bad_range.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&bad_range.stderr).contains("3 page(s)"));
+    }
 }
 
 #[test]

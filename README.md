@@ -521,7 +521,20 @@ and reported once as an `ignored_files` warning (on stderr, `run_complete` and
 `--json`). Everything below that applies to a PDF's pages applies to a
 directory's images.
 
-**PDF controls.** `--pages SPEC` is for PDFs and directories only. `SPEC` is a
+**Multipage TIFF scans.** `focr ocr scan.tiff --pages 2-10 -o scan.md` reads
+every selected page of a classic TIFF or BigTIFF, in either byte order. The
+reader indexes image directories without decoding pixels, then decodes one
+page at a time with its own EXIF orientation. TIFF documents also support
+`--split-spreads`, `--multi-page`, windowed resume and figure extraction;
+`PageSource::tiff` exposes the same source to library callers. A damaged or
+unsupported image is reported as a skipped page, while later pages remain
+readable. An invalid directory chain is refused. SubIFDs such as thumbnails
+and image pyramids are not additional document pages. Image lists and
+directories still mean one image per path: a multipage TIFF there is refused
+with guidance to open the TIFF directly, so extra pages are never silently
+dropped.
+
+**Document controls.** `--pages SPEC` is for PDFs, TIFFs and directories. `SPEC` is a
 comma-separated list of 1-based pages and inclusive ranges, such as `3`, `3-7`,
 or `1,5-9,218`; selected pages run in source order with duplicates removed.
 Out-of-range pages are usage errors that name the document page count. The native scan path follows image-paint operations through nested Form XObjects
@@ -564,7 +577,7 @@ MarathonDocBench pages, 7 with broken references and 2 long charts (DISC-023).
 parsed independently. `--multi-page` instead parses the whole document across
 pages using the Unlimited-OCR `infer_multi` contract, so page N can reference
 content on the pages before it, and the output is a single Markdown document with
-`<PAGE>` separators. On `focr ocr` it takes a PDF or a directory of page
+`<PAGE>` separators. On `focr ocr` it takes a PDF, TIFF or a directory of page
 images and composes with `--pages`; for an image list use `focr ocr-batch
 page1.png page2.png --multi-page`. v1 has
 32,768 positions shared by prompt and output (≈29 dense pages); longer documents
