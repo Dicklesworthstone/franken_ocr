@@ -10,6 +10,7 @@
 //! from the page.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use image::{DynamicImage, GrayImage, RgbImage};
 use lopdf::content::{Content, Operation};
@@ -278,6 +279,7 @@ impl RenderBudget {
 #[derive(Clone, Debug)]
 struct GraphicsState {
     ctm: Matrix,
+    clip: Option<Arc<ClipMask>>,
     fill: [u8; 3],
     stroke: [u8; 3],
     line_width: f64,
@@ -291,6 +293,7 @@ impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             ctm: Matrix::IDENTITY,
+            clip: None,
             fill: [0; 3],
             stroke: [0; 3],
             line_width: 1.0,
@@ -413,6 +416,31 @@ enum FillRule {
     EvenOdd,
 }
 
+/// Immutable coverage on the same sample grid as the painted page. Saved
+/// graphics states share masks; `q` never copies a page-sized allocation.
+#[derive(Debug)]
+struct ClipMask {
+    words: Vec<u64>,
+}
+
+impl ClipMask {
+    fn contains(&self, sample: usize) -> bool {
+        self.words[sample / 64] & (1_u64 << (sample % 64)) != 0
+    }
+
+    fn intersect_span(&mut self, start: usize, end: usize, previous: Option<&Self>) {
+        if start >= end {
+            return;
+        }
+        for index in start / 64..=(end - 1) / 64 {
+            let left = start.saturating_sub(index * 64);
+            let right = (end - index * 64).min(64);
+            let coverage = (u64::MAX << left) & (u64::MAX >> (64 - right));
+            self.words[index] |= coverage & previous.map_or(u64::MAX, |mask| mask.words[index]);
+        }
+    }
+}
+
 struct SupersampledRaster {
     width: u32,
     height: u32,
@@ -422,6 +450,7 @@ struct SupersampledRaster {
     channels: usize,
     paint: [u8; 3],
     ink: Vec<u8>,
+    clip: Option<Arc<ClipMask>>,
 }
 
 impl SupersampledRaster {
@@ -469,6 +498,7 @@ impl SupersampledRaster {
             channels: channels as usize,
             paint: [0; 3],
             ink: vec![0; allocation],
+            clip: None,
         })
     }
 
@@ -481,30 +511,29 @@ impl SupersampledRaster {
 
     fn fill(&mut self, path: &PaintPath, rule: FillRule) -> Result<(), String> {
         let contours = self.device_contours(path)?;
-        let Some((first_row, last_row)) = contour_row_bounds(&contours, self.high_height) else {
-            return Ok(());
-        };
-        for row in first_row..=last_row {
-            let sample_y = f64::from(row) + 0.5;
-            let mut crossings = Vec::<(f64, i32)>::new();
-            for contour in &contours {
-                if contour.len() < 2 {
-                    continue;
-                }
-                for edge in contour.windows(2) {
-                    add_crossing(&mut crossings, edge[0], edge[1], sample_y);
-                }
-                if let (Some(first), Some(last)) = (contour.first(), contour.last()) {
-                    add_crossing(&mut crossings, *last, *first, sample_y);
-                }
-            }
-            crossings.sort_by(|left, right| left.0.total_cmp(&right.0));
-            match rule {
-                FillRule::EvenOdd => self.fill_even_odd_row(row, &crossings),
-                FillRule::NonZero => self.fill_nonzero_row(row, &crossings),
-            }
-        }
+        visit_fill_spans(&contours, self.high_height, rule, |row, left, right| {
+            self.fill_span(row, left, right);
+        });
         Ok(())
+    }
+
+    fn clip_words(&self) -> usize {
+        // `new` already bounded the sample count and checked host addressability.
+        (self.high_width as usize * self.high_height as usize).div_ceil(64)
+    }
+
+    fn intersect_clip(&self, path: &PaintPath, rule: FillRule) -> Result<ClipMask, String> {
+        let contours = self.device_contours(path)?;
+        let mut mask = ClipMask {
+            words: vec![0; self.clip_words()],
+        };
+        visit_fill_spans(&contours, self.high_height, rule, |row, left, right| {
+            if let Some((first, end)) = sample_span(left, right, self.high_width) {
+                let base = row as usize * self.high_width as usize;
+                mask.intersect_span(base + first, base + end, self.clip.as_deref());
+            }
+        });
+        Ok(mask)
     }
 
     fn stroke(
@@ -808,43 +837,11 @@ impl SupersampledRaster {
             .collect()
     }
 
-    fn fill_even_odd_row(&mut self, row: u32, crossings: &[(f64, i32)]) {
-        let (pairs, _) = crossings.as_chunks::<2>();
-        for pair in pairs {
-            self.fill_span(row, pair[0].0, pair[1].0);
-        }
-    }
-
-    fn fill_nonzero_row(&mut self, row: u32, crossings: &[(f64, i32)]) {
-        let mut winding = 0i32;
-        let mut start = None;
-        for (x, delta) in crossings {
-            let was_inside = winding != 0;
-            winding += *delta;
-            let is_inside = winding != 0;
-            if !was_inside && is_inside {
-                start = Some(*x);
-            } else if was_inside
-                && !is_inside
-                && let Some(left) = start.take()
-            {
-                self.fill_span(row, left, *x);
-            }
-        }
-    }
-
     fn fill_span(&mut self, row: u32, left: f64, right: f64) {
-        if !left.is_finite() || !right.is_finite() || right <= left {
-            return;
-        }
-        let first = ((left - 0.5).ceil() as i64).max(0);
-        let last =
-            ((right - 0.5).ceil() as i64 - 1).min(i64::from(self.high_width).saturating_sub(1));
-        if first > last {
-            return;
-        }
-        for x in first..=last {
-            let _ = self.mark(x as u32, row);
+        if let Some((first, end)) = sample_span(left, right, self.high_width) {
+            for x in first..end {
+                let _ = self.mark(x as u32, row);
+            }
         }
     }
 
@@ -857,8 +854,14 @@ impl SupersampledRaster {
             .and_then(|base| base.checked_add(u64::from(x)))
             .and_then(|value| usize::try_from(value).ok())
             .ok_or_else(|| "vector working-buffer index overflow".to_owned())?;
+        if self.clip.as_ref().is_some_and(|mask| !mask.contains(index)) {
+            return Ok(());
+        }
         let offset = index * self.channels;
-        for (channel, sample) in self.ink[offset..offset + self.channels].iter_mut().enumerate() {
+        for (channel, sample) in self.ink[offset..offset + self.channels]
+            .iter_mut()
+            .enumerate()
+        {
             *sample = 255 - self.paint[channel];
         }
         Ok(())
@@ -891,8 +894,124 @@ impl SupersampledRaster {
             GrayImage::from_raw(self.width, self.height, output).map(DynamicImage::ImageLuma8)
         } else {
             RgbImage::from_raw(self.width, self.height, output).map(DynamicImage::ImageRgb8)
-        }.ok_or_else(|| "invalid vector raster dimensions".to_owned())
+        }
+        .ok_or_else(|| "invalid vector raster dimensions".to_owned())
     }
+}
+
+/// Shared scan conversion keeps clipping and paint coverage identical, including
+/// implicit closing edges and the half-open sample convention at path borders.
+fn visit_fill_spans(
+    contours: &[Vec<Point>],
+    height: u32,
+    rule: FillRule,
+    mut span: impl FnMut(u32, f64, f64),
+) {
+    let Some((first_row, last_row)) = contour_row_bounds(contours, height) else {
+        return;
+    };
+    let mut crossings = Vec::<(f64, i32)>::new();
+    for row in first_row..=last_row {
+        crossings.clear();
+        let sample_y = f64::from(row) + 0.5;
+        for contour in contours {
+            if contour.len() < 2 {
+                continue;
+            }
+            for edge in contour.windows(2) {
+                add_crossing(&mut crossings, edge[0], edge[1], sample_y);
+            }
+            if let (Some(first), Some(last)) = (contour.first(), contour.last()) {
+                add_crossing(&mut crossings, *last, *first, sample_y);
+            }
+        }
+        crossings.sort_by(|left, right| left.0.total_cmp(&right.0));
+        match rule {
+            FillRule::EvenOdd => {
+                let (pairs, _) = crossings.as_chunks::<2>();
+                for pair in pairs {
+                    span(row, pair[0].0, pair[1].0);
+                }
+            }
+            FillRule::NonZero => {
+                let mut winding = 0i32;
+                let mut start = None;
+                for (x, delta) in &crossings {
+                    let was_inside = winding != 0;
+                    winding += *delta;
+                    let is_inside = winding != 0;
+                    if !was_inside && is_inside {
+                        start = Some(*x);
+                    } else if was_inside
+                        && !is_inside
+                        && let Some(left) = start.take()
+                    {
+                        span(row, left, *x);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sample_span(left: f64, right: f64, width: u32) -> Option<(usize, usize)> {
+    if !left.is_finite() || !right.is_finite() || right <= left {
+        return None;
+    }
+    let first = (left - 0.5).ceil().clamp(0.0, f64::from(width)) as usize;
+    let end = (right - 0.5).ceil().clamp(0.0, f64::from(width)) as usize;
+    (first < end).then_some((first, end))
+}
+
+/// Count distinct *live* masks, including the temporary replacement. Repeated
+/// save/restore shares coverage without charging it twice; successive clipping
+/// in a long document does not retain masks that are no longer referenced.
+fn check_clip_memory(
+    ink_bytes: usize,
+    new_mask_bytes: usize,
+    graphics: &GraphicsState,
+    stack: &[(GraphicsState, PersistentTextState)],
+) -> Result<(), String> {
+    let mut masks: Vec<&Arc<ClipMask>> = Vec::new();
+    let mut bytes = (ink_bytes as u64)
+        .checked_add(new_mask_bytes as u64)
+        .ok_or_else(|| "vector clipping memory count overflow".to_owned())?;
+    for state in std::iter::once(graphics).chain(stack.iter().map(|(state, _)| state)) {
+        if let Some(mask) = &state.clip
+            && !masks.iter().any(|saved| Arc::ptr_eq(saved, mask))
+        {
+            bytes = bytes
+                .checked_add((mask.words.len() as u64) * 8)
+                .ok_or_else(|| "vector clipping memory count overflow".to_owned())?;
+            masks.push(mask);
+        }
+    }
+    if bytes > MAX_VECTOR_WORKING_BYTES {
+        return Err(format!(
+            "vector page and clipping masks need {bytes} supersampled bytes, exceeding the {MAX_VECTOR_WORKING_BYTES}-byte limit"
+        ));
+    }
+    Ok(())
+}
+
+fn finish_path(
+    raster: &mut SupersampledRaster,
+    graphics: &mut GraphicsState,
+    stack: &[(GraphicsState, PersistentTextState)],
+    path: &mut PaintPath,
+    pending_clip: &mut Option<FillRule>,
+) -> Result<(), String> {
+    // PDF Reference §4.4.3: W/W* intersects the clip only AFTER the path-ending
+    // operator paints. `n` ends the path without painting. The pending path is
+    // not part of the saved graphics state; the resulting clip is.
+    if let Some(rule) = pending_clip.take() {
+        check_clip_memory(raster.ink.len(), raster.clip_words() * 8, graphics, stack)?;
+        let clip = Arc::new(raster.intersect_clip(path, rule)?);
+        raster.clip = Some(Arc::clone(&clip));
+        graphics.clip = Some(clip);
+    }
+    *path = PaintPath::default();
+    Ok(())
 }
 
 struct DashCursor<'a> {
@@ -1086,6 +1205,7 @@ pub(crate) fn render_mtdt_vector_page(
     let mut graphics = GraphicsState::default();
     let mut stack = Vec::<(GraphicsState, PersistentTextState)>::new();
     let mut path = PaintPath::default();
+    let mut pending_clip = None;
     let mut text = TextState::default();
     let mut in_text = false;
     let mut marked_content_depth = 0usize;
@@ -1093,6 +1213,17 @@ pub(crate) fn render_mtdt_vector_page(
     let mut budget = RenderBudget::default();
 
     for (operation_index, operation) in content.operations.iter().enumerate() {
+        if pending_clip.is_some()
+            && !matches!(
+                operation.operator.as_str(),
+                "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n"
+            )
+        {
+            return Err(format!(
+                "vector content operation {operation_index} ({}) must end the path after W/W*",
+                operation.operator
+            ));
+        }
         validate_operator_context(&operation.operator, in_text).map_err(|error| {
             format!(
                 "vector content operation {} ({}) failed: {error}",
@@ -1118,6 +1249,7 @@ pub(crate) fn render_mtdt_vector_page(
                         .pop()
                         .ok_or_else(|| "unbalanced vector graphics-state restore (Q)".to_owned())?;
                     graphics = saved_graphics;
+                    raster.clip = graphics.clip.clone();
                     text.restore_persistent(saved_text);
                     Ok(())
                 }
@@ -1175,18 +1307,37 @@ pub(crate) fn render_mtdt_vector_page(
                     require_no_operands(&operation.operands, "h")?;
                     path.close()
                 }
+                "W" | "W*" => {
+                    require_no_operands(&operation.operands, &operation.operator)?;
+                    pending_clip = Some(if operation.operator == "W*" {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    });
+                    Ok(())
+                }
                 "S" => {
                     require_no_operands(&operation.operands, "S")?;
                     stroke_current_path(&mut raster, &path, &graphics)?;
-                    path = PaintPath::default();
-                    Ok(())
+                    finish_path(
+                        &mut raster,
+                        &mut graphics,
+                        &stack,
+                        &mut path,
+                        &mut pending_clip,
+                    )
                 }
                 "s" => {
                     require_no_operands(&operation.operands, "s")?;
                     path.close()?;
                     stroke_current_path(&mut raster, &path, &graphics)?;
-                    path = PaintPath::default();
-                    Ok(())
+                    finish_path(
+                        &mut raster,
+                        &mut graphics,
+                        &stack,
+                        &mut path,
+                        &mut pending_clip,
+                    )
                 }
                 "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
                     let op = operation.operator.as_str();
@@ -1194,19 +1345,33 @@ pub(crate) fn render_mtdt_vector_page(
                     if op.starts_with('b') {
                         path.close()?;
                     }
-                    let rule = if op.ends_with('*') { FillRule::EvenOdd } else { FillRule::NonZero };
+                    let rule = if op.ends_with('*') {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    };
                     raster.paint = graphics.fill;
                     raster.fill(&path, rule)?;
                     if op.starts_with(['B', 'b']) {
                         stroke_current_path(&mut raster, &path, &graphics)?;
                     }
-                    path = PaintPath::default();
-                    Ok(())
+                    finish_path(
+                        &mut raster,
+                        &mut graphics,
+                        &stack,
+                        &mut path,
+                        &mut pending_clip,
+                    )
                 }
                 "n" => {
                     require_no_operands(&operation.operands, "n")?;
-                    path = PaintPath::default();
-                    Ok(())
+                    finish_path(
+                        &mut raster,
+                        &mut graphics,
+                        &stack,
+                        &mut path,
+                        &mut pending_clip,
+                    )
                 }
                 "BT" => {
                     require_no_operands(&operation.operands, "BT")?;
@@ -1309,6 +1474,9 @@ pub(crate) fn render_mtdt_vector_page(
                 operation_index, operation.operator
             )
         })?;
+    }
+    if pending_clip.is_some() {
+        return Err("unterminated clipping path (W/W* without a path-ending operator)".to_owned());
     }
     if !stack.is_empty() {
         return Err("unbalanced vector graphics-state save (q)".to_owned());
@@ -2766,6 +2934,184 @@ mod tests {
     }
 
     #[test]
+    fn clipping_intersects_restores_and_handles_unaligned_sample_rows() {
+        // 17 * 4 samples per row crosses mask words at a different offset on
+        // every row. The inner clip intersects the outer one; Q restores it.
+        let content = Content::decode_strict(
+            b"q 2 1 12 11 re W n \
+              q 5 3 4 6 re W n 1 0 0 rg 0 0 17 13 re f Q \
+              0 0 1 rg 10 4 2 2 re f \
+              q W n 0 1 0 rg 0 0 17 13 re f Q \
+              Q 0 g 15 1 1 2 re f",
+        )
+        .unwrap();
+        let page = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 17., 13.])
+            .unwrap()
+            .into_rgb8();
+        for y in 0..13 {
+            for x in 0..17 {
+                let page_y = 12 - y;
+                let expected = if (5..9).contains(&x) && (3..9).contains(&page_y) {
+                    [255, 0, 0]
+                } else if (10..12).contains(&x) && (4..6).contains(&page_y) {
+                    [0, 0, 255]
+                } else if x == 15 && (1..3).contains(&page_y) {
+                    [0; 3]
+                } else {
+                    [255; 3]
+                };
+                assert_eq!(page.get_pixel(x, y).0, expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_intersection_cannot_reopen_previously_excluded_samples() {
+        let content =
+            Content::decode_strict(b"1 1 6 6 re W n 5 3 7 7 re W n 0 0 17 13 re f").unwrap();
+        let page = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 17., 13.])
+            .unwrap()
+            .into_luma8();
+        for y in 0..13 {
+            for x in 0..17 {
+                let expected = if (5..7).contains(&x) && (3..7).contains(&(12 - y)) {
+                    0
+                } else {
+                    255
+                };
+                assert_eq!(page.get_pixel(x, y).0[0], expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_fill_rules_preserve_even_odd_holes() {
+        for (operator, center) in [("W", 0), ("W*", 255)] {
+            let content = Content::decode_strict(
+                format!("1 1 14 10 re 5 4 6 4 re {operator} n 0 0 17 13 re f").as_bytes(),
+            )
+            .unwrap();
+            let page =
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 17., 13.])
+                    .unwrap()
+                    .into_luma8();
+            assert_eq!(page.get_pixel(7, 6).0[0], center, "{operator} center");
+            assert_eq!(page.get_pixel(3, 6).0[0], 0, "{operator} outer ring");
+            assert_eq!(page.get_pixel(0, 6).0[0], 255, "{operator} outside");
+        }
+    }
+
+    #[test]
+    fn clipping_takes_effect_after_the_ending_operator_paints() {
+        let content =
+            Content::decode_strict(b"4 w 4 4 8 8 re W S 1 0 0 rg 0 0 16 16 re f").unwrap();
+        let page = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 16., 16.])
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(
+            page.get_pixel(3, 8).0,
+            [0; 3],
+            "outer half of stroke is painted before clipping"
+        );
+        assert_eq!(
+            page.get_pixel(5, 8).0,
+            [255, 0, 0],
+            "later fill uses the new clip"
+        );
+        assert_eq!(
+            page.get_pixel(1, 8).0,
+            [255; 3],
+            "outside both stroke and clip"
+        );
+    }
+
+    #[test]
+    fn clipping_closes_subpaths_and_keeps_the_original_transform() {
+        let content = Content::decode_strict(
+            b"1 0 0 1 3 2 cm 0 0 m 6 0 l 6 5 l 0 5 l W n \
+              1 0 0 1 20 20 cm -100 -100 200 200 re f",
+        )
+        .unwrap();
+        let page = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 17., 13.])
+            .unwrap()
+            .into_luma8();
+        for y in 0..13 {
+            for x in 0..17 {
+                let expected = if (3..9).contains(&x) && (2..7).contains(&(12 - y)) {
+                    0
+                } else {
+                    255
+                };
+                assert_eq!(page.get_pixel(x, y).0[0], expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_applies_to_embedded_glyphs_through_public_pdf_renderer() {
+        let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let mut content = b"0 0 25 100 re W n\n".to_vec();
+        content.extend(doc.get_page_content(page_id).unwrap());
+        let stream = doc.add_object(Stream::new(Dictionary::new(), content));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", stream);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let page = PdfPages::from_bytes(&bytes)
+            .unwrap()
+            .render(0)
+            .unwrap()
+            .into_luma8();
+        assert_eq!(
+            page.get_pixel(22, 32).0[0],
+            0,
+            "left half of embedded glyph"
+        );
+        assert_eq!(page.get_pixel(27, 32).0[0], 255, "right half is clipped");
+        assert!(
+            page.enumerate_pixels()
+                .all(|(x, _, pixel)| x < 25 || pixel.0[0] == 255)
+        );
+    }
+
+    #[test]
+    fn clipping_refuses_unterminated_or_malformed_sequences() {
+        for bytes in [
+            b"0 0 4 4 re W".as_slice(),
+            b"W 1 0 0 1 0 0 cm n",
+            b"1 W n",
+            b"W W* n",
+        ] {
+            let content = Content::decode_strict(bytes).unwrap();
+            assert!(
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 8., 8.],)
+                    .is_err(),
+                "accepted {:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn clipping_memory_counts_unique_live_masks_and_the_replacement() {
+        let mask = Arc::new(ClipMask {
+            words: vec![u64::MAX],
+        });
+        let mut graphics = GraphicsState {
+            clip: Some(mask),
+            ..GraphicsState::default()
+        };
+        let stack = vec![(graphics.clone(), TextState::default().persistent()); 64];
+        let ink_bytes = MAX_VECTOR_WORKING_BYTES as usize - 16;
+        check_clip_memory(ink_bytes, 8, &graphics, &stack).unwrap();
+        graphics.clip = Some(Arc::new(ClipMask { words: vec![0] }));
+        assert!(check_clip_memory(ink_bytes, 8, &graphics, &stack).is_err());
+        check_clip_memory(ink_bytes, 8, &graphics, &[]).unwrap();
+    }
+
+    #[test]
     fn graphics_stack_preserves_fill_stroke_and_white_overpaint() {
         let content = Content::decode_strict(
             b"1 0 0 rg 0 0 12 12 re f q 1 g 2 2 8 8 re f \
@@ -2780,25 +3126,34 @@ mod tests {
         assert_eq!(page.get_pixel(5, 5).0, [0, 0, 255]);
         assert_eq!(page.get_pixel(4, 8).0, [255, 0, 0]);
 
-        let cmyk = Content::decode_strict(
-            b"0.25 0.5 0 0.25 k 0 1 0 0 K 0 0 8 8 re f 2 w 4 1 m 4 7 l S",
-        )
-        .unwrap();
+        let cmyk =
+            Content::decode_strict(b"0.25 0.5 0 0.25 k 0 1 0 0 K 0 0 8 8 re f 2 w 4 1 m 4 7 l S")
+                .unwrap();
         let cmyk = render_mtdt_vector_page(&Document::new(), (1, 0), &cmyk, [0., 0., 8., 8.])
             .unwrap()
             .into_rgb8();
-        assert_eq!(cmyk.get_pixel(1, 4).0, [128, 64, 191], "CMYK fill and black ink");
-        assert_eq!(cmyk.get_pixel(4, 4).0, [255, 0, 255], "independent CMYK stroke");
+        assert_eq!(
+            cmyk.get_pixel(1, 4).0,
+            [128, 64, 191],
+            "CMYK fill and black ink"
+        );
+        assert_eq!(
+            cmyk.get_pixel(4, 4).0,
+            [255, 0, 255],
+            "independent CMYK stroke"
+        );
 
         for bad in ["0 1 1 k", "1 0 0 K"] {
             let content = Content::decode_strict(bad.as_bytes()).unwrap();
-            let error = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 1., 1.])
-                .expect_err("CMYK requires all four components");
+            let error =
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 1., 1.])
+                    .expect_err("CMYK requires all four components");
             assert!(error.contains("color operands"), "{error}");
         }
 
         let gray = Content::decode_strict(b"0.5 g 0 0 2 2 re f").unwrap();
-        let gray = render_mtdt_vector_page(&Document::new(), (1, 0), &gray, [0., 0., 2., 2.]).unwrap();
+        let gray =
+            render_mtdt_vector_page(&Document::new(), (1, 0), &gray, [0., 0., 2., 2.]).unwrap();
         assert_eq!(gray.color(), image::ColorType::L8);
         assert_eq!(gray.into_luma8().get_pixel(0, 0).0, [128]);
     }

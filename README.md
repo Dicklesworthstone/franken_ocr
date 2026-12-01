@@ -535,6 +535,10 @@ OCR can rasterize vector paths and embedded glyph outlines, including score PDFs
 from LilyPond. The renderer honors PDF glyph advances and CID-to-glyph maps in
 embedded TrueType fonts, including compressed font programs. It handles
 grayscale, RGB, and device CMYK fills and strokes, including white overpainting.
+Vector clipping paths use nonzero or even-odd winding (`W`/`W*`), intersect with
+the active clip, and survive graphics-state save/restore. Clipping applies to
+fills, strokes, and embedded glyphs on the same antialiased sample grid; saved
+clips share bounded coverage buffers.
 Rendering respects the visible page box and page rotation. An
 unsupported paint operator, font, or annotation appearance produces a diagnostic
 for that page. Use `focr pdf-text` to extract selectable text directly.
