@@ -231,6 +231,204 @@ fn model_cache_dirs(root: &DoctorRoot) -> Vec<PathBuf> {
     dirs
 }
 
+/// Installed artifacts from the resolver's own search roots, plus its selected
+/// default. Discovery and inspection never mutate the cache. The ordinary
+/// probe reads bounded model headers and tokenizers; full weight reads require
+/// `verify`, so embedding this report in `robot triage` stays inexpensive.
+pub(crate) fn model_health_inventory(
+    spec: &Path,
+    search_dirs: &[PathBuf],
+    verify: bool,
+) -> (
+    Vec<crate::native_engine::ModelHealth>,
+    Vec<String>,
+    Option<PathBuf>,
+) {
+    use crate::native_engine::{OcrModel, shards};
+    // Sidecars resolve beside the supplied artifact, including symlinks.
+    // Canonicalizing here would inspect a different package than the loader.
+    let selected = OcrModel::resolve_model(spec).ok();
+    let mut paths = std::collections::BTreeSet::new();
+    let mut errors = Vec::new();
+    paths.extend(selected.iter().cloned());
+    for directory in search_dirs {
+        if directory.is_file() {
+            paths.insert(directory.clone());
+            continue;
+        }
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                errors.push(format!("{}: {error}", directory.display()));
+                continue;
+            }
+        };
+        let index = directory.join(shards::SHARD_INDEX_NAME);
+        let indexed = index.is_file();
+        let mut found = false;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", directory.display()));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || !path.is_file() {
+                continue;
+            }
+            if name.ends_with(".focrq")
+                || shards::is_index_path(&path)
+                || (!indexed && name.ends_with(".safetensors"))
+            {
+                found = true;
+                paths.insert(path);
+            }
+        }
+        // An empty or stale package is still an installed package worth
+        // diagnosing; do not make it disappear from health's inventory.
+        if !found
+            && let Some(arch) = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(crate::model_arch::arch_by_id)
+        {
+            paths.insert(directory.join(arch.default_artifact_basename()));
+        }
+    }
+    let manifest = crate::dist::builtin_manifest().ok();
+    let mut models = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut health = crate::native_engine::inspect_model_health(&path);
+        health.package_model_id = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .and_then(crate::model_arch::arch_by_id)
+            .map(crate::model_arch::ModelArch::id);
+        if let (Some(package), Some(declared)) = (health.package_model_id, health.model_id)
+            && package != declared
+        {
+            health.issue("identity_mismatch", format!(
+                "package {package} contains an artifact declaring {declared}; re-install with `focr pull {package}`"
+            ));
+        }
+        if let Some(manifest) = &manifest
+            && !health.is_raw_checkpoint()
+        {
+            let model_id = health.model_id.or(health.package_model_id);
+            let quants = if model_id == Some(manifest.model.as_str()) {
+                Some(&manifest.quants)
+            } else {
+                model_id
+                    .and_then(|id| manifest.models.get(id))
+                    .map(|model| &model.quants)
+            };
+            health.expected_artifact_sha256 = quants
+                .and_then(|quants| {
+                    quants.values().find(|quant| {
+                        path.file_name().and_then(|name| name.to_str())
+                            == Some(quant.focrq.filename.as_str())
+                    })
+                })
+                .map(|quant| quant.focrq.sha256.clone());
+        }
+        if verify {
+            verify_model_health(&mut health);
+        }
+        models.push(health);
+    }
+    models.sort_by(|a, b| {
+        a.model_id
+            .cmp(&b.model_id)
+            .then(a.artifact_path.cmp(&b.artifact_path))
+    });
+    (models, errors, selected)
+}
+
+/// Hash exactly the files the loader opens. In particular, hashing an index
+/// JSON alone never passes for verifying a multi-shard checkpoint.
+fn verify_model_health(health: &mut crate::native_engine::ModelHealth) {
+    use crate::native_engine::{shards, unlimited_ocr_census};
+    let digests = match crate::native_engine::validate_model_file_type(&health.artifact_path)
+        .and_then(|()| shards::hash_shards(&health.artifact_path))
+    {
+        Ok(digests) => digests,
+        Err(error) => {
+            health.artifact_verification = "failed";
+            health.issue("artifact_unreadable", error.to_string());
+            return;
+        }
+    };
+    // The loader identifies containers by their bytes, not their suffixes.
+    // A focrq source digest must remain distinct from its artifact digest.
+    let raw = health.is_raw_checkpoint();
+    let pins = raw
+        .then(|| {
+            health
+                .model_id
+                .or(health.package_model_id)
+                .and_then(crate::model_arch::arch_by_id)
+                .and_then(crate::model_arch::ModelArch::tensor_census)
+                .map(unlimited_ocr_census::source_shards)
+        })
+        .flatten();
+    let mut all_pinned = true;
+    let mut mismatch = false;
+    for digest in &digests {
+        let actual = digest.sha256_hex();
+        let expected = if raw {
+            pins.and_then(|pins| {
+                // A single-shard checkpoint has one source pin even when
+                // its file is renamed. Multi-shard pins name their files.
+                if pins.len() == 1 && digests.len() == 1 {
+                    pins.first()
+                } else {
+                    pins.iter().find(|(name, _)| *name == digest.name)
+                }
+            })
+            .map(|(_, hash)| (*hash).to_owned())
+        } else {
+            health.expected_artifact_sha256.clone()
+        };
+        all_pinned &= expected.is_some();
+        if let Some(expected) = &expected
+            && *expected != actual
+        {
+            mismatch = true;
+            health.issue(
+                "artifact_mismatch",
+                format!("{} has sha256 {actual}, expected {expected}", digest.name),
+            );
+        }
+        health.verified_files.push(serde_json::json!({
+            "name": digest.name, "size": digest.size, "sha256": actual,
+            "expected_sha256": expected,
+        }));
+    }
+    if raw {
+        let digest = shards::source_sha256(&digests);
+        health.source_sha256 = Some(digest.iter().fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        }));
+    }
+    if !shards::is_index_path(&health.artifact_path) {
+        health.artifact_sha256 = digests.first().map(shards::ShardDigest::sha256_hex);
+    }
+    health.artifact_verification = if mismatch {
+        "mismatch"
+    } else if all_pinned {
+        "verified"
+    } else {
+        "hashed_unpinned"
+    };
+}
+
 fn detect_stale_focrq_format(root: &DoctorRoot, out: &mut Vec<Finding>) {
     let entries = model_cache_dirs(root)
         .into_iter()

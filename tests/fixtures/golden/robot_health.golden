@@ -1,12 +1,18 @@
 {
+  "default_model_path": null,
+  "inventory_complete": true,
+  "inventory_errors": [],
   "model_license_notice": "Baidu Unlimited-OCR - Copyright (c) 2026 Baidu, MIT License",
   "model_present": false,
   "model_search_dirs": [
     "[model-search-dir]"
   ],
   "model_spec": "models/unlimited-ocr.focrq",
-  "phase": "pre-Phase-0 skeleton",
+  "models": [],
+  "phase": "native",
+  "readiness_scope": "header, tokenizer and inference admission; no inference performed",
   "ready": false,
   "schema_version": 1,
-  "status": "scaffold"
+  "status": "model_missing",
+  "verification": "headers_and_tokenizers"
 }

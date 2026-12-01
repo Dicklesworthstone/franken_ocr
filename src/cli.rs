@@ -1155,8 +1155,13 @@ pub enum RobotCmd {
     Run(Box<RobotRunArgs>),
     /// Self-describing event/contract schema (versioned).
     Schema,
-    /// Diagnostics: model present? arch features? threads?
-    Health,
+    /// Inspect every installed model's header, tokenizer and inference readiness.
+    Health {
+        /// Also stream the complete weight files through SHA-256 and compare
+        /// published pins. Reads model bytes without loading weights or inference.
+        #[arg(long)]
+        verify: bool,
+    },
     /// Detected SIMD tiers (SMMLA/SDOT/VNNI/AMX/scalar) + core count.
     Backends,
     /// Verify the dispatched int8 kernel is bit-identical to the scalar oracle
@@ -1243,9 +1248,9 @@ pub fn run(cli: Cli) -> FocrResult<()> {
             Ok(())
         }
         Command::Robot {
-            cmd: RobotCmd::Health,
+            cmd: RobotCmd::Health { verify },
         } => {
-            emit(&robot_health_payload());
+            emit(&robot_health_payload(verify));
             Ok(())
         }
         Command::Robot {
@@ -5049,24 +5054,40 @@ fn greedy_temperature(value: f32) -> FocrResult<f32> {
     Ok(value)
 }
 
-fn robot_health_payload() -> serde_json::Value {
+fn robot_health_payload(verify: bool) -> serde_json::Value {
     let model_spec = OcrEngine::model_path();
-    let model_present = native_engine::native_model_available(&model_spec);
-    let model_search_dirs: Vec<_> = native_engine::model_resolution_search_dirs()
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    // Phase 0: minimal health. The expanded report (arch features, thread
-    // budget) lands with the rest of plan §7.3.
+    let model_search_dirs = native_engine::model_resolution_search_dirs();
+    let (models, inventory_errors, selected) =
+        crate::doctor::model_health_inventory(&model_spec, &model_search_dirs, verify);
+    let default_model = selected
+        .as_ref()
+        .and_then(|path| models.iter().find(|model| model.artifact_path == *path));
+    // Preserve model_present's header-compatibility meaning; readiness is
+    // stricter and also requires the actual tokenizer and admission checks.
+    let model_present = default_model.is_some_and(|model| model.header_valid);
+    let ready = default_model.is_some_and(|model| model.ready);
+    let status = if ready && inventory_errors.is_empty() && models.iter().all(|model| model.ready) {
+        "ok"
+    } else if models.is_empty() && inventory_errors.is_empty() {
+        "model_missing"
+    } else {
+        "degraded"
+    };
     serde_json::json!({
         "schema_version": robot::ROBOT_SCHEMA_VERSION,
-        "status": "scaffold",
-        "ready": false,
-        "phase": "pre-Phase-0 skeleton",
+        "status": status,
+        "ready": ready,
+        "phase": "native",
+        "readiness_scope": "header, tokenizer and inference admission; no inference performed",
+        "verification": if verify { "sha256" } else { "headers_and_tokenizers" },
         "model_present": model_present,
         "model_spec": model_spec.display().to_string(),
         "model_search_dirs": model_search_dirs,
+        "default_model_path": selected,
         "model_license_notice": FOCR_MODEL_LICENSE_NOTICE,
+        "models": models,
+        "inventory_complete": inventory_errors.is_empty(),
+        "inventory_errors": inventory_errors,
     })
 }
 
@@ -5077,14 +5098,20 @@ fn robot_health_payload() -> serde_json::Value {
 /// templates, and the frozen exit-code dictionary. Composes the existing
 /// health payload and schema — no duplicated facts.
 fn robot_triage_payload() -> serde_json::Value {
-    let health = robot_health_payload();
+    let health = robot_health_payload(false);
     let model_present = health["model_present"].as_bool().unwrap_or(false);
-    let recommendations: Vec<&str> = if model_present {
+    let ready = health["ready"].as_bool().unwrap_or(false);
+    let recommendations: Vec<&str> = if ready {
         vec![
             "focr ocr <image-or-pdf> -o out.md   # primary: OCR to markdown",
             "focr ocr <image> --json             # structured JSON + bounding boxes",
             "focr models                         # which zoo models/tasks this build can run",
             "focr ocr-batch <img1> <img2> ...    # load weights once, many pages",
+        ]
+    } else if model_present {
+        vec![
+            "focr doctor --json                  # diagnose installed-model and tokenizer failures",
+            "focr models                         # check model support and compatible pulls",
         ]
     } else {
         vec![

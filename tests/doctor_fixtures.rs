@@ -419,6 +419,376 @@ fn an_installed_model_that_would_not_load_is_reported_with_its_remedy() {
     );
 }
 
+/// These are deliberately header-only fixtures: health promises loader
+/// preflight, not a forward or the integrity of un-hashed tensor payloads.
+fn health_artifact(id: &str, path: &Path) -> Vec<u8> {
+    use franken_ocr::quant::focrq::{FocrqBuilder, WriteDType};
+    let arch = franken_ocr::model_arch::arch_by_id(id).expect("registered model");
+    let mut builder = FocrqBuilder::new()
+        .with_model_id(id)
+        .with_license_notice(arch.license_notice());
+    builder
+        .add_tensor(
+            "model.embed_tokens.weight",
+            WriteDType::Bf16,
+            vec![1, 1],
+            vec![0; 2],
+        )
+        .expect("small header fixture");
+    let bytes = builder.build();
+    std::fs::create_dir_all(path.parent().unwrap()).expect("model directory");
+    std::fs::write(path, &bytes).expect("artifact");
+    bytes
+}
+
+#[test]
+fn robot_health_reports_all_packages_and_wrong_or_missing_tokenizers_read_only() {
+    let home = fresh_home("health_packages");
+    let root = models_dir(&home);
+    let v1 = root.join("unlimited-ocr/unlimited-ocr.int8.focrq");
+    let v2 = root.join("unlimited-ocr-2/unlimited-ocr-2.int8.focrq");
+    let first = health_artifact("unlimited-ocr", &v1);
+    let second = health_artifact("unlimited-ocr-2", &v2);
+    let tokenizer = v2.with_file_name("tokenizer.json");
+    std::fs::write(&tokenizer, b"{}").expect("foreign tokenizer");
+    health_artifact("got-ocr2", &root.join(".focr-stage-hidden/hidden.focrq"));
+
+    let output = focr(&home, &["robot", "health"]);
+    assert!(output.status.success(), "{output:?}");
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "degraded");
+    assert_eq!(report["ready"], false);
+    let models = report["models"].as_array().expect("model inventory");
+    assert_eq!(
+        models.len(),
+        2,
+        "hidden pull staging is not installed: {report}"
+    );
+    for (id, issue) in [
+        ("unlimited-ocr", "missing_tokenizer"),
+        ("unlimited-ocr-2", "tokenizer_mismatch"),
+    ] {
+        let model = models
+            .iter()
+            .find(|model| model["model_id"] == id)
+            .expect("installed model");
+        assert_eq!(model["ready"], false);
+        assert_eq!(model["artifact_verification"], "not_requested");
+        assert!(model["artifact_sha256"].is_null());
+        assert!(
+            model["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["kind"] == issue),
+            "{model}"
+        );
+    }
+    assert_eq!(std::fs::read(v1).unwrap(), first);
+    assert_eq!(std::fs::read(v2).unwrap(), second);
+    assert_eq!(std::fs::read(tokenizer).unwrap(), b"{}");
+    assert!(!root.parent().unwrap().join(".doctor").exists());
+}
+
+#[test]
+fn robot_health_requires_every_music_sidecar_and_bounds_corrupt_tokenizers() {
+    let home = fresh_home("health_ready");
+    let path = models_dir(&home).join("tromr/tromr.focrq");
+    let dir = path.parent().unwrap();
+    #[cfg(unix)]
+    {
+        let weights = home.join("weights/tromr.focrq");
+        health_artifact("tromr", &weights);
+        std::fs::create_dir_all(dir).unwrap();
+        std::os::unix::fs::symlink(weights, &path).unwrap();
+    }
+    #[cfg(not(unix))]
+    health_artifact("tromr", &path);
+    for name in ["rhythm", "pitch", "lift", "note"] {
+        let name = format!("tokenizer_{name}.json");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/tromr")
+                .join(&name),
+            dir.join(name),
+        )
+        .expect("real music table");
+    }
+    let robot_report = |command: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_focr"))
+            .args(["robot", command])
+            .env("FOCR_MODEL_PATH", &path)
+            .env_remove("FOCR_MODEL_DIR")
+            .env("HOME", &home)
+            .env("LOCALAPPDATA", &home)
+            .env("USERPROFILE", &home)
+            .output()
+            .expect("health");
+        assert!(output.status.success(), "{output:?}");
+        json_stdout(&output)
+    };
+    let ready = robot_report("health");
+    assert_eq!(ready["model_present"], true);
+    assert_eq!(ready["ready"], true, "{ready}");
+    assert_eq!(ready["status"], "ok");
+    assert_eq!(
+        ready["models"][0]["tokenizer_files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let oversized = dir.join("tokenizer_note.json");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    let refused = robot_report("health");
+    assert_eq!(
+        refused["model_present"], true,
+        "header presence is unchanged"
+    );
+    assert_eq!(refused["ready"], false);
+    assert_eq!(refused["models"][0]["status"], "tokenizer_mismatch");
+    assert!(
+        refused["models"][0]["issues"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("diagnostic limit")
+    );
+    assert_eq!(
+        std::fs::metadata(oversized).unwrap().len(),
+        64 * 1024 * 1024 + 1
+    );
+    let triage = robot_report("triage");
+    assert_eq!(triage["health"]["model_present"], true);
+    assert_eq!(triage["health"]["ready"], false);
+    assert!(
+        triage["recommendations"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("focr doctor"),
+        "a present but unusable model needs repair guidance before OCR: {triage}"
+    );
+    assert!(
+        triage["recommendations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|command| !command.as_str().unwrap().starts_with("focr ocr"))
+    );
+}
+
+#[test]
+fn robot_health_verify_hashes_real_artifact_bytes_and_keeps_expected_hash_separate() {
+    use sha2::{Digest as _, Sha256};
+    let home = fresh_home("health_verify");
+    let manifest = franken_ocr::dist::builtin_manifest().unwrap();
+    let published = &manifest.models["smolvlm2"].quants["int8"].focrq;
+    let path = models_dir(&home).join("smolvlm2").join(&published.filename);
+    let bytes = health_artifact("smolvlm2", &path);
+    let report = json_stdout(&focr(&home, &["robot", "health", "--verify"]));
+    let model = &report["models"][0];
+    assert_eq!(model["artifact_format"], "focrq");
+    assert_eq!(
+        model["artifact_sha256"],
+        format!("{:x}", Sha256::digest(&bytes))
+    );
+    assert_eq!(model["expected_artifact_sha256"], published.sha256);
+    assert_ne!(model["artifact_sha256"], model["source_sha256"]);
+    assert_eq!(model["artifact_verification"], "mismatch");
+    assert_eq!(model["ready"], false);
+    assert!(
+        model["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["kind"] == "artifact_mismatch")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // Container identity comes from its header. A misleading suffix must
+    // never replace a focrq header's source digest with the artifact digest.
+    let renamed = path.with_file_name("renamed.safetensors");
+    std::fs::write(&renamed, &bytes).unwrap();
+    let renamed_report = json_stdout(&focr(&home, &["robot", "health", "--verify"]));
+    let renamed_model = renamed_report["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["artifact_path"].as_str() == renamed.to_str())
+        .unwrap();
+    assert_eq!(renamed_model["source_sha256"], model["source_sha256"]);
+    assert_eq!(renamed_model["artifact_sha256"], model["artifact_sha256"]);
+    assert_eq!(renamed_model["artifact_format"], "focrq");
+
+    // Raw safetensors can also have any suffix. This small valid container
+    // deliberately fails the production model census: health still knows
+    // its format and must compare a source pin, never a quant-artifact pin.
+    let raw_home = fresh_home("health_raw_container");
+    let published = &manifest.quants["int8"].focrq;
+    let raw_path = models_dir(&raw_home)
+        .join("unlimited-ocr")
+        .join(&published.filename);
+    std::fs::create_dir_all(raw_path.parent().unwrap()).unwrap();
+    let header = serde_json::to_vec(&serde_json::json!({
+        "weight": {"dtype": "BF16", "shape": [1, 1], "data_offsets": [0, 2]}
+    }))
+    .unwrap();
+    let mut raw_bytes = (header.len() as u64).to_le_bytes().to_vec();
+    raw_bytes.extend_from_slice(&header);
+    raw_bytes.extend_from_slice(&[0, 0]);
+    std::fs::write(&raw_path, &raw_bytes).unwrap();
+    let raw_report = json_stdout(&focr(&raw_home, &["robot", "health", "--verify"]));
+    let raw = &raw_report["models"][0];
+    let actual = format!("{:x}", Sha256::digest(&raw_bytes));
+    assert_eq!(raw["artifact_format"], "safetensors");
+    assert_eq!(raw["source_sha256"], actual);
+    assert_eq!(raw["artifact_sha256"], actual);
+    assert!(raw["expected_artifact_sha256"].is_null());
+    assert_eq!(
+        raw["verified_files"][0]["expected_sha256"],
+        "2bc48a7a110061ea58fff65d3169367eebe3aee371ca6968dc2219c1b2855fc6"
+    );
+    assert_eq!(raw["artifact_verification"], "mismatch");
+    assert_eq!(raw["ready"], false);
+}
+
+#[test]
+fn robot_health_verify_hashes_every_raw_shard_instead_of_only_the_index() {
+    use sha2::{Digest as _, Sha256};
+    let home = fresh_home("health_shards");
+    let dir = models_dir(&home).join("unlimited-ocr-2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shard1 = "model-00001-of-00002.safetensors";
+    let shard2 = "model-00002-of-00002.safetensors";
+    std::fs::write(dir.join(shard1), b"first damaged shard").unwrap();
+    std::fs::write(dir.join(shard2), b"second damaged shard").unwrap();
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "metadata": {"total_size": 0}, "weight_map": {"a": shard1, "b": shard2}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let report = json_stdout(&focr(&home, &["robot", "health", "--verify"]));
+    let models = report["models"].as_array().unwrap();
+    assert_eq!(
+        models.len(),
+        1,
+        "one indexed model, not two standalone shards: {report}"
+    );
+    let model = &models[0];
+    assert_eq!(model["artifact_format"], "safetensors_index");
+    let files = model["verified_files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        files[0]["sha256"],
+        format!("{:x}", Sha256::digest(b"first damaged shard"))
+    );
+    assert_eq!(
+        files[1]["sha256"],
+        format!("{:x}", Sha256::digest(b"second damaged shard"))
+    );
+    assert!(files.iter().all(|file| file["expected_sha256"].is_string()));
+    assert!(
+        model["artifact_sha256"].is_null(),
+        "an index's hash is not the model's hash"
+    );
+    assert_eq!(model["artifact_verification"], "mismatch");
+}
+
+/// A nonregular artifact must not block either the resolver's recipe probe,
+/// an empty package's diagnostic placeholder, or explicit index verification.
+#[cfg(unix)]
+#[test]
+fn robot_health_refuses_fifo_artifacts_without_waiting_for_a_writer() {
+    use std::os::unix::fs::FileTypeExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    for (case, package, filename, explicit) in [
+        ("placeholder", "tromr", "tromr.focrq", false),
+        ("resolver", "unlimited-ocr", "unlimited-ocr.focrq", false),
+        ("index", "explicit", "model.safetensors.index.json", true),
+    ] {
+        let home = fresh_home(&format!("health_fifo_{case}"));
+        let root = if explicit {
+            home.clone()
+        } else {
+            models_dir(&home)
+        };
+        let path = root.join(package).join(filename);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // POSIX mkfifo creates the real OS object without unsafe test code
+        // or adding a runtime filesystem dependency to the OCR binary.
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .expect("mkfifo fixture")
+                .success()
+        );
+        for verify in [false, true] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
+            command
+                .args(["robot", "health"])
+                .env_remove("FOCR_MODEL_PATH")
+                .env_remove("FOCR_MODEL_DIR")
+                .env("HOME", &home)
+                .env("LOCALAPPDATA", &home)
+                .env("USERPROFILE", &home)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if verify {
+                command.arg("--verify");
+            }
+            if explicit {
+                command.env("FOCR_MODEL_PATH", &path);
+            }
+            let mut child = command.spawn().expect("health subprocess");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().expect("poll health").is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "robot health blocked on {case} FIFO (verify={verify}) at {}",
+                        path.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().expect("health output");
+            assert!(output.status.success(), "{case}: {output:?}");
+            let report = json_stdout(&output);
+            let model = report["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|model| model["artifact_path"].as_str() == path.to_str())
+                .unwrap_or_else(|| panic!("FIFO missing from {case} diagnostics: {report}"));
+            assert_eq!(report["ready"], false);
+            assert_eq!(model["ready"], false);
+            assert!(model["issues"].as_array().unwrap().iter().any(|issue| {
+                issue["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not a regular file")
+            }));
+            assert_eq!(
+                model["artifact_verification"],
+                if verify { "failed" } else { "not_requested" }
+            );
+            assert!(
+                std::fs::metadata(&path).unwrap().file_type().is_fifo(),
+                "health must leave the FIFO untouched"
+            );
+        }
+    }
+}
+
 /// `--dry-run` mutates NOTHING and records NO run.
 #[test]
 fn dry_run_has_zero_blast_radius() {

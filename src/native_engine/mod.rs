@@ -3086,7 +3086,7 @@ fn model_search_specs(spec: &Path) -> Vec<PathBuf> {
 /// skipped but selected, and its load gate refuses it by name (exit 7, U2-C3)
 /// rather than the search reporting no artifact at all.
 fn focrq_declares_wasm_recipe(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok((mut file, _)) = open_model_file(path) else {
         return false;
     };
     let mut preamble = [0u8; FOCRQ_PREAMBLE_LEN];
@@ -3493,6 +3493,7 @@ fn read_safetensors_header_json(
 fn validate_sharded_model(
     index_path: &Path,
 ) -> FocrResult<(&'static dyn model_arch::ModelArch, shards::OpenedShards)> {
+    validate_model_file_type(index_path)?;
     let opened = shards::open_shards(index_path)?;
     let merged = read_opened_shard_headers(&opened)?;
     let arch = identify_checkpoint(&merged)?;
@@ -3753,7 +3754,27 @@ fn validate_model_header_from_reader(
     validate_safetensors_header(&header, payload_len)
 }
 
+/// Reject devices and FIFOs before opening: a FIFO can block in `open`
+/// itself. Follow symlinks as the loader does, retaining the supplied path
+/// for sidecar lookup; the descriptor is checked again after it is opened.
+pub(crate) fn validate_model_file_type(path: &Path) -> FocrResult<()> {
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        FocrError::ModelNotFound(format!(
+            "cannot stat model artifact at {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(FocrError::FormatMismatch(format!(
+            "model artifact at {} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn open_model_file(path: &Path) -> FocrResult<(std::fs::File, u64)> {
+    validate_model_file_type(path)?;
     let file = std::fs::File::open(path).map_err(|error| {
         FocrError::ModelNotFound(format!(
             "cannot open model header at {}: {error}",
@@ -4168,6 +4189,11 @@ fn eager_sidecar_tokenizer(
 /// tokenizer its model pins, whatever else may be wrong with it (U2-E7).
 #[cfg(any(feature = "native", test))]
 fn focrq_declared_arch(path: &Path) -> FocrResult<&'static dyn model_arch::ModelArch> {
+    compatible_arch(&diagnostic_focrq_header(path)?.model_id)
+}
+
+#[cfg(any(feature = "native", test))]
+fn diagnostic_focrq_header(path: &Path) -> FocrResult<FocrqHeaderProbe> {
     let (mut file, file_len) = open_model_file(path)?;
     let file_len = usize::try_from(file_len).map_err(|_| {
         FocrError::FormatMismatch("model file exceeds this platform's addressable size".into())
@@ -4181,8 +4207,7 @@ fn focrq_declared_arch(path: &Path) -> FocrResult<&'static dyn model_arch::Model
             path.display()
         )));
     }
-    let read = read_focrq_header(&mut file, prefix, file_len)?;
-    compatible_arch(&read.header.model_id)
+    read_focrq_header(&mut file, prefix, file_len).map(|read| read.header)
 }
 
 /// What is wrong with the `tokenizer.json` beside an installed `.focrq`, for
@@ -4293,6 +4318,299 @@ pub(crate) fn installed_model_fault(models: &Path, id: &str) -> Option<Installed
         artifact: Some(resolved),
         refusal,
     })
+}
+
+/// Read-only model diagnostics. `ready` means the header, tokenizer and current
+/// inference-admission checks pass; it is not an inference or payload-integrity
+/// test. `robot health --verify` adds the latter's file hashes separately.
+#[cfg(feature = "native")]
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ModelHealth {
+    pub model_id: Option<&'static str>,
+    pub package_model_id: Option<&'static str>,
+    pub artifact_path: PathBuf,
+    pub artifact_format: &'static str,
+    pub version: Option<String>,
+    pub expected_version: Option<&'static str>,
+    pub source_sha256: Option<String>,
+    pub quant_recipe: Option<String>,
+    pub artifact_sha256: Option<String>,
+    pub expected_artifact_sha256: Option<String>,
+    pub artifact_verification: &'static str,
+    pub verified_files: Vec<serde_json::Value>,
+    pub tokenizer_path: Option<PathBuf>,
+    pub tokenizer_sha256: Option<String>,
+    pub tokenizer_files: Vec<TokenizerHealth>,
+    pub header_valid: bool,
+    pub ready: bool,
+    pub status: &'static str,
+    pub issues: Vec<ModelHealthIssue>,
+}
+
+#[cfg(feature = "native")]
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct TokenizerHealth {
+    pub path: PathBuf,
+    pub sha256: Option<String>,
+}
+
+#[cfg(feature = "native")]
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ModelHealthIssue {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+#[cfg(feature = "native")]
+impl ModelHealth {
+    pub(crate) fn is_raw_checkpoint(&self) -> bool {
+        match self.artifact_format {
+            "safetensors" | "safetensors_index" => true,
+            // A damaged header may have lost its format signature. Keep
+            // checking the named raw shard against its package's pin.
+            "unknown" => self
+                .artifact_path
+                .extension()
+                .is_some_and(|extension| extension == "safetensors"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn issue(&mut self, kind: &'static str, message: impl Into<String>) {
+        if self.issues.is_empty() {
+            self.status = kind;
+        }
+        self.ready = false;
+        self.issues.push(ModelHealthIssue {
+            kind,
+            message: message.into(),
+        });
+    }
+}
+
+/// Inspect an artifact without loading any tensor payload. Invalid headers
+/// still retain their declared identity when readable, so a mismatched v1/v2
+/// tokenizer is reported together with a recipe or census error.
+#[cfg(feature = "native")]
+pub(crate) fn inspect_model_health(path: &Path) -> ModelHealth {
+    let validated = validate_model_header_file(path);
+    let header = diagnostic_focrq_header(path).ok();
+    let artifact_format = if shards::is_index_path(path) {
+        "safetensors_index"
+    } else if header.is_some() {
+        "focrq"
+    } else if validated.is_ok() {
+        "safetensors"
+    } else {
+        diagnostic_model_format(path).unwrap_or("unknown")
+    };
+    let arch = validated.as_ref().ok().copied().or_else(|| {
+        header
+            .as_ref()
+            .and_then(|header| compatible_arch(&header.model_id).ok())
+    });
+    let mut health = ModelHealth {
+        model_id: arch.map(model_arch::ModelArch::id),
+        package_model_id: None,
+        artifact_path: path.to_path_buf(),
+        artifact_format,
+        version: arch.and_then(|arch| {
+            path.file_name()?
+                .to_str()?
+                .strip_prefix(&format!("{}.v", arch.id()))?
+                .strip_suffix(".focrq")?
+                .rsplit_once('.')
+                .map(|(version, _)| version.to_owned())
+        }),
+        expected_version: arch.map(model_arch::ModelArch::artifact_version),
+        source_sha256: header.as_ref().map(|header| header.source_sha256.clone()),
+        quant_recipe: header.and_then(|header| header.packing_manifest?.quant_recipe),
+        artifact_sha256: None,
+        expected_artifact_sha256: None,
+        artifact_verification: "not_requested",
+        verified_files: Vec::new(),
+        tokenizer_path: None,
+        tokenizer_sha256: None,
+        tokenizer_files: Vec::new(),
+        header_valid: validated.is_ok(),
+        ready: true,
+        status: "ok",
+        issues: Vec::new(),
+    };
+    if let Err(error) = validated {
+        let message = error.to_string();
+        // Classification is diagnostic only: EVERY refusal clears readiness,
+        // including a future error whose wording does not match these labels.
+        let kind = if message.contains("quant_recipe") || message.contains("quant recipe") {
+            "recipe_mismatch"
+        } else if message.contains("tensor census") {
+            "census_mismatch"
+        } else {
+            "invalid_artifact"
+        };
+        health.issue(kind, message);
+    }
+    if let Some(arch) = arch {
+        inspect_tokenizer_health(arch, &mut health);
+        let admission = lever_policy::admit_from_process(arch)
+            .verdict
+            .and_then(|()| check_entmax_domain(arch))
+            .and_then(|()| forward_route(arch).map(|_| ()));
+        if let Err(error) = admission {
+            health.issue("inference_refused", error.to_string());
+        }
+    }
+    health
+}
+
+/// Format identification is independent of model identity and filenames.
+/// In particular, a readable raw header can fail the model census, and an
+/// unsupported focrq version must not become "raw" because of its suffix.
+#[cfg(feature = "native")]
+fn diagnostic_model_format(path: &Path) -> Option<&'static str> {
+    let (mut file, file_len) = open_model_file(path).ok()?;
+    let mut prefix = [0u8; 8];
+    file.read_exact(&mut prefix).ok()?;
+    if &prefix[..weights::FOCRQ_MAGIC.len()] == weights::FOCRQ_MAGIC {
+        return Some("focrq");
+    }
+    let (header, _) = read_safetensors_header_json(file, prefix, file_len).ok()?;
+    shards::parse_safetensors_header(&header).ok()?;
+    Some("safetensors")
+}
+
+#[cfg(feature = "native")]
+fn read_health_tokenizer(path: &Path) -> std::io::Result<Vec<u8>> {
+    // The largest shipped tokenizer is about 10 MB. Diagnostics must stay
+    // bounded even when an interrupted install leaves a wrong or huge file.
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("tokenizer exceeds the {MAX_BYTES}-byte diagnostic limit"),
+        )
+    };
+    // A FIFO can block in open itself, before the descriptor metadata is
+    // available. Reject non-files and oversized sidecars before opening too.
+    let before_open = std::fs::metadata(path)?;
+    if !before_open.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tokenizer is not a regular file",
+        ));
+    }
+    if before_open.len() > MAX_BYTES {
+        return Err(too_large());
+    }
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tokenizer is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "native")]
+fn inspect_tokenizer_health(arch: &dyn model_arch::ModelArch, health: &mut ModelHealth) {
+    use model_arch::TokenizerKind;
+    use sha2::Digest as _;
+
+    let names: &[&str] = match arch.tokenizer() {
+        TokenizerKind::Qwen2Bpe => &["qwen.tiktoken"],
+        TokenizerKind::Gpt2Bpe => &["vocab.json", "merges.txt", "added_tokens.json"],
+        TokenizerKind::MusicVocab => &[
+            "tokenizer_rhythm.json",
+            "tokenizer_pitch.json",
+            "tokenizer_lift.json",
+            "tokenizer_note.json",
+        ],
+        _ => &["tokenizer.json"],
+    };
+    let directory = health
+        .artifact_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut contents = Vec::with_capacity(names.len());
+    for name in names {
+        let path = directory.join(name);
+        let bytes = read_health_tokenizer(&path);
+        let sha256 = bytes
+            .as_ref()
+            .ok()
+            .map(|bytes| format!("{:x}", sha2::Sha256::digest(bytes)));
+        if health.tokenizer_path.is_none() {
+            health.tokenizer_path = Some(path.clone());
+            health.tokenizer_sha256 = sha256.clone();
+        }
+        health.tokenizer_files.push(TokenizerHealth {
+            path: path.clone(),
+            sha256,
+        });
+        match bytes {
+            Ok(bytes) => contents.push(bytes),
+            Err(error) => health.issue(
+                match error.kind() {
+                    std::io::ErrorKind::NotFound => "missing_tokenizer",
+                    std::io::ErrorKind::InvalidData => "tokenizer_mismatch",
+                    _ => "unreadable_tokenizer",
+                },
+                format!(
+                    "{}: {error}; re-install the sidecars for {}",
+                    path.display(),
+                    arch.id()
+                ),
+            ),
+        }
+    }
+    if contents.len() != names.len() {
+        return;
+    }
+    let checked = match arch.tokenizer() {
+        TokenizerKind::Qwen2Bpe => {
+            crate::tokenizer::tiktoken::Tiktoken::from_qwen_tiktoken(&contents[0]).map(|_| ())
+        }
+        TokenizerKind::Gpt2Bpe => {
+            crate::tokenizer::Tokenizer::from_opt_files(&contents[0], &contents[1], &contents[2])
+                .map(|_| ())
+        }
+        TokenizerKind::MusicVocab => {
+            let text = contents
+                .iter()
+                .map(|bytes| std::str::from_utf8(bytes))
+                .collect::<Result<Vec<_>, _>>();
+            match text {
+                Ok(text) => crate::tokenizer::music::MusicTokenizer::from_json_tables(
+                    [text[0], text[1], text[2], text[3]],
+                    [names[0], names[1], names[2], names[3]],
+                )
+                .map(|_| ()),
+                Err(error) => Err(FocrError::FormatMismatch(format!(
+                    "music tokenizer is not UTF-8: {error}"
+                ))),
+            }
+        }
+        _ => checked_tokenizer(
+            arch,
+            &contents[0],
+            &directory.join(names[0]).display().to_string(),
+        )
+        .map(|_| ()),
+    };
+    if let Err(error) = checked {
+        health.issue("tokenizer_mismatch", error.to_string());
+    }
 }
 
 /// Reject Unlimited-OCR containers that violate the fixed default quantization
