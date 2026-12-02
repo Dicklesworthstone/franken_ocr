@@ -426,6 +426,11 @@ impl<'a> Finder<'a> {
     ) -> Result<lopdf::content::Content> {
         let content = self.budget.operations(bytes)?;
         let mut stack = Vec::new();
+        // Text rendering mode and the selected font are part of the graphics
+        // state. BT resets the text matrices, not these two parameters.
+        let mut invisible = false;
+        let mut ordinary_font = false;
+        let mut in_text = false;
         for op in &content.operations {
             match op.operator.as_str() {
                 "q" => {
@@ -433,9 +438,9 @@ impl<'a> Finder<'a> {
                         stack.len() < MAX_STATE_DEPTH,
                         "graphics state nesting limit exceeded"
                     );
-                    stack.push(ctm);
+                    stack.push((ctm, invisible, ordinary_font));
                 }
-                "Q" => ctm = stack.pop().context("unmatched Q")?,
+                "Q" => (ctm, invisible, ordinary_font) = stack.pop().context("unmatched Q")?,
                 "cm" => ctm = ctm.concat(Matrix::parse(&op.operands)?),
                 "Do" => {
                     let [name] = op.operands.as_slice() else {
@@ -458,9 +463,29 @@ impl<'a> Finder<'a> {
                         _ => self.tiles = None,
                     }
                 }
-                // Empty text objects and text positioning do not paint or clip.
-                "BT" | "ET" | "Tf" | "TL" | "Tm" | "Td" => {}
-                // Only the unadorned image painting program is composited.
+                "BT" => in_text = true,
+                "ET" => in_text = false,
+                "Tr" => invisible = matches!(op.operands.as_slice(), [Object::Integer(3)]),
+                "Tf" if self.tiles.is_some() => {
+                    // Type 3 glyphs can run their own painting program. Only
+                    // conventional outline fonts obey the invisible-text shortcut.
+                    ordinary_font = match op.operands.as_slice() {
+                        [Object::Name(name), _] => resources
+                            .and_then(|r| r.get_deref(b"Font", self.doc).ok()?.as_dict().ok())
+                            .and_then(|fonts| fonts.get_deref(name, self.doc).ok()?.as_dict().ok())
+                            .and_then(|font| font.get_deref(b"Subtype", self.doc).ok()?.as_name().ok())
+                            .is_some_and(|kind| matches!(kind, b"Type0" | b"Type1" | b"MMType1" | b"TrueType")),
+                        _ => false,
+                    };
+                }
+                "Tj" | "TJ" | "'" | "\"" if in_text && invisible && ordinary_font => {}
+                "TL" | "Tm" | "Td" | "TD" | "T*" | "Ts" | "Tz" | "Tw" | "Tc" => {}
+                // OCR layers often wrap the words in tagged-PDF spans. An /OC
+                // group, in contrast, controls the visibility of its contents.
+                "BMC" | "BDC" if matches!(op.operands.first(), Some(Object::Name(tag)) if tag == b"Span" || tag == b"Artifact") => {}
+                "EMC" => {}
+                // Visible or clipping text, optional content and other
+                // painting programs cannot be composed as a plain scan grid.
                 _ => self.tiles = None,
             }
         }
@@ -694,6 +719,48 @@ mod tests {
         assert_eq!(page.into_raw(), [6, 7, 10, 11]);
         pdf.doc.get_object_mut(id).unwrap().as_dict_mut().unwrap().set("Rotate", 90);
         assert_eq!(pdf.render(0).unwrap().into_luma8().into_raw(), [10, 6, 11, 7]);
+    }
+
+    #[test]
+    fn searchable_scan_keeps_every_strip_under_an_invisible_text_layer() {
+        let mut doc = Document::with_version("1.5");
+        let top = gray_scan(&mut doc, &[1, 2, 3, 4], 4);
+        let bottom = gray_scan(&mut doc, &[5, 6, 7, 8], 4);
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let resources = dictionary! {
+            "XObject" => dictionary! { "Top" => top, "Bottom" => bottom },
+            "Font" => dictionary! { "F" => font, "Custom" => dictionary! { "Subtype" => "Type3" } },
+        };
+        let programs = [
+            // The mode/font survive BT/ET. q/Q must restore BOTH, even
+            // when a nested text object selected a custom font and mode.
+            "/Span << /ActualText (words) >> BDC BT /F 10 Tf 3 Tr (one) Tj ET q BT /Custom 8 Tf 7 Tr ET Q BT [(two) -20 (three)] TJ (four) ' 1 2 (five) \" ET EMC",
+            "BT /F 10 Tf 3 Tr (hidden) Tj 0 Tr (visible) Tj ET",
+            "BT /F 10 Tf 7 Tr (clip) Tj ET",
+            "BT /Custom 10 Tf 3 Tr (custom) Tj ET",
+            "BT /Unknown 10 Tf 3 Tr (unknown) Tj ET",
+            "/OC /Layer BDC BT /F 10 Tf 3 Tr (conditional) Tj ET EMC",
+        ];
+        let contents = programs.iter().map(|layer| {
+            let body = format!(
+                "q 20 0 0 10 0 10 cm /Top Do Q {layer} q 20 0 0 10 0 0 cm /Bottom Do Q"
+            );
+            page_stream(&mut doc, body.as_bytes()).into()
+        }).collect();
+        let pdf = pages(doc, resources, contents);
+        for (page, program) in programs.iter().enumerate() {
+            let image = pdf.render_scan(page).unwrap().unwrap().into_luma8();
+            if page == 0 {
+                assert_eq!(image.dimensions(), (4, 2));
+                assert_eq!(image.into_raw(), [1, 2, 3, 4, 5, 6, 7, 8]);
+            } else {
+                // These pages require arbitrary painting or clipping. Keep
+                // the existing principal scan instead of claiming a mosaic.
+                assert_eq!(image.into_raw(), [1, 2, 3, 4], "{program}");
+            }
+        }
     }
 
     #[test]
