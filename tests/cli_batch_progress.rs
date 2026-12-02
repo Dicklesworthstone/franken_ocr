@@ -283,6 +283,52 @@ fn a_batch_reads_its_inputs_from_a_list() {
 }
 
 #[test]
+fn a_document_batch_counts_selected_inputs_and_rejects_invalid_ranges_before_opening_events() {
+    let dir = scratch("selected");
+    let list = dir.join("pages.txt");
+    let events = dir.join("progress.ndjson");
+    fs::write(&list, "b.png\nc.png\nd.png\n").unwrap();
+    let command = |pages: &str| {
+        focr()
+            .args([
+                "ocr-batch",
+                "a.png",
+                "--multi-page",
+                "--json",
+                "--model",
+                NO_MODEL,
+            ])
+            .arg("--inputs-from")
+            .arg(&list)
+            .args(["--page-window", "1", "--pages", pages, "--progress-events"])
+            .arg(&events)
+            .output()
+            .expect("focr")
+    };
+    let out = command("4,2,4");
+    assert_eq!(out.status.code(), Some(EXIT_MODEL_NOT_FOUND));
+    let log = events_at(&events);
+    assert_eq!(kinds(&log), ["batch_start", "batch_end"]);
+    assert_eq!(log[0]["total"], 2);
+    assert_eq!(log[1]["total"], 2);
+
+    fs::write(&events, "earlier run").unwrap();
+    let out = command("5");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("4 page(s)"));
+    assert_eq!(fs::read_to_string(&events).unwrap(), "earlier run");
+
+    for (flag, value) in [("--pages", "1"), ("--page-window", "off")] {
+        let out = focr()
+            .args(["ocr-batch", "a.png", flag, value])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--multi-page"));
+    }
+}
+
+#[test]
 fn a_batch_with_no_inputs_is_refused() {
     let out = focr().arg("ocr-batch").output().expect("focr");
     assert_eq!(out.status.code(), Some(2), "named or listed, one is needed");

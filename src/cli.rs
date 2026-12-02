@@ -292,6 +292,15 @@ pub struct OcrBatchArgs {
     /// stops early prints its pages, then exits 5.
     #[arg(long)]
     pub multi_page: bool,
+    /// Read only these 1-based list positions in a multi-page document
+    /// (e.g. "1,5-9"). Pages run once, in original list order; result and
+    /// skipped-page positions still refer to the full input list.
+    #[arg(long, requires = "multi_page")]
+    pub pages: Option<String>,
+    /// Use N pages per Unlimited-OCR-2 decode window, `auto` to fit the
+    /// memory budget, or `off` to read the selected pages in one pass.
+    #[arg(long, requires = "multi_page", value_name = "N|auto|off")]
+    pub page_window: Option<native_engine::PageWindow>,
     /// Write one JSON object per line to PATH (`-` for stderr) as the run
     /// goes: the resolved threads, model and backend, then each image or page
     /// as it ends with the measured pages per hour and an estimate of the time
@@ -3972,6 +3981,12 @@ fn run_ocr_batch(args: OcrBatchArgs) -> FocrResult<()> {
                 .into(),
         ));
     }
+    // Validate ranges before opening the event file or loading weights. The
+    // source keeps original list positions for both results and skip events.
+    let document = args
+        .multi_page
+        .then(|| PageSource::images(images.clone())?.select(args.pages.as_deref()))
+        .transpose()?;
     let saved = match &args.output_dir {
         Some(dir) => {
             let paths = batch_output_paths(dir, &images)?;
@@ -3986,7 +4001,7 @@ fn run_ocr_batch(args: OcrBatchArgs) -> FocrResult<()> {
         .as_deref()
         .map(BatchEvents::open)
         .transpose()?;
-    let outcome = run_batch_images(&args, &images, &saved, spine, events.as_ref());
+    let outcome = run_batch_images(&args, &images, &saved, spine, document, events.as_ref());
     if let Some(events) = &events {
         events.end(&outcome);
     }
@@ -4001,6 +4016,7 @@ fn run_batch_images(
     images: &[PathBuf],
     saved: &[Option<PathBuf>],
     spine: bool,
+    document: Option<PageSource>,
     events: Option<&BatchEvents>,
 ) -> FocrResult<()> {
     if args.experimental_full_int8 {
@@ -4039,7 +4055,7 @@ fn run_batch_images(
     if let Some(hint) = &pull_hint {
         print_run_warning(hint);
     }
-    let count = images.len();
+    let count = document.as_ref().map_or(images.len(), PageSource::len);
     let total = std::time::Instant::now();
     let mut output = BatchOutput {
         json: args.json,
@@ -4068,18 +4084,20 @@ fn run_batch_images(
         });
     }
 
-    if args.multi_page {
+    if let Some(source) = document {
         // A cross-page document parse (bd-1gv.25): page N attends to the
         // pages before it (in its window, for Unlimited-OCR-2, U2-D1b);
         // output is one assembled markdown with <PAGE> separators. An image
         // that does not decode is left out of the parse and reported (D24);
         // the run fails only when none decodes.
         let model_path = model.clone().unwrap_or_else(OcrEngine::model_path);
+        let mut options = native_engine::DocumentOptions::default()
+            .reread_capped(native_engine::reread_capped_requested());
+        options.page_window = args.page_window;
         let document = engine.recognize_document(
             &model_path,
-            PageSource::images(images.to_vec())?,
-            &native_engine::DocumentOptions::default()
-                .reread_capped(native_engine::reread_capped_requested()),
+            source,
+            &options,
             events.map_or_else(
                 || Box::new(|_: &PageItem| {}) as Box<dyn FnMut(&PageItem) + Send>,
                 |events| events.page_read_sink(images.to_vec()),
@@ -4114,6 +4132,9 @@ fn run_batch_images(
         if args.json {
             let mut value =
                 batch_document_json(images, &document, elapsed, decode_mode, &run_warnings);
+            if args.pages.is_some() {
+                value["pages_selected"] = count.into();
+            }
             if let Some(report) = &report {
                 value["finish_reason"] = report.run_finish_reason().as_str().into();
             }

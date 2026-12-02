@@ -41,6 +41,8 @@ focr ocr-batch --model Set value=MODEL
 focr ocr-batch --json SetTrue
 focr ocr-batch --experimental-full-int8 SetTrue
 focr ocr-batch --multi-page SetTrue
+focr ocr-batch --pages Set value=PAGES
+focr ocr-batch --page-window Set value=N|auto|off
 focr ocr-batch --progress-events Set value=PATH
 focr ocr-batch --threads Set value=N
 focr ocr-batch --timing SetTrue

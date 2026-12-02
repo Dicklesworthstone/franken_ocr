@@ -2546,6 +2546,69 @@ fn pdf_of_pages(pages: &[PathBuf]) -> PathBuf {
     path
 }
 
+/// An image list keeps its source numbering through selection, raster skips
+/// and decode windows. The live progress and final JSON must name the same files.
+#[test]
+fn v2_batch_windows_selected_list_pages_when_armed() {
+    const TEST: &str = "v2_batch_windows_selected_list_pages_when_armed";
+    let Some((model, bin, pages)) = v2_inputs(TEST) else {
+        return;
+    };
+    let first = pages[0].display().to_string();
+    let last = pages[2].display().to_string();
+    let missing = unique_output_path("missing");
+    let missing = missing.to_str().unwrap();
+    let event_path = unique_output_path("ndjson");
+    let out = run_v2(
+        &bin,
+        &model,
+        &[
+            "ocr-batch",
+            "--multi-page",
+            "--json",
+            "--page-window",
+            "1",
+            "--pages",
+            "5,2-3,2",
+            "--progress-events",
+            event_path.to_str().unwrap(),
+            missing,
+            &first,
+            missing,
+            missing,
+            &last,
+        ],
+        &[],
+    );
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let batch = json_lines(&out.stdout).pop().expect("batch result");
+    assert_eq!(batch["pages"], 5);
+    assert_eq!(batch["pages_selected"], 3);
+    assert_eq!(batch["pages_out"], 2);
+    assert_eq!(batch["pages_skipped"], 1);
+    assert_eq!(batch["skipped"][0]["page"], 3);
+    assert_eq!(batch["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["results"][0]["page"], 2);
+    assert_eq!(batch["results"][0]["image"], first);
+    assert_eq!(batch["results"][1]["page"], 5);
+    assert_eq!(batch["results"][1]["image"], last);
+    let events = json_lines(&std::fs::read_to_string(event_path).unwrap());
+    assert_eq!(events[0]["total"], 3);
+    let completed: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"] == "page_complete")
+        .collect();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0]["image"], first);
+    assert_eq!(completed[1]["image"], last);
+    let skipped: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"] == "page_skipped")
+        .collect();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["source_page"], 3);
+}
+
 /// U2-B6 acceptance: one page through `focr ocr`, and a three-page document
 /// through both multi-page entry points (`ocr-batch --multi-page` over the
 /// images, `ocr <pdf> --multi-page` over a PDF of the same pixels), decode
