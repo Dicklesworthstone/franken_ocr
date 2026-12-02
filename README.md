@@ -631,12 +631,14 @@ the terminal `run_error` names the `checkpoint`. Re-running the same command
 the result is byte-identical to an uninterrupted run; `resumed_from` on the
 terminal event gives the page decoding restarted at, and a stdout run prints the
 whole document again. The pages of a window that was interrupted are decoded
-again. A run whose input, page selection or decode settings differ is refused,
-with the fields named. `--resume=recompute` then keeps the completed pages and
-recomputes the next window: the pages after it can differ, so a
-`resume_recompute` warning says so. Both files are removed when the document
-finishes (`--keep-checkpoint` keeps the checkpoint), and `focr doctor` lists a
-stale stdout run with the command that continues it.
+again. Exact resume checks the loaded weight bytes, input, page selection and
+decode settings. A mismatch names the fields that changed. Older checkpoints
+that recorded model provenance in `artifact_sha256` also fail this check.
+For the same input and page selection, `--resume=recompute` keeps the completed
+pages and starts the next window with fresh model state. Later pages can differ,
+and the run reports a `resume_recompute` warning. When the document finishes,
+both files are removed (`--keep-checkpoint` keeps the checkpoint). `focr doctor`
+lists a stale stdout run with the command that continues it.
 
 **Tall captures (full-page screenshots).** A full-page browser capture (e.g. the
 Awesome Screenshot extension) is one extremely tall image — 1:4 to 1:10 aspect.

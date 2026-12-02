@@ -5821,7 +5821,8 @@ impl OcrModel {
         let (mut run, resumed) = match (plan, &options.run) {
             (DocumentPlan::Windows(window), Some(files)) => {
                 let key = self.resume_key(window, &files.key)?;
-                let (run, resumed) = checkpoint::DocumentRun::open(files, key, options.resume)?;
+                let (run, resumed) =
+                    checkpoint::DocumentRun::open_with_key(files, key, options.resume)?;
                 (Some(run), resumed)
             }
             _ => (None, None),
@@ -6008,18 +6009,17 @@ impl OcrModel {
     ///
     /// # Errors
     /// An invalid decoder-precision setting.
-    fn resume_key(
-        &self,
+    fn resume_key<'model>(
+        &'model self,
         window: usize,
         caller: &checkpoint::ResumeKey,
-    ) -> FocrResult<checkpoint::ResumeKey> {
+    ) -> FocrResult<impl FnOnce() -> checkpoint::ResumeKey + use<'model>> {
         let params = self.document_params(window + 1);
-        Ok(caller
+        let settings = caller
             .clone()
             .with("binary_version", env!("CARGO_PKG_VERSION"))
             .with("target_arch", std::env::consts::ARCH)
             .with("model_id", self.arch().id())
-            .with("artifact_sha256", self.weights.source_sha256())
             .with(
                 "quant_recipe",
                 self.weights.quant_recipe().unwrap_or("none"),
@@ -6035,7 +6035,10 @@ impl OcrModel {
             .with("crop_mode", format!("{:?}", preprocess_mode()))
             .with("retirement", srswa::retire_enabled())
             .with("precision", DocumentPrecision::from_env()?.name())
-            .with("kv_dtype", "f32"))
+            .with("kv_dtype", "f32");
+        // Snapshot the decode settings now. Only page in a mapped model to
+        // hash it if the run actually compares or writes a checkpoint.
+        Ok(move || settings.with("artifact_sha256", self.weights.artifact_sha256()))
     }
 
     /// A document in windows of `window` own pages (U2-D1b): the windowed
@@ -6054,7 +6057,7 @@ impl OcrModel {
         window: usize,
         read: &std::cell::RefCell<Vec<checkpoint::ReadPage>>,
         resumed: Option<checkpoint::Resumed>,
-        mut run: Option<&mut checkpoint::DocumentRun>,
+        mut run: Option<&mut checkpoint::DocumentRun<'_>>,
         on_event: Option<DocumentSink<'_>>,
     ) -> FocrResult<DocumentParse> {
         let opts = window::WindowedOptions {
@@ -10191,6 +10194,43 @@ mod tests {
             )
             .expect("add minimal compatible high-precision tensor");
         builder
+    }
+
+    #[test]
+    fn exact_document_resume_binds_the_loaded_payload_even_with_identical_provenance() {
+        use sha2::{Digest, Sha256};
+
+        let arch = model_arch::arch_by_id("unlimited-ocr-2").expect("registered");
+        let key_for = |value: u8| {
+            let mut builder = crate::quant::focrq::FocrqBuilder::new()
+                .with_model_id(arch.id())
+                .with_license_notice(arch.license_notice())
+                .with_source_sha256([7; 32]);
+            builder
+                .add_tensor(
+                    "test.weight",
+                    crate::quant::focrq::WriteDType::Bf16,
+                    vec![1],
+                    vec![value, 0],
+                )
+                .unwrap();
+            let bytes = builder.build();
+            let expected = format!("{:x}", Sha256::digest(&bytes));
+            let model = OcrModel::assemble(
+                "<resume-test>".into(),
+                SidecarBundle::default(),
+                arch,
+                Weights::from_bytes(bytes).unwrap(),
+                None,
+            );
+            let make_key = model.resume_key(10, &checkpoint::ResumeKey::new()).unwrap();
+            let key = make_key();
+            assert_eq!(key.get("artifact_sha256"), Some(expected.as_str()));
+            key
+        };
+        let first = key_for(1);
+        assert_eq!(first, key_for(1));
+        assert_eq!(first.differences(&key_for(2)), vec!["artifact_sha256"]);
     }
 
     #[test]

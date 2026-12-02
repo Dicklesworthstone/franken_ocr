@@ -841,15 +841,22 @@ pub fn hash_shards(resolved: &Path) -> FocrResult<Vec<ShardDigest>> {
 /// SHA-256 over the concatenation of the shard SHA-256s (D16).
 #[must_use]
 pub fn source_sha256(digests: &[ShardDigest]) -> [u8; 32] {
+    ordered_shard_sha256(digests.iter().map(|digest| digest.sha256))
+}
+
+/// D16 identity shared by disk verification and the resident raw checkpoint.
+pub(super) fn ordered_shard_sha256(
+    mut digests: impl ExactSizeIterator<Item = [u8; 32]>,
+) -> [u8; 32] {
     use sha2::Digest as _;
 
-    debug_assert!(!digests.is_empty(), "a source has at least one shard");
-    if let [single] = digests {
-        return single.sha256;
+    debug_assert_ne!(digests.len(), 0, "a source has at least one shard");
+    if digests.len() == 1 {
+        return digests.next().expect("one shard");
     }
     let mut hasher = sha2::Sha256::new();
     for digest in digests {
-        hasher.update(digest.sha256);
+        hasher.update(digest);
     }
     hasher.finalize().into()
 }

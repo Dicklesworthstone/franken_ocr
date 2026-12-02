@@ -859,10 +859,12 @@ impl Resumed {
 /// ability to resume them, and the run says so
 /// ([`DocumentRun::failure`]).
 #[derive(Debug)]
-pub(super) struct DocumentRun {
+pub(super) struct DocumentRun<'model> {
     journal_path: PathBuf,
     checkpoint_path: PathBuf,
-    key: ResumeKey,
+    // A fresh document that fits a single window never reads or writes a
+    // checkpoint. In that case the weight payload need never be hashed.
+    key: std::cell::LazyCell<ResumeKey, Box<dyn FnOnce() -> ResumeKey + 'model>>,
     command: Option<String>,
     /// `None` until the first window ends, so a document that fits one
     /// window leaves no files.
@@ -870,7 +872,16 @@ pub(super) struct DocumentRun {
     failure: Option<String>,
 }
 
-impl DocumentRun {
+impl<'model> DocumentRun<'model> {
+    #[cfg(test)]
+    fn open(
+        files: &RunFiles,
+        key: ResumeKey,
+        policy: ResumePolicy,
+    ) -> FocrResult<(Self, Option<Resumed>)> {
+        Self::open_with_key(files, move || key, policy)
+    }
+
     /// The run over `files` under the full resume `key`, and what it picks up
     /// from an interrupted run, by `policy`.
     ///
@@ -879,15 +890,15 @@ impl DocumentRun {
     /// interrupted run it cannot continue byte-identically (a differing key,
     /// a damaged or missing checkpoint), naming why and offering a recompute;
     /// or when [`ResumePolicy::Recompute`] finds another document's journal.
-    pub(super) fn open(
+    pub(super) fn open_with_key(
         files: &RunFiles,
-        key: ResumeKey,
+        key: impl FnOnce() -> ResumeKey + 'model,
         policy: ResumePolicy,
     ) -> FocrResult<(Self, Option<Resumed>)> {
         let mut run = Self {
             journal_path: files.journal.clone(),
             checkpoint_path: files.checkpoint.clone(),
-            key,
+            key: std::cell::LazyCell::new(Box::new(key)),
             command: files.command.clone(),
             journal: None,
             failure: None,
@@ -1408,7 +1419,7 @@ mod tests {
             files
         }
 
-        fn refusal(result: FocrResult<(DocumentRun, Option<Resumed>)>) -> String {
+        fn refusal(result: FocrResult<(DocumentRun<'_>, Option<Resumed>)>) -> String {
             match result {
                 Err(FocrError::Usage(why)) => why,
                 other => panic!("not refused: {other:?}"),
@@ -1586,7 +1597,12 @@ mod tests {
             let dir = scratch("fresh");
             let files = files(&dir);
             for policy in [ResumePolicy::IfMatching, ResumePolicy::Recompute] {
-                let (_, resumed) = DocumentRun::open(&files, key(1), policy).unwrap();
+                let (_, resumed) = DocumentRun::open_with_key(
+                    &files,
+                    || panic!("a fresh run must not hash weights before its first checkpoint"),
+                    policy,
+                )
+                .unwrap();
                 assert!(resumed.is_none());
             }
             assert!(!files.journal.exists(), "opening writes nothing");

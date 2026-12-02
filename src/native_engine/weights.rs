@@ -387,6 +387,8 @@ pub struct Weights {
     arch_target: u8,
     /// hex source-sha256 (`""` for safetensors).
     source_sha256: String,
+    /// Identity of the loaded bytes, computed only for resumable documents.
+    artifact_sha256: std::sync::OnceLock<String>,
     /// The `.focrq` license notice (MIT/Baidu; `""` for safetensors).
     license_notice: String,
     /// The resolved model-architecture id (`ModelArch::id`); see
@@ -471,6 +473,8 @@ enum Backing {
         segments: Vec<BlobSegment>,
         /// Total logical length (the sum of the segment lengths).
         len: u64,
+        /// Each piece is an entire safetensors file in index order.
+        sharded_checkpoint: bool,
     },
 }
 
@@ -546,7 +550,7 @@ impl std::fmt::Debug for Backing {
             Backing::Owned(v) => write!(f, "Backing::Owned({} bytes)", v.len()),
             #[cfg(feature = "mmap")]
             Backing::Mapped(m) => write!(f, "Backing::Mapped({} bytes)", m.len()),
-            Backing::Segmented { segments, len } => write!(
+            Backing::Segmented { segments, len, .. } => write!(
                 f,
                 "Backing::Segmented({len} bytes in {} segments)",
                 segments.len()
@@ -909,6 +913,7 @@ impl Default for Weights {
             directory: BTreeMap::new(),
             arch_target: 0,
             source_sha256: String::new(),
+            artifact_sha256: Default::default(),
             license_notice: String::new(),
             model_id: model_arch::UNLIMITED_OCR_V1_ID,
             is_focrq: false,
@@ -1021,6 +1026,7 @@ impl Weights {
         let bytes = std::sync::Arc::new(Backing::Segmented {
             segments,
             len: start,
+            sharded_checkpoint: true,
         });
         validate_segment_containment(&bytes, 0, &merged.records)?;
         Self::from_safetensors_header(bytes, 0, merged, Int64Policy::Identified)
@@ -1118,6 +1124,7 @@ impl Weights {
         Self::from_backing(Backing::Segmented {
             segments: built,
             len: expected_start,
+            sharded_checkpoint: false,
         })
     }
 
@@ -1212,6 +1219,7 @@ impl Weights {
             directory: header.tensors,
             arch_target,
             source_sha256,
+            artifact_sha256: Default::default(),
             license_notice: header.license_notice,
             model_id,
             is_focrq: true,
@@ -1279,6 +1287,7 @@ impl Weights {
             directory: header.records,
             arch_target: 0,
             source_sha256: String::new(),
+            artifact_sha256: Default::default(),
             license_notice: String::new(),
             model_id: identified.map_or("", |arch| arch.id()),
             is_focrq: false,
@@ -1362,6 +1371,35 @@ impl Weights {
     #[must_use]
     pub fn source_sha256(&self) -> &str {
         &self.source_sha256
+    }
+
+    /// SHA-256 of the loaded artifact. Independent raw shards use the D16
+    /// ordered-shard identity. Segments of one artifact hash as one byte stream.
+    pub(super) fn artifact_sha256(&self) -> &str {
+        use sha2::{Digest, Sha256};
+
+        self.artifact_sha256.get_or_init(|| {
+            let digest = match &*self.bytes {
+                Backing::Segmented {
+                    segments,
+                    sharded_checkpoint: true,
+                    ..
+                } => super::shards::ordered_shard_sha256(
+                    segments
+                        .iter()
+                        .map(|segment| Sha256::digest(&*segment.bytes).into()),
+                ),
+                Backing::Segmented { segments, .. } => {
+                    let mut hash = Sha256::new();
+                    for segment in segments {
+                        hash.update(&*segment.bytes);
+                    }
+                    hash.finalize().into()
+                }
+                backing => Sha256::digest(backing.segment_bytes(0)).into(),
+            };
+            hex_encode(&digest)
+        })
     }
 
     /// The quant-recipe id this artifact's `packing_manifest` declares, if any
@@ -2224,6 +2262,7 @@ mod tests {
             directory: BTreeMap::from([("x".to_owned(), record)]),
             arch_target: 0,
             source_sha256: String::new(),
+            artifact_sha256: Default::default(),
             license_notice: String::new(),
             model_id: model_arch::UNLIMITED_OCR_V1_ID,
             is_focrq: true,
@@ -2528,6 +2567,8 @@ mod tests {
         assert!(cuts.len() >= 3, "fixture must offer several tensor edges");
         let segmented =
             Weights::from_segments(split_at(&blob, &cuts)).expect("segmented blob loads");
+
+        assert_eq!(segmented.artifact_sha256(), whole.artifact_sha256());
 
         let names: Vec<String> = whole.names().map(str::to_owned).collect();
         assert_eq!(
@@ -3343,7 +3384,20 @@ mod tests {
 
         let _rules = test_rules::supply(&POSITION_IDS_RULE);
         let sharded = Weights::from_shard_bytes(&index, shards.clone()).expect("sharded load");
+        use sha2::{Digest, Sha256};
+        let raw_sha = format!("{:x}", Sha256::digest(&plain));
         let single = Weights::from_bytes(plain).expect("plain-file load");
+        assert!(single.artifact_sha256.get().is_none());
+        assert!(sharded.artifact_sha256.get().is_none());
+        assert_eq!(single.artifact_sha256(), raw_sha);
+        let mut combined = Sha256::new();
+        for shard in &shards {
+            combined.update(Sha256::digest(shard));
+        }
+        assert_eq!(
+            sharded.artifact_sha256(),
+            format!("{:x}", combined.finalize())
+        );
         assert_eq!(
             sharded.names().collect::<Vec<_>>(),
             ["dec.w", "enc.b", "enc.w"],
