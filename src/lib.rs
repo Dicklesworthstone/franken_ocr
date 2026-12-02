@@ -1195,18 +1195,21 @@ mod tests {
         );
     }
 
-    /// Serializes the tests that read a checkpoint against the one that raises
-    /// the process-global shutdown flag.
-    fn shutdown_flag_test() -> MutexGuard<'static, ()> {
-        static FLAG: Mutex<()> = Mutex::new(());
-        FLAG.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// bd-223.2: the checkpoint aborts a decode-style loop with Cancelled
     /// (exit 6) — the flag is observed INSIDE the spawn_blocking closure.
     #[test]
     fn cancellation_token_into_closure_aborts() {
-        let _shutdown = shutdown_flag_test();
+        // A process-global stop must not interrupt unrelated parallel decodes.
+        const CHILD: &str = "FOCR_TEST_BATCH_SHUTDOWN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "tests::cancellation_token_into_closure_aborts"])
+                .env(CHILD, "1")
+                .status()
+                .expect("run isolated cancellation test");
+            assert!(status.success(), "isolated cancellation test: {status}");
+            return;
+        }
         reset_shutdown();
         let engine = OcrEngine::new().expect("engine builds");
         let out = engine.run_blocking_stage_with_budget(
@@ -1532,7 +1535,6 @@ mod tests {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-        let _shutdown = shutdown_flag_test();
         let engine = OcrEngine::new().expect("runtime builds");
         let ended = Arc::new(AtomicBool::new(false));
         let witness = Ended(Arc::clone(&ended));

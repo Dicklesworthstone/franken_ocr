@@ -5228,6 +5228,7 @@ impl OcrModel {
     /// error from [`preprocess::preprocess_image`].
     pub fn forward(&self, image_path: &Path) -> FocrResult<(String, u32, u32)> {
         let _admission = forward_admission().acquire();
+        crate::cancel_checkpoint()?;
         match forward_route(self.arch())? {
             ForwardRoute::GotOcr2 => {
                 return self.forward_got(&preprocess::decode_path(image_path)?);
@@ -6984,26 +6985,34 @@ impl OcrModel {
             return self.recognize_batch_dense(image_paths);
         }
         if !spine {
-            // Each image's report and chart verdict are taken after its
-            // decode, so one image's runaway, short document or unverified
-            // chart is its own (bd-iv8d, bd-v37k).
-            let mut reports = Vec::with_capacity(image_paths.len());
-            let mut charts = Vec::with_capacity(image_paths.len());
-            let results: Vec<FocrResult<String>> = image_paths
-                .iter()
-                .map(|p| {
-                    let result = self.recognize(p);
-                    reports.push(self.take_last_decode());
-                    charts.push(self.take_chart_meta());
-                    result
-                })
-                .collect();
-            self.set_batch_decodes(reports);
-            self.set_batch_charts(charts);
-            return Ok(results);
+            return Ok(self.recognize_sequential_batch(image_paths, |p| self.recognize(p)));
         }
         let _admission = forward_admission().acquire();
         self.recognize_batch_spine(image_paths)
+    }
+
+    fn recognize_sequential_batch(
+        &self,
+        image_paths: &[&Path],
+        mut recognize: impl FnMut(&Path) -> FocrResult<String>,
+    ) -> Vec<FocrResult<String>> {
+        let mut results = Vec::with_capacity(image_paths.len());
+        let mut reports = vec![None; image_paths.len()];
+        let mut charts = vec![None; image_paths.len()];
+        for (i, &path) in image_paths.iter().enumerate() {
+            if let Err(stop) = crate::cancel_checkpoint() {
+                // The caller still has one row per input. Only the pages
+                // that ran may carry a decode report or chart verdict.
+                results.extend(stop.batch_rows(image_paths.len() - i));
+                break;
+            }
+            results.push(recognize(path));
+            reports[i] = self.take_last_decode();
+            charts[i] = self.take_chart_meta();
+        }
+        self.set_batch_decodes(reports);
+        self.set_batch_charts(charts);
+        results
     }
 
     /// The DENSE continuous-batch body (A7.5): decode every page's image +
@@ -11650,6 +11659,65 @@ mod tests {
         assert_eq!(model.take_chart_meta(), None);
         assert!(model.take_batch_decodes().is_empty());
         assert!(model.take_batch_charts().is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn sequential_batch_preserves_finished_rows_and_skips_unstarted_inputs() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<sequential-stop-test>"),
+            SidecarBundle::default(),
+            model_arch::default_arch(),
+            Weights::default(),
+            None,
+        );
+        let stage = std::sync::Arc::new(crate::StageStop::default());
+        let _running = crate::RunningStage::enter(stage.clone());
+        let paths = ["bad", "completed", "interrupted", "missing", "also-missing"].map(Path::new);
+        let mut started = Vec::new();
+        let rows = model.recognize_sequential_batch(&paths, |path| {
+            started.push(path.to_owned());
+            if path == paths[0] {
+                return Err(FocrError::InputDecode("bad image".into()));
+            }
+            if path == paths[2] {
+                *model.last_decode.lock().unwrap() = Some(DecodeReport::v1_decode(
+                    vec![42],
+                    &model.decode_params,
+                    false,
+                ));
+                *model.chart_meta.lock().unwrap() = Some(ChartPageMeta {
+                    pred_locs: Vec::new(),
+                    reliable_distance: None,
+                    reliable: Some(true),
+                });
+                stage.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok("text before the stop".into());
+            }
+            assert_eq!(path, paths[1], "opened an input after the stage stopped");
+            Ok("complete".into())
+        });
+        assert_eq!(started.len(), 3);
+        assert_eq!(rows.len(), paths.len());
+        assert!(matches!(&rows[0], Err(FocrError::InputDecode(_))));
+        assert_eq!(rows[1].as_ref().unwrap(), "complete");
+        assert_eq!(rows[2].as_ref().unwrap(), "text before the stop");
+        assert!(
+            rows[3..]
+                .iter()
+                .all(|r| matches!(r, Err(FocrError::Timeout(_))))
+        );
+        let reports = model.take_batch_decodes();
+        let charts = model.take_batch_charts();
+        let occupied = [false, false, true, false, false];
+        assert_eq!(
+            reports.iter().map(Option::is_some).collect::<Vec<_>>(),
+            occupied
+        );
+        assert_eq!(
+            charts.iter().map(Option::is_some).collect::<Vec<_>>(),
+            occupied
+        );
     }
 
     #[cfg(feature = "native")]
