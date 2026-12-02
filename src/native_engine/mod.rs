@@ -6850,6 +6850,16 @@ impl OcrModel {
     /// batch both are `None`.
     #[must_use]
     pub fn recognize_batch(&self, image_paths: &[&Path]) -> Vec<FocrResult<String>> {
+        self.try_recognize_batch(image_paths)
+            .unwrap_or_else(|err| err.batch_rows(image_paths.len()))
+    }
+
+    /// Keep shared setup and execution failures on the outer result for the
+    /// engine. A bad input still has its own slot among the successful pages.
+    pub(crate) fn try_recognize_batch(
+        &self,
+        image_paths: &[&Path],
+    ) -> FocrResult<Vec<FocrResult<String>>> {
         // The spine reproduces the int8 R-SWA cached decode (`generate_cached_i8`),
         // which `generate` selects only when int8 is requested AND neither the
         // stateless O(n^2) oracle nor the all-f32 cache is asked for. Engage the
@@ -6872,6 +6882,10 @@ impl OcrModel {
         self.set_batch_charts(vec![None; image_paths.len()]);
         let _ = self.take_last_decode();
         let _ = self.take_chart_meta();
+        if image_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::cancel_checkpoint()?;
         // A7.5 (bd-3jo6.1.7.5): the DENSE continuous-batch spine. GOT decode is
         // int8 by construction (the QInt8 panels), so it needs only the master
         // spine switch; the per-page id-stream is byte-identical to the
@@ -6881,16 +6895,7 @@ impl OcrModel {
             && matches!(self.arch().id(), "got-ocr2" | "smolvlm2" | "onechart")
         {
             let _admission = forward_admission().acquire();
-            match self.recognize_batch_dense(image_paths) {
-                Ok(results) => return results,
-                Err(err) => {
-                    let msg = err.to_string();
-                    return image_paths
-                        .iter()
-                        .map(|_| Err(FocrError::Other(anyhow::anyhow!("{msg}"))))
-                        .collect();
-                }
-            }
+            return self.recognize_batch_dense(image_paths);
         }
         if !spine {
             // Each image's report and chart verdict are taken after its
@@ -6909,23 +6914,10 @@ impl OcrModel {
                 .collect();
             self.set_batch_decodes(reports);
             self.set_batch_charts(charts);
-            return results;
+            return Ok(results);
         }
         let _admission = forward_admission().acquire();
-        match self.recognize_batch_spine(image_paths) {
-            Ok(results) => results,
-            Err(err) => {
-                // A batch-level failure (e.g. the int8 weight cache or embed table
-                // could not be built) is the SAME error the sequential loop would
-                // hit on every page; report it per image so the CLI's exit
-                // semantics (and per-image JSON shape) match the sequential path.
-                let msg = err.to_string();
-                image_paths
-                    .iter()
-                    .map(|_| Err(FocrError::Other(anyhow::anyhow!("{msg}"))))
-                    .collect()
-            }
-        }
+        self.recognize_batch_spine(image_paths)
     }
 
     /// The DENSE continuous-batch body (A7.5): decode every page's image +
@@ -7059,6 +7051,7 @@ impl OcrModel {
         let (mode, profile) = (preprocess_mode(), preprocess_profile(self.arch()));
         let mut pres: Vec<Option<Preprocessed>> = (0..n).map(|_| None).collect();
         for (gi, &path) in image_paths.iter().enumerate() {
+            crate::cancel_checkpoint()?;
             match preprocess::preprocess_image(path, mode, profile) {
                 Ok(p) => pres[gi] = Some(p),
                 Err(e) => out[gi] = Some(Err(e)),
@@ -7102,6 +7095,7 @@ impl OcrModel {
             }
             if !batched_ok {
                 for &gi in &admitted {
+                    crate::cancel_checkpoint()?;
                     let pre = pres[gi].as_ref().expect("admitted page has a preprocess");
                     match self.vision_tower(pre) {
                         Ok(f) => feats[gi] = Some(f),
@@ -7117,6 +7111,7 @@ impl OcrModel {
         // (global page index, image_w, image_h) in scheduler-submission order.
         let mut scheduled: Vec<(usize, u32, u32)> = Vec::new();
         for gi in 0..n {
+            crate::cancel_checkpoint()?;
             let (Some(pre), Some(vf)) = (pres[gi].take(), feats[gi].take()) else {
                 continue;
             };
@@ -11532,6 +11527,29 @@ mod tests {
         assert_eq!(model.take_chart_meta(), None);
         assert!(model.take_batch_decodes().is_empty());
         assert!(model.take_batch_charts().is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn batch_interruption_keeps_its_exit_code_at_both_api_levels() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<batch-stop-test>"),
+            SidecarBundle::default(),
+            model_arch::default_arch(),
+            Weights::default(),
+            None,
+        );
+        let stage = std::sync::Arc::new(crate::StageStop::default());
+        stage.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _running = crate::RunningStage::enter(stage);
+        let files = [Path::new("a.png"), Path::new("b.png")];
+        let err = model.try_recognize_batch(&files).expect_err("budget ended");
+        assert!(matches!(err, FocrError::Timeout(_)), "{err}");
+        let rows = model.recognize_batch(&files);
+        assert_eq!(rows.len(), files.len());
+        for row in rows {
+            assert_eq!(row.unwrap_err().exit_code(), crate::error::EXIT_TIMEOUT);
+        }
     }
 
     /// bd-1jx0: the decoder variables pick one decoder each. Stateless

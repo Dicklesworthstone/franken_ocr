@@ -326,6 +326,7 @@ pub fn recognize_batch(
     // (bd-av64.10): batches AND sequential pages share one hydration.
     let mut embeds_list: Vec<Mat> = Vec::with_capacity(imgs.len());
     for (k, img) in imgs.iter().enumerate() {
+        crate::cancel_checkpoint()?;
         let region = regions.get(k).map_or("", String::as_str);
         let prompt_ids = ocr_prompt_ids(tk, format, region)?;
         let image = preprocess::got_view_tensor(img);

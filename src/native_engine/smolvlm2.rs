@@ -303,6 +303,7 @@ pub fn recognize_batch(
     let mut embeds_list: Vec<Mat> = Vec::with_capacity(imgs.len());
     let mut caps: Vec<usize> = Vec::with_capacity(imgs.len());
     for img in imgs {
+        crate::cancel_checkpoint()?;
         let pre = preprocess::preprocess_smolvlm2(img)?;
         let vision = vision_rows(weights, statics, &pre.frames, pre.n_frames)?;
         let prompt_ids = describe_prompt_ids(tk, pre.rows, pre.cols, question)?;

@@ -169,6 +169,28 @@ pub enum FocrError {
 }
 
 impl FocrError {
+    /// The low-level model API returns one row per input, even when all of
+    /// them share one setup failure. Retain its typed recovery/exit contract.
+    pub(crate) fn batch_rows<T>(self, count: usize) -> Vec<FocrResult<T>> {
+        let shared = std::sync::Arc::new(self);
+        (0..count)
+            .map(|_| {
+                Err(match shared.as_ref() {
+                    Self::Usage(s) => Self::Usage(s.clone()),
+                    Self::ModelNotFound(s) => Self::ModelNotFound(s.clone()),
+                    Self::InputDecode(s) => Self::InputDecode(s.clone()),
+                    Self::Timeout(s) => Self::Timeout(s.clone()),
+                    Self::Partial(p) => Self::Partial(p.clone()),
+                    Self::Cancelled => Self::Cancelled,
+                    Self::FormatMismatch(s) => Self::FormatMismatch(s.clone()),
+                    Self::LowYield(s) => Self::LowYield(s.clone()),
+                    Self::NotImplemented(s) => Self::NotImplemented(s.clone()),
+                    Self::Other(_) => Self::Other(anyhow::Error::new(shared.clone())),
+                })
+            })
+            .collect()
+    }
+
     /// Stable process exit code (plan §7.4). Keep in sync with the `robot
     /// run_error` payload. `0` is reserved for success.
     #[must_use]

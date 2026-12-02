@@ -1790,6 +1790,7 @@ fn generate_greedy_batched_with(
     let mut stream_caches: Vec<Vec<Qwen2KvCache>> = Vec::with_capacity(inputs_embeds.len());
     let mut pages: Vec<batch_scheduler::PageStream> = Vec::with_capacity(inputs_embeds.len());
     for (i, embeds) in inputs_embeds.iter().enumerate() {
+        crate::cancel_checkpoint()?;
         let mut caches: Vec<Qwen2KvCache> = (0..cfg.num_hidden_layers)
             .map(|_| Qwen2KvCache::new(cfg.kv_dim(), embeds.rows + caps[i]))
             .collect();

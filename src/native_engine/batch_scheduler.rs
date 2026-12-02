@@ -361,6 +361,9 @@ impl BatchScheduler {
         Self::admit(&mut active, &mut pending, self.batch_size);
 
         while !active.is_empty() {
+            // The stage deadline belongs to this driver thread. Poll between
+            // forwards, before any active slot can emit another token.
+            crate::cancel_checkpoint()?;
             self.max_active.fetch_max(active.len(), Ordering::SeqCst);
 
             // Build the read-only slot views for THIS single forward.
@@ -627,6 +630,34 @@ mod tests {
         assert_eq!(out[0], vec![0, 1, 2]);
         assert_eq!(out[1], vec![0]);
         assert_eq!(out[2], vec![0, 1, 2, 3, 4]);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_stage_stopped_during_decode_runs_no_more_batch_steps() {
+        struct StopAfterStep {
+            stage: std::sync::Arc<crate::StageStop>,
+            step: MockStep,
+        }
+        impl BatchStep for StopAfterStep {
+            fn step(&mut self, slots: &[StreamSlot<'_>]) -> FocrResult<Vec<StreamOut>> {
+                let rows = self.step.step(slots)?;
+                self.stage.stop.store(true, Ordering::Relaxed);
+                Ok(rows)
+            }
+        }
+        let stage = std::sync::Arc::new(crate::StageStop::default());
+        let _running = crate::RunningStage::enter(stage.clone());
+        let mut step = StopAfterStep {
+            stage,
+            step: MockStep::new(),
+        };
+        let mut sched = BatchScheduler::new(2, 100);
+        let err = sched
+            .run(vec![stream(0, 1), stream(1, 10), stream(2, 2)], &mut step)
+            .expect_err("the stage stopped during the first forward");
+        assert!(matches!(err, crate::FocrError::Timeout(_)), "{err}");
+        assert_eq!(step.step.batch_sizes, [2]);
     }
 
     #[test]

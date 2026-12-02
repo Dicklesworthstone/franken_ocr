@@ -955,7 +955,7 @@ impl OcrEngine {
         let budget = Self::forward_budget(&model, owned.len());
         self.run_blocking_stage_with_budget("forward-batch", budget, move || {
             let refs: Vec<&Path> = owned.iter().map(std::path::PathBuf::as_path).collect();
-            Ok(model.recognize_batch(&refs))
+            model.try_recognize_batch(&refs)
         })
     }
 

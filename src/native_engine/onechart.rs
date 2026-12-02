@@ -472,6 +472,7 @@ pub fn recognize_batch(
     let mut embeds_list: Vec<Mat> = Vec::with_capacity(imgs.len());
     let mut caps: Vec<usize> = Vec::with_capacity(imgs.len());
     for img in imgs {
+        crate::cancel_checkpoint()?;
         let image = crate::preprocess::onechart_view_tensor(img);
         let vision = vision_features(weights, statics, &image)?;
         let embeds = build_inputs_embeds(statics, &vision, &prompt_ids)?;
