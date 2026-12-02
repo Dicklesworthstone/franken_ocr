@@ -511,8 +511,14 @@ pub(crate) fn decode_path(path: &Path) -> FocrResult<DynamicImage> {
         .map_err(|e| FocrError::InputDecode(format!("decode {}: {e}", path.display())))
 }
 
-/// Decode raw image bytes into an EXIF-transposed [`DynamicImage`] ([SPEC-020]).
-fn decode_bytes(bytes: &[u8]) -> FocrResult<DynamicImage> {
+/// Decode a single encoded image and apply its EXIF orientation. Recognition,
+/// layout coordinates, and figure crops can all use the returned raster.
+/// The enabled image codecs determine which formats can be read.
+///
+/// # Errors
+/// Returns [`FocrError::InputDecode`] for an unknown or unsupported format,
+/// invalid image data, or a raster exceeding the decoder's resource limits.
+pub fn decode_bytes(bytes: &[u8]) -> FocrResult<DynamicImage> {
     let reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| FocrError::InputDecode(format!("sniff bytes: {e}")))?;
@@ -2084,6 +2090,50 @@ mod tests {
         let upright = decode_bytes(&tagged).expect("tagged PNG decodes").to_rgb8();
         assert_eq!(upright.dimensions(), (2, 3));
         assert_eq!(upright, image::imageops::rotate90(&stored));
+    }
+
+    #[test]
+    fn camera_jpeg_decodes_in_display_coordinates_for_every_exif_orientation() {
+        use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+
+        let stored = RgbImage::from_fn(3, 2, |x, y| Rgb([(80 * x + 30 * y) as u8; 3]));
+        let encode = |orientation: Option<u8>| {
+            let mut bytes = Vec::new();
+            let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 100);
+            if let Some(tag) = orientation {
+                // Big-endian TIFF with one SHORT Orientation (0x0112) entry.
+                encoder
+                    .set_exif_metadata(vec![
+                        b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, tag, 0,
+                        0, 0, 0, 0, 0,
+                    ])
+                    .unwrap();
+            }
+            encoder.encode_image(&stored).unwrap();
+            bytes
+        };
+        // JPEG is lossy. Compare to its decoded samples before orientation.
+        let untagged = encode(None);
+        let plain = decode_bytes(&untagged).unwrap().to_rgb8();
+        assert_eq!(plain, image::load_from_memory(&untagged).unwrap().to_rgb8());
+        let source: Vec<_> = plain.pixels().copied().collect();
+        let orders = [
+            [0, 1, 2, 3, 4, 5],
+            [2, 1, 0, 5, 4, 3],
+            [5, 4, 3, 2, 1, 0],
+            [3, 4, 5, 0, 1, 2],
+            [0, 3, 1, 4, 2, 5],
+            [3, 0, 4, 1, 5, 2],
+            [5, 2, 4, 1, 3, 0],
+            [2, 5, 1, 4, 0, 3],
+        ];
+        for (index, order) in orders.iter().enumerate() {
+            let tag = index as u8 + 1;
+            let actual = decode_bytes(&encode(Some(tag))).unwrap().to_rgb8();
+            assert_eq!(actual.dimensions(), if tag <= 4 { (3, 2) } else { (2, 3) });
+            let pixels: Vec<_> = actual.pixels().copied().collect();
+            assert_eq!(pixels, order.map(|i| source[i]), "orientation {tag}");
+        }
     }
 
     #[test]

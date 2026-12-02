@@ -551,8 +551,7 @@ fn recognition_envelope_json(
 /// Build the same JSON envelope `focr-wasm`'s `recognize_json` returns, with
 /// additive iOS metadata for the CLI's tall-capture and low-yield behavior.
 fn recognize_envelope(engine: &FocrEngine, image_bytes: &[u8]) -> FocrResult<String> {
-    let img = image::load_from_memory(image_bytes)
-        .map_err(|e| FocrError::InputDecode(format!("could not decode image: {e}")))?;
+    let img = franken_ocr::preprocess::decode_bytes(image_bytes)?;
     let (width, height) = (img.width(), img.height());
     let (doc, tall_strip_count) = recognize_single_image(engine, img)?;
     Ok(recognition_envelope_json(
@@ -577,8 +576,7 @@ fn recognize_figure_result(
     engine: &FocrEngine,
     image_bytes: &[u8],
 ) -> FocrResult<FocrFigureResult> {
-    let image = image::load_from_memory(image_bytes)
-        .map_err(|error| FocrError::InputDecode(format!("could not decode image: {error}")))?;
+    let image = franken_ocr::preprocess::decode_bytes(image_bytes)?;
     let (width, height) = (image.width(), image.height());
     let (document, figures, tall_strip_count) = recognize_single_image_with_figures(engine, image)?;
     let mut metadata = Vec::with_capacity(figures.len());

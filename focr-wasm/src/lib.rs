@@ -583,8 +583,8 @@ impl WasmEngine {
     /// Recognize one encoded image (PNG/JPEG bytes) and return the model's
     /// primary text output: markdown for the OCR models, MusicXML for TrOMR.
     pub fn recognize(&self, image_bytes: &[u8]) -> Result<String, JsValue> {
-        let img =
-            image::load_from_memory(image_bytes).map_err(|e| js_err("engine.decode_image", e))?;
+        let img = franken_ocr::preprocess::decode_bytes(image_bytes)
+            .map_err(|e| js_err("engine.decode_image", e))?;
         self.model
             .recognize_dynamic(img)
             .map_err(|e| js_err("engine.recognize", e))
@@ -596,8 +596,8 @@ impl WasmEngine {
     /// metadata (recognized bboxes, per-staff skips with reasons, annotate-only
     /// warnings) when the run produced any.
     pub fn recognize_json(&self, image_bytes: &[u8]) -> Result<String, JsValue> {
-        let img =
-            image::load_from_memory(image_bytes).map_err(|e| js_err("engine.decode_image", e))?;
+        let img = franken_ocr::preprocess::decode_bytes(image_bytes)
+            .map_err(|e| js_err("engine.decode_image", e))?;
         let doc = self
             .model
             .recognize_dynamic_with_layout(img)
