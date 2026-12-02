@@ -66,6 +66,8 @@ let engineReady = false;
 let busy = false;
 let currentImage = null; // {bytes: ArrayBuffer, url: objectURL, name}
 let lastResult = null;
+let input = null; // identity of the latest accepted input, including while it opens
+let previewRequest = 0;
 
 function setStatus(text, cls = "") {
   const el = $("status");
@@ -340,23 +342,19 @@ $("clear-cache").addEventListener("click", async () => {
 });
 
 // ── image input: picker, drag-drop, paste, sample, PDF ─────────────────────
-// A PDF keeps its bytes here; pages rasterize on demand in the worker through
+// A PDF keeps its bytes in the worker, where pages rasterize on demand through
 // the same pure-Rust renderer the CLI uses, and the resulting PNG feeds the
 // ordinary recognize path unchanged.
-let currentPdf = null; // {bytes: ArrayBuffer, name, pages}
+let currentPdf = null; // {name, pages}
 
-async function acceptPdf(file) {
-  const bytes = await file.arrayBuffer();
+async function acceptPdf(file, selection) {
   try {
+    const bytes = await file.arrayBuffer();
+    if (input !== selection) return;
     // The worker keeps the bytes for the whole document; nothing re-sends them
     // per page.
-    // ONE copy, both named in the payload and listed for transfer. Passing two
-    // separate `slice(0)` calls would put a buffer in the transfer list that is
-    // not in the message: the payload would be structured-CLONED (a full copy of
-    // the document) and the transferred buffer discarded — the exact copy this
-    // is meant to avoid.
-    const owned = bytes.slice(0);
-    const { info } = await call("pdf-open", { bytes: owned }, [owned]);
+    const { info } = await call("pdf-open", { bytes }, [bytes]);
+    if (input !== selection) return;
     currentPdf = { name: file.name, pages: info.pages };
     $("pdf-count").textContent = String(info.pages);
     $("pdf-page").max = String(info.pages);
@@ -364,9 +362,14 @@ async function acceptPdf(file) {
     $("pdf-bar").hidden = false;
     // Render the first page BEFORE the summary, so the summary is what the
     // reader is left looking at rather than a transient "rendering…" line.
-    await loadPdfPage(1);
-    setStatus(`PDF opened: ${info.pages} page(s). Recognize reads the whole document.`, "ok");
+    const shown = await loadPdfPage(1);
+    if (input !== selection) return;
+    if (shown) {
+      setStatus(`PDF opened: ${info.pages} page(s). Recognize reads the whole document.`, "ok");
+    }
+    refreshRunButton();
   } catch (err) {
+    if (input !== selection) return;
     currentPdf = null;
     $("pdf-bar").hidden = true;
     setStatus(`PDF failed to open: ${err.message}`, "err");
@@ -374,15 +377,20 @@ async function acceptPdf(file) {
 }
 
 async function loadPdfPage(pageNo) {
-  if (!currentPdf) return;
+  if (!currentPdf || busy) return false;
+  const pdf = currentPdf;
+  const request = ++previewRequest;
+  const current = () => request === previewRequest && pdf === currentPdf && !busy;
   setStatus(`Rendering PDF page ${pageNo}…`);
   try {
     const { png } = await call("pdf-render-page", { page: pageNo });
     const blob = new Blob([png], { type: "image/png" });
+    const bytes = await blob.arrayBuffer();
+    if (!current()) return false;
     if (currentImage?.url) URL.revokeObjectURL(currentImage.url);
-    const stem = currentPdf.name.replace(/\.pdf$/i, "");
+    const stem = pdf.name.replace(/\.pdf$/i, "");
     currentImage = {
-      bytes: await blob.arrayBuffer(),
+      bytes,
       url: URL.createObjectURL(blob),
       name: `${stem}_p${pageNo}.png`,
     };
@@ -393,7 +401,9 @@ async function loadPdfPage(pageNo) {
   } catch (err) {
     // JPXDecode/JBIG2/vector pages come back with the engine's precise
     // error string; show it verbatim rather than a vague failure.
-    setStatus(`Page ${pageNo}: ${err.message}`, "warn");
+    if (current()) {
+      setStatus(`Page ${pageNo}: ${err.message}. Recognize can still read other pages.`, "warn");
+    }
     return false;
   }
 }
@@ -487,8 +497,10 @@ function paintLedger() {
     what.className = "ledger-what";
     if (row.state === "done") {
       what.textContent = `${row.chars.toLocaleString()} characters · ${(row.ms / 1000).toFixed(1)}s`;
-    } else if (row.state === "skipped") {
-      what.textContent = `skipped: ${row.reason}`;
+    } else if (row.state === "skipped" || row.state === "failed") {
+      what.textContent = `${row.state}: ${row.reason}`;
+    } else if (row.state === "cancelled") {
+      what.textContent = "cancelled";
     } else if (row.state === "running") {
       what.textContent = "reading…";
     } else {
@@ -504,12 +516,11 @@ function paintLedger() {
 /// Markdown pages concatenate into one valid document; MusicXML pages do not
 /// (each is a complete XML document), so that lane gets plain-text separators
 /// and the download is named `.txt` rather than pretending to be a score file.
-function ledgerDocument() {
-  const music = isMusic(modelId);
+function ledgerDocument(music) {
   return pageLedger
-    .filter((r) => r.state === "done" || r.state === "skipped")
+    .filter((r) => ["done", "skipped", "failed"].includes(r.state))
     .map((r) => {
-      const label = r.state === "done" ? `page ${r.page}` : `page ${r.page} skipped: ${r.reason}`;
+      const label = r.state === "done" ? `page ${r.page}` : `page ${r.page} ${r.state}: ${r.reason}`;
       const header = music ? `===== ${label} =====` : `<!-- ${label} -->`;
       return r.state === "done" ? `${header}\n\n${r.output}` : header;
     })
@@ -522,33 +533,47 @@ $("pdf-load").addEventListener("click", () => {
   loadPdfPage(n);
 });
 
-function acceptFile(file) {
+function clearResult() {
+  lastResult = null;
+  $("result-wrap").hidden = true;
+}
+
+async function acceptFile(file) {
   if (!file) return;
-  const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
-  if (isPdf) {
-    acceptPdf(file);
+  if (busy) {
+    setStatus("Finish or cancel the current recognition before opening another file.", "warn");
     return;
   }
-  if (!/^image\/(png|jpe?g)$/.test(file.type)) {
+  const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+  if (!isPdf && !/^image\/(png|jpe?g)$/.test(file.type)) {
     setStatus("PNG, JPEG, or PDF only.", "warn");
     return;
   }
-  if (currentPdf) {
-    // Release the document the worker is holding. Without this, switching from
-    // a 50 MB scan to a small PNG leaves the whole PDF resident in the worker
-    // for the rest of the session.
-    currentPdf = null;
-    call("pdf-close").catch(() => {});
-  }
-  pageLedger = [];
-  paintLedger();
+  if (input?.isPdf) call("pdf-close").catch(() => {});
+  const selection = { isPdf };
+  input = selection;
+  currentPdf = null;
+  if (currentImage?.url) URL.revokeObjectURL(currentImage.url);
+  currentImage = null;
+  $("preview").removeAttribute("src");
+  $("preview").hidden = true;
+  $("overlay").hidden = true;
+  $("drop-hint").hidden = false;
   $("pdf-bar").hidden = true;
-  file.arrayBuffer().then((bytes) => {
-    if (currentImage?.url) URL.revokeObjectURL(currentImage.url);
+  $("pdf-range").value = "";
+  clearResult();
+  resetLedger([]);
+  refreshRunButton();
+  if (isPdf) return acceptPdf(file, selection);
+  try {
+    const bytes = await file.arrayBuffer();
+    if (input !== selection) return;
     currentImage = { bytes, url: URL.createObjectURL(file), name: file.name };
     showPreview();
     refreshRunButton();
-  });
+  } catch (err) {
+    if (input === selection) setStatus(`Image failed to open: ${err.message}`, "err");
+  }
 }
 
 $("file-input").addEventListener("change", (e) => acceptFile(e.target.files[0]));
@@ -584,13 +609,15 @@ function showPreview() {
 }
 
 function refreshRunButton() {
-  $("run").disabled = !(engineReady && currentImage && !busy);
+  $("run").disabled = !(engineReady && (currentPdf || currentImage) && !busy);
 }
 
 // ── recognition ─────────────────────────────────────────────────────────────
 $("run").addEventListener("click", async () => {
   if (busy) return;
   busy = true;
+  ++previewRequest;
+  $("model-select").disabled = true;
   cancelled = false;
   refreshRunButton();
   $("cancel").hidden = false;
@@ -606,6 +633,7 @@ $("run").addEventListener("click", async () => {
     setStatus(`Recognition failed: ${err.message}`, "err");
   } finally {
     busy = false;
+    $("model-select").disabled = false;
     hideRecognizeProgress();
     $("cancel").hidden = true;
     refreshRunButton();
@@ -613,6 +641,7 @@ $("run").addEventListener("click", async () => {
 });
 
 async function runSinglePage() {
+  clearResult();
   setStatus("Recognizing… (all compute stays in this tab)");
   pageLedger = [];
   paintLedger();
@@ -620,8 +649,8 @@ async function runSinglePage() {
   // Only SmolVLM2 reads a question; the worker ignores it for the other lanes.
   const question = modelId === "smolvlm2" ? $("question").value.trim() : "";
   const { result, ms } = await call("recognize", { bytes, question }, [bytes]);
-  lastResult = result;
-  renderResult(result, ms);
+  lastResult = { ...result, inputName: currentImage.name };
+  renderResult(lastResult, ms);
   setStatus(`Done in ${(ms / 1000).toFixed(1)}s on this device.`, "ok");
 }
 
@@ -644,6 +673,7 @@ async function runDocument() {
     setStatus("That page selection matched no pages.", "warn");
     return;
   }
+  clearResult();
   resetLedger(pages);
   documentTotal = pages.length;
   documentDone = 0;
@@ -651,6 +681,8 @@ async function runDocument() {
   const started = performance.now();
   const question = modelId === "smolvlm2" ? $("question").value.trim() : "";
 
+  let lastPageResult = null;
+  let failure = null;
   for (let i = 0; i < pages.length; i++) {
     if (cancelled) break;
     const page = pages[i];
@@ -697,11 +729,16 @@ async function runDocument() {
       row.chars = result.output.length;
       row.ms = performance.now() - pageStarted;
       documentDone++;
-      lastResult = result;
+      lastPageResult = result;
     } catch (err) {
       if (cancelled) break;
       // A document-level failure ends the run; a page-level one skips the page.
-      if (isFatalToDocument(err.message)) throw err;
+      if (isFatalToDocument(err.message)) {
+        row.state = "failed";
+        row.reason = err.message;
+        failure = row;
+        break;
+      }
       row.state = "skipped";
       row.reason = err.message;
     }
@@ -711,15 +748,27 @@ async function runDocument() {
   documentIndex = null;
   const seconds = (performance.now() - started) / 1000;
   const skipped = pageLedger.filter((r) => r.state === "skipped").length;
-  // Promote the WHOLE document to `lastResult`, not just the page that finished
-  // last. The download handlers read `lastResult.output`, so leaving the final
-  // page there would show the whole document on screen while saving one page of
-  // it — silent data loss. Gated on a page having actually read this run:
-  // `lastResult` survives across runs, so an all-skipped document would
-  // otherwise redraw the previous document's layout and music payload.
-  if (documentDone > 0 && lastResult) {
-    lastResult = { ...lastResult, output: ledgerDocument() };
+  const interrupted = pageLedger.find((row) => row.state === "running");
+  if (cancelled && interrupted) interrupted.state = "cancelled";
+  paintLedger();
+  if (lastPageResult) {
+    const music = isMusic(lastPageResult.model_id) || Boolean(lastPageResult.music);
+    const bundled = music && pages.length > 1;
+    // A single score must start with its XML, not a text page separator.
+    lastResult = {
+      ...lastPageResult,
+      inputName: currentPdf.name,
+      bundled,
+      output: music && !bundled ? lastPageResult.output : ledgerDocument(music),
+    };
     renderResult(lastResult, seconds * 1000);
+  }
+  if (failure) {
+    setStatus(
+      `Page ${failure.page} failed after ${documentDone} of ${pages.length} pages: ${failure.reason}`,
+      "err",
+    );
+    return;
   }
   setStatus(
     cancelled
@@ -741,7 +790,7 @@ function renderResult(result, ms) {
   $("output").textContent = result.output;
 
   // staff overlay on the preview
-  const music = result.music;
+  const music = result.bundled ? null : result.music;
   const meta = [];
   if (music) {
     meta.push(`${music.staves.length} staff/staves recognized`);
@@ -765,7 +814,9 @@ function renderResult(result, ms) {
   // rendered view exists.
   const musicLane = Boolean(music) || isMusic(result.model_id);
   $("download-xml").hidden = false;
-  $("download-xml").textContent = musicLane ? "Download .musicxml" : "Download .md";
+  $("download-xml").textContent = result.bundled
+    ? "Download .txt"
+    : musicLane ? "Download .musicxml" : "Download .md";
   $("download-html").hidden = musicLane;
 
   // Rendered / Source. MusicXML has no rendered mode, so it keeps Source only.
@@ -1050,7 +1101,7 @@ function saveBlob(blob, filename) {
 }
 
 function baseName() {
-  return currentImage?.name?.replace(/\.[^.]+$/, "") || "output";
+  return lastResult?.inputName?.replace(/\.[^.]+$/, "") || "output";
 }
 
 // #download-xml keeps its id: the differential harness and the smoke both know
@@ -1062,7 +1113,7 @@ $("download-xml").addEventListener("click", () => {
   // complete XML document with its own declaration and root element, so the
   // concatenation is not valid XML and no score reader will open it. Name it
   // honestly rather than handing over a broken `.musicxml`.
-  const bundled = musicLane && pageLedger.filter((r) => r.state === "done").length > 1;
+  const bundled = lastResult.bundled;
   const type = bundled
     ? "text/plain"
     : musicLane
