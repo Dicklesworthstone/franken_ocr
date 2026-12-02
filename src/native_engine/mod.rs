@@ -3368,7 +3368,6 @@ fn validate_header_directory(
     arch_target: u8,
 ) -> FocrResult<()> {
     for (name, record) in directory {
-        validate_header_quant_metadata(name, record)?;
         let end = record
             .byte_offset
             .checked_add(record.byte_len)
@@ -3381,10 +3380,11 @@ fn validate_header_directory(
         let expected = header_record_expected_bytes(name, record, arch_target)?;
         if record.byte_len != expected {
             return Err(FocrError::FormatMismatch(format!(
-                "tensor {name:?} byte_len {} != expected {expected}",
+                "tensor {name:?} byte_len {} != expected shape×dtype {expected}",
                 record.byte_len
             )));
         }
+        validate_header_quant_metadata(name, record)?;
         let scales_end = record
             .scales_offset
             .checked_add(record.scales_len)
@@ -10675,12 +10675,7 @@ mod tests {
             "error must name the corrupt field: {err}"
         );
 
-        // The same corruption is also refused by the full parser's accessor
-        // path: the tensor can never be consumed as int4.
-        let weights = Weights::from_bytes(corrupt).expect("directory framing is still intact");
-        let err = weights
-            .qint4("model.layers.3.mlp.experts.7.up_proj.weight")
-            .expect_err("qint4 accessor must reject group_size 96");
+        let err = Weights::from_bytes(corrupt).expect_err("full parser must reject group_size 96");
         assert!(matches!(err, FocrError::FormatMismatch(_)));
     }
 

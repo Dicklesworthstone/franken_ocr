@@ -50,6 +50,7 @@ use serde::Deserialize;
 
 use super::model_arch::{self, ModelArch};
 use super::tensor::{Mat, QInt4, QInt8};
+use super::validate_header_directory;
 use crate::FOCR_MODEL_LICENSE_NOTICE;
 use crate::error::{FocrError, FocrResult};
 use crate::quant::int4::VALID_GROUP_SIZES;
@@ -217,60 +218,14 @@ pub struct TensorRecord {
 
 impl TensorRecord {
     /// Total element count, saturating at [`usize::MAX`] instead of panicking on
-    /// a malformed in-memory shape. Loader validation uses [`Self::checked_numel`]
-    /// so corrupt on-disk directories still fail loudly.
+    /// a malformed in-memory shape. Directory validation checks shape arithmetic
+    /// before an on-disk record is admitted.
     #[must_use]
     pub fn numel(&self) -> usize {
         self.shape
             .iter()
             .copied()
             .fold(1usize, usize::saturating_mul)
-    }
-
-    fn checked_numel(&self, name: &str) -> FocrResult<usize> {
-        self.shape.iter().copied().try_fold(1usize, |acc, dim| {
-            acc.checked_mul(dim).ok_or_else(|| {
-                FocrError::FormatMismatch(format!(
-                    "tensor {name:?}: shape {:?} element count overflows usize",
-                    self.shape
-                ))
-            })
-        })
-    }
-
-    /// Bytes-per-element for the **payload** of this dtype (scales are separate).
-    #[must_use]
-    fn elem_bytes(&self) -> usize {
-        match self.dtype {
-            DType::F32 => 4,
-            DType::F16 | DType::BF16 => 2,
-            DType::QInt8PerChan => 1,
-            // int4 packs two elements per byte; bytes are `numel / 2`.
-            DType::QInt4PerGroup => 0,
-        }
-    }
-
-    /// Expected payload byte length implied by `shape` + `dtype`, used by the
-    /// census to catch a directory that disagrees with its own shapes.
-    fn expected_byte_len(&self, name: &str) -> FocrResult<usize> {
-        let numel = self.checked_numel(name)?;
-        match self.dtype {
-            DType::QInt4PerGroup => {
-                if !numel.is_multiple_of(2) {
-                    return Err(FocrError::FormatMismatch(format!(
-                        "tensor {name:?}: QInt4 shape {:?} has odd element count {numel}",
-                        self.shape
-                    )));
-                }
-                Ok(numel / 2)
-            }
-            _ => numel.checked_mul(self.elem_bytes()).ok_or_else(|| {
-                FocrError::FormatMismatch(format!(
-                    "tensor {name:?}: byte length for {:?}, shape {:?} overflows usize",
-                    self.dtype, self.shape
-                ))
-            }),
-        }
     }
 }
 
@@ -312,6 +267,18 @@ struct FocrqHeader {
     /// (a multi-shard source, U2-A3); other keys are ignored.
     #[serde(default)]
     provenance: Option<super::shards::FocrqProvenance>,
+}
+
+impl FocrqHeader {
+    /// Legacy headers can leave the packing byte at zero and specify it only
+    /// in the preamble. Planning and loading must index the same layout.
+    fn packing_target(&self, preamble_arch: u8) -> u8 {
+        if self.arch_target == 0 {
+            preamble_arch
+        } else {
+            self.arch_target
+        }
+    }
 }
 
 /// The subset of the `.focrq` `packing_manifest` header object the loader
@@ -683,6 +650,11 @@ pub fn focrq_segment_plan(
              (no tensor directory to cut on)"
         )));
     }
+    if total_bytes < FOCRQ_PREAMBLE as u64 {
+        return Err(FocrError::FormatMismatch(
+            "segment plan: truncated .focrq preamble".to_owned(),
+        ));
+    }
     if prefix.len() < FOCRQ_PREAMBLE {
         return Ok(SegmentPlan::NeedPrefix {
             need_bytes: FOCRQ_PREAMBLE as u64,
@@ -692,6 +664,12 @@ pub fn focrq_segment_plan(
     let header_end = FOCRQ_PREAMBLE
         .checked_add(preamble.header_len)
         .ok_or_else(|| FocrError::FormatMismatch(".focrq header_len overflows".into()))?;
+    let payload_base = header_end as u64;
+    if payload_base > total_bytes {
+        return Err(FocrError::FormatMismatch(format!(
+            "segment plan: header ends at {payload_base} past the artifact end ({total_bytes})"
+        )));
+    }
     if prefix.len() < header_end {
         return Ok(SegmentPlan::NeedPrefix {
             need_bytes: header_end as u64,
@@ -699,12 +677,12 @@ pub fn focrq_segment_plan(
     }
     let header: FocrqHeader = serde_json::from_slice(&prefix[FOCRQ_PREAMBLE..header_end])
         .map_err(|e| FocrError::FormatMismatch(format!(".focrq header JSON invalid: {e}")))?;
-    let payload_base = header_end as u64;
-    if payload_base > total_bytes {
-        return Err(FocrError::FormatMismatch(format!(
-            "segment plan: header ends at {payload_base} past the artifact end ({total_bytes})"
-        )));
-    }
+    let arch_target = header.packing_target(preamble.arch_target);
+    validate_arch_target(arch_target)?;
+    let payload_len = usize::try_from(total_bytes - payload_base).map_err(|_| {
+        FocrError::FormatMismatch("segment plan: payload exceeds this target's usize".into())
+    })?;
+    validate_header_directory(&header.tensors, payload_len, arch_target)?;
 
     // Absolute [start, end) extent of every tensor (payload AND inline scales),
     // sorted by start. A cut is legal only at a position no extent spans.
@@ -1198,13 +1176,9 @@ impl Weights {
         // Prefer the header's own fields; the preamble bytes are a cheap
         // pre-JSON sanity surface (and the source of truth if the header omits
         // them).
-        let arch_target = if header.arch_target != 0 {
-            header.arch_target
-        } else {
-            preamble_arch
-        };
+        let arch_target = header.packing_target(preamble_arch);
         validate_arch_target(arch_target)?;
-        validate_directory(&header.tensors, payload_len, arch_target)?;
+        validate_header_directory(&header.tensors, payload_len, arch_target)?;
         validate_segment_containment(&bytes, payload_base, &header.tensors)?;
         let source_sha256 = if header.source_sha256.is_empty() {
             preamble_sha
@@ -1769,7 +1743,7 @@ fn parse_safetensors_prefix(
         .checked_sub(header_end as u64)
         .and_then(|len| usize::try_from(len).ok())
         .ok_or_else(|| FocrError::FormatMismatch("safetensors payload length invalid".into()))?;
-    validate_directory(&header.records, payload_len, 0)?;
+    validate_header_directory(&header.records, payload_len, 0)?;
     super::shards::validate_int64_records(&header, payload_len)?;
     Ok((header, header_end, payload_len))
 }
@@ -1899,56 +1873,6 @@ fn validate_segment_containment(
             }
         }
     }
-    Ok(())
-}
-
-/// Validate every directory record against the payload length + its own shape.
-///
-/// Catches an offset/len that overruns the payload, or a byte length that
-/// disagrees with `shape × dtype` — both signals of a corrupt or mismatched
-/// blob, surfaced as a load-time error.
-fn validate_directory(
-    directory: &BTreeMap<String, TensorRecord>,
-    payload_len: usize,
-    arch_target: u8,
-) -> FocrResult<()> {
-    for (name, rec) in directory {
-        let end = rec.byte_offset.checked_add(rec.byte_len).ok_or_else(|| {
-            FocrError::FormatMismatch(format!("tensor {name:?} byte range overflows"))
-        })?;
-        if end > payload_len {
-            return Err(FocrError::FormatMismatch(format!(
-                "tensor {name:?} ends at {end} but payload is {payload_len} bytes"
-            )));
-        }
-        // `--arch aarch64-smmla` (arch_target 1, bd-2mo.3) stores int8 payloads
-        // as SMMLA panels: `ceil(n/2)*ceil(k/8)*16` bytes (== n*k whenever the
-        // shape tiles cleanly). Every other dtype is arch-independent.
-        let expected =
-            if arch_target == 1 && rec.dtype == DType::QInt8PerChan && rec.shape.len() == 2 {
-                crate::simd::pack::smmla_packed_len(rec.shape[0], rec.shape[1])
-            } else {
-                rec.expected_byte_len(name)?
-            };
-        if rec.byte_len != expected {
-            return Err(FocrError::FormatMismatch(format!(
-                "tensor {name:?}: byte_len {} != shape×dtype {} ({:?}, shape {:?})",
-                rec.byte_len, expected, rec.dtype, rec.shape
-            )));
-        }
-        let scales_end = rec
-            .scales_offset
-            .checked_add(rec.scales_len)
-            .ok_or_else(|| {
-                FocrError::FormatMismatch(format!("tensor {name:?} scales range overflows"))
-            })?;
-        if scales_end > payload_len {
-            return Err(FocrError::FormatMismatch(format!(
-                "tensor {name:?} scales end at {scales_end} but payload is {payload_len} bytes"
-            )));
-        }
-    }
-    validate_non_overlapping_ranges(directory)?;
     Ok(())
 }
 
@@ -3147,8 +3071,72 @@ mod tests {
         assert!(format!("{err}").contains("n*k/2 overflows"));
     }
 
+    fn assert_all_load_paths_refuse(blob: &[u8], reason: &str) {
+        let total = blob.len() as u64;
+        for error in [
+            Weights::from_bytes(blob.to_vec()).expect_err("owned weights must refuse the record"),
+            Weights::from_segments(vec![(0, blob.to_vec())])
+                .expect_err("segmented weights must refuse the record"),
+            focrq_segment_plan(blob, total, MAX_BLOB_SEGMENT)
+                .expect_err("planning from the header must refuse the record"),
+        ] {
+            assert!(matches!(error, FocrError::FormatMismatch(_)));
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
     #[test]
-    fn qint4_accessor_rejects_noncanonical_group_size_even_when_it_divides_k() {
+    fn quantized_scales_and_rank_are_validated_before_weight_access() {
+        for (dtype, shape, bytes, metadata, reason) in [
+            (
+                "QInt8PerChan",
+                "[2,4]",
+                8,
+                r#""scales_len":4"#,
+                "QInt8 scales_len",
+            ),
+            (
+                "QInt4PerGroup",
+                "[2,32]",
+                32,
+                r#""group_size":16,"scales_len":8"#,
+                "QInt4 scales_len",
+            ),
+            ("QInt8PerChan", "[8]", 8, r#""scales_len":4"#, "rank-2"),
+            ("BF16", "[4]", 8, r#""scales_len":4"#, "stray quantization"),
+        ] {
+            let dir = format!(
+                r#"{{"weight":{{"dtype":"{dtype}","shape":{shape},"byte_offset":0,"byte_len":{bytes},"scales_offset":{bytes},{metadata}}}}}"#
+            );
+            // The ranges are disjoint and in bounds. Only the relationship
+            // between the record's dtype, shape and scale array is wrong.
+            let blob = build_focrq(1, 0, [0; 32], &dir, &[0; 48]);
+            assert_all_load_paths_refuse(&blob, reason);
+        }
+    }
+
+    #[test]
+    fn smmla_padding_overflow_is_a_format_error_on_every_load_path() {
+        let dir = format!(
+            r#"{{"weight":{{"dtype":"QInt8PerChan","shape":[1,{}],"byte_offset":0,"byte_len":0,"scales_offset":0,"scales_len":4}}}}"#,
+            usize::MAX,
+        );
+        let blob = build_focrq(1, 1, [0; 32], &dir, &[0; 4]);
+        assert_all_load_paths_refuse(&blob, "SMMLA packed byte length overflows");
+    }
+
+    #[test]
+    fn segment_plan_never_requests_a_header_past_the_file_end() {
+        let blob = build_focrq(1, 0, [0; 32], "{}", &[]);
+        for prefix in [&blob[..8], &blob[..FOCRQ_PREAMBLE]] {
+            let error = focrq_segment_plan(prefix, prefix.len() as u64, MAX_BLOB_SEGMENT)
+                .expect_err("the rest of the header does not exist");
+            assert!(matches!(error, FocrError::FormatMismatch(_)));
+        }
+    }
+
+    #[test]
+    fn loader_rejects_noncanonical_group_size_even_when_it_divides_k() {
         let packed = vec![0u8; 16];
         let scale_bytes = f32_le_bytes(&[1.0, 1.0, 1.0, 1.0]);
         let mut payload = packed;
@@ -3157,10 +3145,7 @@ mod tests {
              \"byte_offset\":0,\"byte_len\":16,\"scales_offset\":16,\"scales_len\":16,\
              \"group_size\":8,\"tier\":1}}";
         let blob = build_focrq(1, 0, [0u8; 32], dir, &payload);
-        let w = Weights::from_bytes(blob).unwrap();
-        let err = w.qint4("q").unwrap_err();
-        assert!(matches!(err, FocrError::FormatMismatch(_)));
-        assert!(format!("{err}").contains("must be 16 or 32"));
+        assert_all_load_paths_refuse(&blob, "group_size");
     }
 
     #[test]
@@ -3171,7 +3156,7 @@ mod tests {
         let blob = build_focrq(1, 0, [0u8; 32], dir, &[0u8]);
         let err = Weights::from_bytes(blob).unwrap_err();
         assert!(matches!(err, FocrError::FormatMismatch(_)));
-        assert!(format!("{err}").contains("odd element count"));
+        assert!(format!("{err}").contains("odd int4 element count"));
     }
 
     #[test]
