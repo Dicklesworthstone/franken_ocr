@@ -4,8 +4,15 @@
     "doctor": "focr doctor --json",
     "health": "focr robot health",
     "models": "focr models --json",
+    "quant_config": "focr robot quant-config <ARTIFACT>",
     "selftest": "focr robot selftest",
     "triage": "focr robot triage"
+  },
+  "quant_config": {
+    "fields": ["schema_version", "model_id", "format_version", "arch_target", "source_sha256", "quant_recipe", "bit_allocation_table", "per_tensor_tiers", "footprint"],
+    "per_tensor_tiers": ["name", "section", "dtype", "bits", "shape", "group_size", "tier", "data_bytes", "scales_bytes"],
+    "footprint": ["section_data_bytes", "header_bytes", "data_bytes", "scales_bytes", "unreferenced_payload_bytes", "total_bytes"],
+    "accounting": "Section counts are stored tensor data only. Total bytes includes header, data, scales and unreferenced payload (including alignment)."
   },
   "batch_progress": {
     "document_results": "page_complete.text is the raw decoded body. When its source is known, result is the page's markdown, layout, dimensions, source page, token count and finish. A body whose result.finish identifies a cap or interruption counts toward failed_images, with its text retained. Unmapped v1 bodies count toward ok_images, including a truncated final body; use the final finish_reason, warnings, or cancellation event to judge the run. window_complete.pages is a zero-based half-open run-page range.",

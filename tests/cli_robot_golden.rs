@@ -507,6 +507,108 @@ fn write_compatible_focrq_in_temp_model_dir(file_name: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn robot_quant_config_accounts_for_mixed_precision_and_padding() {
+    use serde_json::Value;
+
+    let arch = arch_by_id("got-ocr2").unwrap();
+    let mut builder = FocrqBuilder::new()
+        .with_model_id(arch.id())
+        .with_license_notice(arch.license_notice())
+        .with_alignment(true)
+        .with_source_sha256([0x5a; 32])
+        .with_packing_manifest_json(r#"{"quant_recipe":"fixture-mixed","bit_allocation_table":{"model.layers.0.w":{"tier":3,"expected_loss":0.001,"bits_per_weight":4}}}"#);
+    builder
+        .add_tensor(
+            arch.embed_tokens_name(),
+            WriteDType::Bf16,
+            vec![1, 2],
+            vec![0; 4],
+        )
+        .unwrap();
+    builder
+        .add_quantized(
+            "model.layers.0.w",
+            WriteDType::QInt4PerGroup,
+            vec![1, 32],
+            vec![0; 16],
+            vec![0; 8],
+            16,
+            3,
+        )
+        .unwrap();
+    builder
+        .add_quantized(
+            "model.layers.1.w",
+            WriteDType::QInt8PerChan,
+            vec![2, 3],
+            vec![0; 6],
+            vec![0; 8],
+            0,
+            0,
+        )
+        .unwrap();
+    let blob = builder.build();
+    let dir = write_compatible_focrq_in_temp_model_dir("base.focrq");
+    let path = dir.join("mixed.focrq");
+    std::fs::write(&path, &blob).unwrap();
+    let args = ["robot", "quant-config", path.to_str().unwrap()];
+    let out = run_focr(&args);
+    assert!(out.status.success(), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["model_id"], "got-ocr2");
+    assert_eq!(v["source_sha256"], "5a".repeat(32));
+    assert_eq!(v["quant_recipe"], "fixture-mixed");
+    assert_eq!(
+        v["bit_allocation_table"],
+        serde_json::json!({
+            "model.layers.0.w": {"tier":3, "expected_loss":0.001, "bits_per_weight":4}
+        })
+    );
+    let tensors = v["per_tensor_tiers"].as_array().unwrap();
+    assert_eq!(tensors.len(), 3);
+    assert_eq!(tensors[0]["name"], arch.embed_tokens_name());
+    assert_eq!(tensors[0]["dtype"], "BF16");
+    assert!(tensors[0]["group_size"].is_null());
+    assert_eq!(
+        tensors[1],
+        serde_json::json!({
+            "name": "model.layers.0.w", "section": "decoder_layers", "dtype": "QInt4PerGroup",
+            "shape": [1, 32], "bits": 4, "group_size": 16, "tier": 3, "data_bytes": 16, "scales_bytes": 8,
+        })
+    );
+    assert_eq!(tensors[2]["bits"], 8);
+    let f = &v["footprint"];
+    assert_eq!(
+        f["section_data_bytes"],
+        serde_json::json!({"embeddings": 4, "decoder_layers": 22})
+    );
+    assert_eq!(f["data_bytes"], 26);
+    assert_eq!(f["scales_bytes"], 16);
+    let padding = f["unreferenced_payload_bytes"].as_u64().unwrap();
+    assert!(padding > 0);
+    assert_eq!(
+        f["header_bytes"].as_u64().unwrap() + padding + 42,
+        blob.len() as u64
+    );
+    assert_eq!(f["total_bytes"], blob.len());
+
+    // Damage only the scale count; all payload ranges still fit in the file.
+    let mut damaged = blob;
+    let needle = br#""scales_len":8"#;
+    let offset = damaged
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap();
+    damaged[offset + needle.len() - 1] = b'4';
+    std::fs::write(&path, damaged).unwrap();
+    let out = run_focr(&args);
+    assert_eq!(out.status.code(), Some(7));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error_kind"], "format_mismatch");
+    assert!(v["message"].as_str().unwrap().contains("model.layers.0.w"));
+}
+
 /// `stdout` of `focr <args...>` as a UTF-8 string (lossy is fine; these surfaces
 /// are ASCII/UTF-8 by contract).
 fn stdout_of(args: &[&str]) -> String {

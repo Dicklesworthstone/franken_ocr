@@ -1164,6 +1164,11 @@ pub enum RobotCmd {
     },
     /// Detected SIMD tiers (SMMLA/SDOT/VNNI/AMX/scalar) + core count.
     Backends,
+    /// Inspect a local .focrq's stored tensor precision, scale groups and byte footprint.
+    QuantConfig {
+        /// Path to the converted model file.
+        artifact: std::path::PathBuf,
+    },
     /// Verify the dispatched int8 kernel is bit-identical to the scalar oracle
     /// on THIS host's silicon (exit 1 on any divergence). `FOCR_FORCE_ARCH`
     /// selects which available tier to verify.
@@ -1257,6 +1262,12 @@ pub fn run(cli: Cli) -> FocrResult<()> {
             cmd: RobotCmd::Backends,
         } => {
             emit(&robot_backends_payload());
+            Ok(())
+        }
+        Command::Robot {
+            cmd: RobotCmd::QuantConfig { artifact },
+        } => {
+            emit(&native_engine::quant_config(&artifact)?);
             Ok(())
         }
         Command::Robot {
@@ -5415,7 +5426,7 @@ impl ErrorMode {
         match &cli.command {
             Command::Ocr(args) if args.robot => Self::Robot,
             Command::Robot {
-                cmd: RobotCmd::Run(_),
+                cmd: RobotCmd::Run(_) | RobotCmd::QuantConfig { .. },
             } => Self::Robot,
             _ => Self::Human,
         }

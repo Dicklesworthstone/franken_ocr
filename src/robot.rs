@@ -212,9 +212,16 @@ pub fn robot_schema() -> Value {
             "triage": "focr robot triage",
             "health": "focr robot health",
             "backends": "focr robot backends",
+            "quant_config": "focr robot quant-config <ARTIFACT>",
             "selftest": "focr robot selftest",
             "models": "focr models --json",
             "doctor": "focr doctor --json",
+        },
+        "quant_config": {
+            "fields": ["schema_version", "model_id", "format_version", "arch_target", "source_sha256", "quant_recipe", "bit_allocation_table", "per_tensor_tiers", "footprint"],
+            "per_tensor_tiers": ["name", "section", "dtype", "bits", "shape", "group_size", "tier", "data_bytes", "scales_bytes"],
+            "footprint": ["section_data_bytes", "header_bytes", "data_bytes", "scales_bytes", "unreferenced_payload_bytes", "total_bytes"],
+            "accounting": "Section counts are stored tensor data only. Total bytes includes header, data, scales and unreferenced payload (including alignment).",
         },
         "stdout_contract": "robot mode emits one JSON object per line on stdout and NOTHING else there; diagnostics go to stderr",
         "status": "live — run_start/run_complete (carries `markdown`, `finish_reason`, `model_id` and `source_sha256`, plus `warnings` when a decode reported any and `resumed_from` when the run continued an interrupted document)/run_error plus the streaming page, staff, and music_warning events are wired and contract-tested against `event_fields`; `run_error` carries `recovery`, plus `finish_reason`, `pages_out`, `warnings`, `model_id` and `source_sha256` when a document stopped early (exit 5, or 6 when cancelled; no `run_complete`), `checkpoint` when the same command can continue it, and `resumed_from` when it was itself a continuation"

@@ -93,6 +93,8 @@ focr robot schema
 focr robot health
 focr robot health --verify SetTrue
 focr robot backends
+focr robot quant-config
+focr robot quant-config <artifact> Set value=ARTIFACT required
 focr robot selftest
 focr robot triage
 focr runs

@@ -3205,6 +3205,9 @@ struct FocrqHeaderProbe {
 struct FocrqPackingManifestProbe {
     #[serde(default)]
     quant_recipe: Option<String>,
+    #[cfg(feature = "native")]
+    #[serde(default)]
+    bit_allocation_table: Option<serde_json::Value>,
 }
 
 fn compatible_arch(declared: &str) -> FocrResult<&'static dyn model_arch::ModelArch> {
@@ -3602,6 +3605,7 @@ struct FocrqHeaderRead {
     preamble: [u8; FOCRQ_PREAMBLE_LEN],
     version: u32,
     header: FocrqHeaderProbe,
+    file_len: usize,
     /// Where the tensor payload starts.
     payload_base: usize,
 }
@@ -3665,29 +3669,15 @@ fn read_focrq_header(
         preamble,
         version,
         header,
+        file_len,
         payload_base,
     })
 }
 
-fn validate_model_header_from_reader(
-    mut reader: impl Read,
-    file_len: u64,
-) -> FocrResult<&'static dyn model_arch::ModelArch> {
-    let file_len = usize::try_from(file_len).map_err(|_| {
-        FocrError::FormatMismatch("model file exceeds this platform's addressable size".into())
-    })?;
-    let mut prefix = [0u8; 8];
-    reader
-        .read_exact(&mut prefix)
-        .map_err(|error| FocrError::FormatMismatch(format!("model header truncated: {error}")))?;
-
-    if &prefix[..weights::FOCRQ_MAGIC.len()] == weights::FOCRQ_MAGIC {
-        let FocrqHeaderRead {
-            preamble,
-            version,
-            header,
-            payload_base,
-        } = read_focrq_header(&mut reader, prefix, file_len)?;
+impl FocrqHeaderRead {
+    fn validate(&self) -> FocrResult<&'static dyn model_arch::ModelArch> {
+        let header = &self.header;
+        let version = self.version;
         match header.format_version {
             Some(header_version) if header_version == version => {}
             Some(header_version) => {
@@ -3701,7 +3691,7 @@ fn validate_model_header_from_reader(
                 ));
             }
         }
-        let preamble_arch_target = preamble[10];
+        let preamble_arch_target = self.preamble[10];
         if header.arch_target != preamble_arch_target {
             return Err(FocrError::FormatMismatch(format!(
                 ".focrq header arch_target {} disagrees with preamble {preamble_arch_target}",
@@ -3710,7 +3700,7 @@ fn validate_model_header_from_reader(
         }
         weights::validate_arch_target(header.arch_target)?;
         validate_header_source_sha256(&header.source_sha256)?;
-        let preamble_source_sha256 = lowercase_hex(&preamble[11..43]);
+        let preamble_source_sha256 = lowercase_hex(&self.preamble[11..43]);
         if header.source_sha256 != preamble_source_sha256 {
             return Err(FocrError::FormatMismatch(format!(
                 ".focrq header source_sha256 {} disagrees with preamble {preamble_source_sha256}",
@@ -3729,7 +3719,11 @@ fn validate_model_header_from_reader(
             .packing_manifest
             .as_ref()
             .and_then(|manifest| manifest.quant_recipe.as_deref());
-        validate_header_directory(&header.tensors, file_len - payload_base, header.arch_target)?;
+        validate_header_directory(
+            &header.tensors,
+            self.file_len - self.payload_base,
+            header.arch_target,
+        )?;
         if let Some(census) = arch.tensor_census() {
             unlimited_ocr_census::validate_focrq_header(
                 census,
@@ -3747,7 +3741,24 @@ fn validate_model_header_from_reader(
                 .iter()
                 .map(|(name, record)| (name.as_str(), record.dtype)),
         )?;
-        return Ok(arch);
+        Ok(arch)
+    }
+}
+
+fn validate_model_header_from_reader(
+    mut reader: impl Read,
+    file_len: u64,
+) -> FocrResult<&'static dyn model_arch::ModelArch> {
+    let file_len = usize::try_from(file_len).map_err(|_| {
+        FocrError::FormatMismatch("model file exceeds this platform's addressable size".into())
+    })?;
+    let mut prefix = [0u8; 8];
+    reader
+        .read_exact(&mut prefix)
+        .map_err(|error| FocrError::FormatMismatch(format!("model header truncated: {error}")))?;
+
+    if &prefix[..weights::FOCRQ_MAGIC.len()] == weights::FOCRQ_MAGIC {
+        return read_focrq_header(&mut reader, prefix, file_len)?.validate();
     }
 
     let (header, payload_len) = read_safetensors_header_json(reader, prefix, file_len as u64)?;
@@ -4189,11 +4200,11 @@ fn eager_sidecar_tokenizer(
 /// tokenizer its model pins, whatever else may be wrong with it (U2-E7).
 #[cfg(any(feature = "native", test))]
 fn focrq_declared_arch(path: &Path) -> FocrResult<&'static dyn model_arch::ModelArch> {
-    compatible_arch(&diagnostic_focrq_header(path)?.model_id)
+    compatible_arch(&diagnostic_focrq_header(path)?.header.model_id)
 }
 
 #[cfg(any(feature = "native", test))]
-fn diagnostic_focrq_header(path: &Path) -> FocrResult<FocrqHeaderProbe> {
+fn diagnostic_focrq_header(path: &Path) -> FocrResult<FocrqHeaderRead> {
     let (mut file, file_len) = open_model_file(path)?;
     let file_len = usize::try_from(file_len).map_err(|_| {
         FocrError::FormatMismatch("model file exceeds this platform's addressable size".into())
@@ -4207,7 +4218,79 @@ fn diagnostic_focrq_header(path: &Path) -> FocrResult<FocrqHeaderProbe> {
             path.display()
         )));
     }
-    read_focrq_header(&mut file, prefix, file_len).map(|read| read.header)
+    read_focrq_header(&mut file, prefix, file_len)
+}
+
+/// Inspect stored tensor representations without mapping or reading any payload.
+#[cfg(feature = "native")]
+pub(crate) fn quant_config(path: &Path) -> FocrResult<serde_json::Value> {
+    use serde_json::json;
+
+    let read = diagnostic_focrq_header(path)?;
+    let arch = read.validate()?;
+    let file_len = read.file_len;
+    let header = read.header;
+    let mut sections = std::collections::BTreeMap::<&str, usize>::new();
+    let mut data_bytes = 0;
+    let mut scale_bytes = 0;
+    let mut tensors = Vec::with_capacity(header.tensors.len());
+    for (name, record) in &header.tensors {
+        let (dtype, bits) = match record.dtype {
+            DType::F32 => ("F32", 32),
+            DType::F16 => ("F16", 16),
+            DType::BF16 => ("BF16", 16),
+            DType::QInt8PerChan => ("QInt8PerChan", 8),
+            DType::QInt4PerGroup => ("QInt4PerGroup", 4),
+        };
+        let section = if name == arch.embed_tokens_name() {
+            "embeddings"
+        } else if name == "lm_head.weight" {
+            "lm_head"
+        } else if name
+            .strip_prefix(arch.vision_tower_prefix().trim_end_matches('.'))
+            .is_some_and(|leaf| leaf.starts_with('.'))
+            || name.starts_with("model.vision_model.")
+        {
+            "vision"
+        } else if name.starts_with(arch.decoder_layers_prefix()) {
+            "decoder_layers"
+        } else {
+            "other"
+        };
+        // Validation proved all data and scale ranges disjoint and in-bounds.
+        *sections.entry(section).or_default() += record.byte_len;
+        data_bytes += record.byte_len;
+        scale_bytes += record.scales_len;
+        let int4 = record.dtype == DType::QInt4PerGroup;
+        tensors.push(json!({
+            "name": name, "section": section, "dtype": dtype, "bits": bits,
+            "shape": record.shape,
+            "group_size": int4.then_some(record.group_size), "tier": int4.then_some(record.tier),
+            "data_bytes": record.byte_len, "scales_bytes": record.scales_len,
+        }));
+    }
+    let (recipe, allocation) = header
+        .packing_manifest
+        .map(|manifest| (manifest.quant_recipe, manifest.bit_allocation_table))
+        .unwrap_or_default();
+    Ok(json!({
+        "schema_version": crate::robot::ROBOT_SCHEMA_VERSION,
+        "model_id": arch.id(),
+        "format_version": read.version,
+        "arch_target": header.arch_target,
+        "source_sha256": header.source_sha256,
+        "quant_recipe": recipe,
+        "bit_allocation_table": allocation,
+        "per_tensor_tiers": tensors,
+        "footprint": {
+            "section_data_bytes": sections,
+            "header_bytes": read.payload_base,
+            "data_bytes": data_bytes,
+            "scales_bytes": scale_bytes,
+            "unreferenced_payload_bytes": file_len - read.payload_base - data_bytes - scale_bytes,
+            "total_bytes": file_len,
+        },
+    }))
 }
 
 /// What is wrong with the `tokenizer.json` beside an installed `.focrq`, for
@@ -4394,7 +4477,7 @@ impl ModelHealth {
 #[cfg(feature = "native")]
 pub(crate) fn inspect_model_health(path: &Path) -> ModelHealth {
     let validated = validate_model_header_file(path);
-    let header = diagnostic_focrq_header(path).ok();
+    let header = diagnostic_focrq_header(path).ok().map(|read| read.header);
     let artifact_format = if shards::is_index_path(path) {
         "safetensors_index"
     } else if header.is_some() {
