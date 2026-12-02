@@ -357,6 +357,10 @@ impl BatchScheduler {
         // are unchanged, so no stream's tokens change. Active = currently
         // decoding; pending = awaiting an open slot.
         let mut pending: VecDeque<usize> = admission_order(&streams, pack).into();
+        // An exhausted prompt has a result (the empty token stream), but
+        // must never enter a forward or advance its full KV cache. Keep its
+        // slot index intact for the driver's side tables and final ordering.
+        pending.retain(|&i| self.max_length != 0 && streams[i].max_emit != Some(0));
         let mut active: Vec<usize> = Vec::with_capacity(self.batch_size);
         Self::admit(&mut active, &mut pending, self.batch_size);
 
@@ -671,6 +675,24 @@ mod tests {
         assert_eq!(out[0], vec![0, 1, 2, 3]); // input 0 had eos_after 4
         assert_eq!(out[1], vec![0]); // input 1 had eos_after 1
         assert_eq!(out[2], vec![0, 1]); // input 2 had eos_after 2
+    }
+
+    #[test]
+    fn exhausted_streams_keep_their_output_slot_without_entering_a_forward() {
+        for pack in [false, true] {
+            let mut sched = BatchScheduler::new(2, 2);
+            let mut step = MockStep::new();
+            let pages = vec![stream(2, 0), stream(0, 0).with_max_emit(0), stream(1, 1)];
+            let out = sched.run_with_pack(pages, &mut step, pack).unwrap();
+            assert_eq!(out, [vec![], vec![0], vec![0, 1]]);
+            assert_eq!(step.batch_sizes, [2, 1]);
+        }
+        let mut step = MockStep::new();
+        let out = BatchScheduler::new(2, 0)
+            .run(vec![stream(0, 0), stream(1, 0)], &mut step)
+            .unwrap();
+        assert_eq!(out, [vec![], vec![]]);
+        assert!(step.batch_sizes.is_empty());
     }
 
     #[test]

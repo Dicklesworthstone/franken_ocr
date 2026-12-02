@@ -1766,7 +1766,14 @@ pub fn generate_greedy_batched(
     caps: &[usize],
     eos: u32,
 ) -> FocrResult<Vec<Vec<u32>>> {
-    if inputs_embeds.is_empty() || caps.iter().all(|&c| c == 0) {
+    if inputs_embeds.len() != caps.len() {
+        return Err(FocrError::Usage(format!(
+            "dense batch needs one token cap per page, got {} caps for {} pages",
+            caps.len(),
+            inputs_embeds.len()
+        )));
+    }
+    if caps.iter().all(|&c| c == 0) {
         return Ok(vec![Vec::new(); inputs_embeds.len()]);
     }
     let w = GotDecodeWeights::build(weights, cfg)?;
@@ -1791,6 +1798,9 @@ fn generate_greedy_batched_with(
     let mut pages: Vec<batch_scheduler::PageStream> = Vec::with_capacity(inputs_embeds.len());
     for (i, embeds) in inputs_embeds.iter().enumerate() {
         crate::cancel_checkpoint()?;
+        if caps[i] == 0 {
+            continue;
+        }
         let mut caches: Vec<Qwen2KvCache> = (0..cfg.num_hidden_layers)
             .map(|_| Qwen2KvCache::new(cfg.kv_dim(), embeds.rows + caps[i]))
             .collect();
@@ -1818,7 +1828,17 @@ fn generate_greedy_batched_with(
         stats.max_concurrent_forwards <= 1,
         "dense spine: >1 live forward"
     );
-    Ok(out)
+    if out.len() == caps.len() {
+        return Ok(out);
+    }
+    // Only live prompts received KV slots. The scheduler returns those
+    // streams in input order, so restore exhausted pages as empty results.
+    let mut results = vec![Vec::new(); caps.len()];
+    let live = caps.iter().enumerate().filter(|(_, cap)| **cap > 0);
+    for ((i, _), ids) in live.zip(out) {
+        results[i] = ids;
+    }
+    Ok(results)
 }
 
 /// **O(n)-per-token** greedy decode: identical id-stream to [`generate_greedy`] but
@@ -2270,6 +2290,11 @@ mod tests {
                 solo_mixed, batched_mixed,
                 "{case}: mixed per-stream caps diverged"
             );
+            let zero_middle = generate_greedy_batched_with(&w, &pages, &[6, 0, 5], u32::MAX)
+                .expect("exhausted middle page");
+            assert_eq!(zero_middle[0], solo_mixed[0], "{case}: first page");
+            assert!(zero_middle[1].is_empty(), "{case}: exhausted page");
+            assert_eq!(zero_middle[2], solo_mixed[2], "{case}: final page");
 
             // Case 2: a REAL mid-stream EOS — pick page 1's 3rd solo token as
             // EOS so that stream retires early while the others continue.
