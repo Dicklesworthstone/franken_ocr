@@ -234,7 +234,7 @@ async function dispatch(data) {
           const pct = Math.floor((loaded / total) * 100);
           if (pct !== lastPct) {
             lastPct = pct;
-            post({ type: "progress", loaded, total, fromCache });
+            post({ type: "progress", loadVersion: data.loadVersion, loaded, total, fromCache });
           }
         }));
       } catch (err) {
@@ -272,15 +272,14 @@ async function dispatch(data) {
     case "recognize": {
       if (!engine) throw new Error("no model loaded");
       stage("recognize");
-      // SmolVLM2's question, when the page supplied one AND the wasm build
-      // exports the setter. Before that build lands the lane still runs, it
-      // just captions instead of answering.
-      if (
-        modelKey === "smolvlm2" &&
-        data.question &&
-        typeof pkg.set_smolvlm2_question === "function"
-      ) {
-        pkg.set_smolvlm2_question(data.question);
+      // The warm model retains its prompt. An empty question selects the
+      // caption prompt again, including on the first page after a VQA run.
+      if (modelKey === "smolvlm2") {
+        if (typeof pkg.set_smolvlm2_question === "function") {
+          pkg.set_smolvlm2_question(data.question ?? "");
+        } else if (data.question) {
+          throw new Error("model format or version mismatch: this engine build cannot answer a custom SmolVLM2 question.");
+        }
       }
       pkg.reset_cancel();
       const t0 = performance.now();

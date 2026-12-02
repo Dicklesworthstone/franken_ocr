@@ -41,7 +41,7 @@ worker.onmessage = ({ data }) => {
     return;
   }
   if (data.type === "progress") {
-    onProgress(data);
+    if (data.loadVersion === modelLoadVersion) onProgress(data);
     return;
   }
   if (data.type === "recognize-progress") {
@@ -63,6 +63,7 @@ worker.onerror = (e) => setStatus(`worker error: ${e.message}`, "err");
 let modelId = "unlimited-ocr";
 let model = MODELS[modelId];
 let engineReady = false;
+let modelLoadVersion = 0;
 let busy = false;
 let currentImage = null; // {bytes: ArrayBuffer, url: objectURL, name}
 let lastResult = null;
@@ -264,8 +265,10 @@ function refreshModelUi() {
 }
 
 $("model-select").addEventListener("change", (e) => {
+  ++modelLoadVersion;
   modelId = e.target.value;
   model = MODELS[modelId];
+  $("progress-wrap").hidden = true;
   engineReady = false; // a different model must be loaded before running
   $("load-model").disabled = false;
   $("consent").hidden = true;
@@ -312,9 +315,16 @@ $("consent-no").addEventListener("click", () => {
 });
 $("consent-yes").addEventListener("click", async () => {
   $("consent").hidden = true;
+  // The worker serializes loads. A user can select a different model while an
+  // earlier download is running, so only the latest request can enable OCR.
+  const loadVersion = ++modelLoadVersion;
+  engineReady = false;
+  rateWindow.length = 0;
+  refreshRunButton();
   setStatus("Downloading + verifying model…");
   try {
-    const r = await call("load", { model: modelId });
+    const r = await call("load", { model: modelId, loadVersion });
+    if (loadVersion !== modelLoadVersion) return;
     engineReady = true;
     $("progress-wrap").hidden = true;
     $("license").textContent = r.license;
@@ -322,6 +332,8 @@ $("consent-yes").addEventListener("click", async () => {
     $("drop").classList.add("armed");
     refreshRunButton();
   } catch (err) {
+    if (loadVersion !== modelLoadVersion) return;
+    $("progress-wrap").hidden = true;
     // wasm memory never shrinks, so an allocation failure usually means an
     // earlier model's pages are still held; a fresh tab starts clean.
     const oom = /memory allocation failed|cannot reserve/.test(err.message);
