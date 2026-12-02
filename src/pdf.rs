@@ -308,7 +308,7 @@ fn solid_raster(image: &DynamicImage) -> bool {
 }
 
 /// Decode one image XObject to RGB/gray, dispatching on its terminal `/Filter`.
-fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, String> {
+fn decode_image_xobject(doc: &Document, img: &PdfImage, space: Option<&Object>) -> Result<DynamicImage, String> {
     let width = u32::try_from(img.width).map_err(|_| "negative image width".to_string())?;
     let height = u32::try_from(img.height).map_err(|_| "negative image height".to_string())?;
     if width == 0 || height == 0 {
@@ -334,7 +334,7 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
     match terminal {
         "DCTDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
-            jpeg::decode(&bytes, doc, img.origin_dict, color_space, &ranges, width, height)
+            jpeg::decode(&bytes, doc, space, color_space, &ranges, width, height)
         }
         // No pure-Rust decoder exists for either; be honest rather than wrong.
         "JPXDecode" => Err(
@@ -364,14 +364,13 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage) -> Result<DynamicImage, 
             let sized = expected_sample_bytes(width, height, bpc, color_space);
             let samples = sample_stream(doc, img, &filters, cap, sized)?;
             // /Indexed samples are palette indices, not color components: expand
-            // them through the palette in the color-space array (GH#4 — lopdf's
-            // `color_space` keeps only the array's first name, so the base +
-            // lookup table must be re-read from the stream dict).
+            // them through the base and palette in the resolved color-space array.
             if color_space == "Indexed" || color_space == "I" {
-                return indexed_to_image(doc, img.id, &samples, width, height, bpc, &ranges);
+                let space = space.ok_or("missing Indexed color space")?;
+                return indexed_to_image(doc, space, &samples, width, height, bpc, &ranges);
             }
             if color_space == "ICCBased" {
-                let profile = icc::profile(doc, img.origin_dict)?
+                let profile = icc::profile(doc, space)?
                     .ok_or("ICCBased image without a profile stream")?;
                 return icc::render(doc, profile, samples, (width, height), bpc, &ranges);
             }
@@ -663,14 +662,14 @@ fn cmyk8_to_rgb(samples: &[u8], width: u32, height: u32) -> Result<RgbImage, Str
 /// space — adequate for OCR, which needs contrast, not colorimetry).
 fn indexed_to_image(
     doc: &Document,
-    id: ObjectId,
+    space: &Object,
     samples: &[u8],
     width: u32,
     height: u32,
     bpc: i64,
     ranges: &[[f64; 2]],
 ) -> Result<DynamicImage, String> {
-    let (comps, palette) = indexed_palette(doc, id)?;
+    let (comps, palette) = indexed_palette(doc, space)?;
     let mut indices = unpack_indices(samples, width, height, bpc)?;
     samples::map_indices(&mut indices, bpc, ranges)?;
     let last = (palette.len() / comps).saturating_sub(1);
@@ -699,22 +698,13 @@ fn indexed_to_image(
 /// zero-padded to exactly `(hival + 1) * comps` bytes (some producers truncate
 /// the table; Acrobat treats missing entries as 0) and a `DeviceCMYK` base
 /// already converted to RGB so the caller only sees 1- or 3-component entries.
-fn indexed_palette(doc: &Document, id: ObjectId) -> Result<(usize, Vec<u8>), String> {
+fn indexed_palette(doc: &Document, space: &Object) -> Result<(usize, Vec<u8>), String> {
     let deref = |obj: &'_ Object| -> Result<Object, String> {
         doc.dereference(obj)
             .map(|(_, o)| o.clone())
             .map_err(|e| format!("resolve Indexed color space: {e}"))
     };
-    let stream = doc
-        .get_object(id)
-        .and_then(Object::as_stream)
-        .map_err(|e| format!("read image stream: {e}"))?;
-    let cs = stream
-        .dict
-        .get(b"ColorSpace")
-        .map_err(|e| format!("Indexed image without /ColorSpace: {e}"))?;
-    let cs = deref(cs)?;
-    let arr = cs
+    let arr = space
         .as_array()
         .map_err(|_| "Indexed /ColorSpace is not an array".to_string())?;
     if arr.len() < 4 {

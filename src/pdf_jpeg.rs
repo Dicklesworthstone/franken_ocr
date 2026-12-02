@@ -1,7 +1,7 @@
 //! Apply PDF Decode to JPEGs while the required source channels are available.
 
 use image::DynamicImage;
-use lopdf::{Dictionary, Document};
+use lopdf::{Document, Object};
 
 /// Compressed JPEGs without a PDF remap retain the image crate's usual color
 /// conversion (including CMYK and YCCK). Decode maps are expressed in the
@@ -9,7 +9,7 @@ use lopdf::{Dictionary, Document};
 pub(super) fn decode(
     bytes: &[u8],
     doc: &Document,
-    dict: &Dictionary,
+    space: Option<&Object>,
     color_space: &str,
     ranges: &[[f64; 2]],
     width: u32,
@@ -23,7 +23,7 @@ pub(super) fn decode(
         return ordinary();
     }
     if color_space == "ICCBased" {
-        if icc_default(doc, dict, ranges)? {
+        if icc_default(doc, space, ranges)? {
             return ordinary();
         }
         return Err("non-default JPEG Decode for an ICCBased color space is unsupported".into());
@@ -75,8 +75,8 @@ pub(super) fn decode(
 
 /// ISO 32000-1 table 90 defines the default Decode for ICCBased as the
 /// profile stream's Range; each component defaults to [0, 1] when omitted.
-fn icc_default(doc: &Document, dict: &Dictionary, ranges: &[[f64; 2]]) -> Result<bool, String> {
-    let profile = super::icc::profile(doc, dict)?.ok_or("missing ICCBased JPEG profile")?;
+fn icc_default(doc: &Document, space: Option<&Object>, ranges: &[[f64; 2]]) -> Result<bool, String> {
+    let profile = super::icc::profile(doc, space)?.ok_or("missing ICCBased JPEG profile")?;
     let components = super::icc::components(doc, profile)?;
     if components != ranges.len() {
         return Err("JPEG Decode pair count disagrees with ICC profile N".into());

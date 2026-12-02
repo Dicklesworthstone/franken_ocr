@@ -6,13 +6,9 @@ use lopdf::{Dictionary, Document, Object};
 
 pub(super) fn profile<'a>(
     doc: &'a Document,
-    image_dict: &'a Dictionary,
+    space: Option<&'a Object>,
 ) -> Result<Option<&'a Dictionary>, String> {
-    if !image_dict.has(b"ColorSpace") {
-        return Ok(None);
-    }
-    let color = image_dict.get_deref(b"ColorSpace", doc).map_err(|e| e.to_string())?;
-    let Object::Array(items) = color else {
+    let Some(Object::Array(items)) = space else {
         return Ok(None);
     };
     if items.first().and_then(|item| item.as_name().ok()) != Some(b"ICCBased") {

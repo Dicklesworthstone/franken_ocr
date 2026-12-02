@@ -69,12 +69,11 @@ pub(super) fn render(
     } else {
         // Preserve the resource-only single-scan input accepted by older
         // callers. Never guess among resources or borrow an inherited scan.
-        let objects = page
+        let resources = page
             .get_deref(b"Resources", doc)
-            .and_then(Object::as_dict)
-            .and_then(|res| res.get_deref(b"XObject", doc))
             .and_then(Object::as_dict);
-        if let Ok(objects) = objects
+        if let Ok(resources) = resources
+            && let Ok(objects) = resources.get_deref(b"XObject", doc).and_then(Object::as_dict)
             && objects.len() == 1
             && let Some((_, object)) = objects.iter().next()
         {
@@ -85,6 +84,7 @@ pub(super) fn render(
                     id.context("expected an indirect image")?,
                     stream,
                     Matrix::IDENTITY,
+                    Some(resources),
                 )?;
             }
         }
@@ -104,6 +104,7 @@ pub(super) fn render(
 struct Candidate<'a> {
     id: ObjectId,
     stream: &'a Stream,
+    resources: Option<&'a Dictionary>,
     width: i64,
     height: i64,
     area: f64,
@@ -111,8 +112,9 @@ struct Candidate<'a> {
 }
 impl<'a> Candidate<'a> {
     fn decode(self, doc: &Document, rotation: i64) -> Result<DynamicImage> {
-        let (image, placement) = self.finish(doc)?;
-        let decoded = super::decode_image_xobject(doc, &image).map_err(anyhow::Error::msg)?;
+        let space = self.color_space(doc)?;
+        let (image, placement) = self.finish(space)?;
+        let decoded = super::decode_image_xobject(doc, &image, space).map_err(anyhow::Error::msg)?;
         Ok(placement.orient(decoded, rotation))
     }
 
@@ -139,12 +141,39 @@ impl<'a> Candidate<'a> {
         self.decode(doc, rotation)
     }
 
-    fn finish(self, doc: &Document) -> Result<(PdfImage<'a>, Placement)> {
+    /// A named space is resolved in the resources where the image is painted.
+    /// The same XObject can therefore have different palettes in two Forms.
+    fn color_space(self, doc: &'a Document) -> Result<Option<&'a Object>> {
+        if !self.stream.dict.has(b"ColorSpace") {
+            return Ok(None);
+        }
+        let mut value = self.stream.dict.get_deref(b"ColorSpace", doc)?;
+        let mut names = Vec::new();
+        while let Object::Name(name) = value {
+            if matches!(name.as_slice(), b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK") {
+                break;
+            }
+            let Some(colors) = self.resources.and_then(|r| r.get_deref(b"ColorSpace", doc).ok())
+            else {
+                break;
+            };
+            let colors = colors.as_dict()?;
+            if !colors.has(name) {
+                break;
+            }
+            ensure!(
+                names.len() < 16 && !names.contains(&name),
+                "cyclic or deeply nested image color space"
+            );
+            names.push(name);
+            value = colors.get_deref(name, doc)?;
+        }
+        Ok(Some(value))
+    }
+
+    fn finish(self, space: Option<&Object>) -> Result<(PdfImage<'a>, Placement)> {
         let stream = self.stream;
-        let color_space = stream
-            .dict
-            .get_deref(b"ColorSpace", doc)
-            .ok()
+        let color_space = space
             .map(|value| {
                 let name = match value {
                     Object::Array(items) => items
@@ -373,7 +402,7 @@ struct Finder<'a> {
 }
 
 impl<'a> Finder<'a> {
-    fn image(&mut self, id: ObjectId, stream: &'a Stream, ctm: Matrix) -> Result<()> {
+    fn image(&mut self, id: ObjectId, stream: &'a Stream, ctm: Matrix, resources: Option<&'a Dictionary>) -> Result<()> {
         let [a, b, c, d, _, _] = ctm.0;
         let area = (a * d - b * c).abs();
         ensure!(area.is_finite(), "nonfinite image placement");
@@ -385,7 +414,7 @@ impl<'a> Finder<'a> {
         ensure!(width > 0 && height > 0, "invalid scan dimensions");
         // A PDF image paints the transformed unit square regardless of its
         // native pixel size. Break equal-area ties by source resolution.
-        let mut candidate = Candidate { id, stream, width, height, area, ctm };
+        let mut candidate = Candidate { id, stream, resources, width, height, area, ctm };
         if let Some(page) = self.viewport
             && let Some((bounds, w, h)) = tile_geometry(&candidate)
         {
@@ -454,7 +483,7 @@ impl<'a> Finder<'a> {
                     let id = id.context("expected an indirect XObject")?;
                     let stream = object.as_stream()?;
                     match stream.dict.get(b"Subtype")?.as_name()? {
-                        b"Image" => self.image(id, stream, ctm)?,
+                        b"Image" => self.image(id, stream, ctm, resources)?,
                         b"Form" => {
                             // The Form BBox itself clips its contents.
                             self.tiles = None;
@@ -777,6 +806,59 @@ mod tests {
         let raster = pdf.render(0).unwrap().into_luma8();
         assert_eq!(raster.dimensions(), (1, 4));
         assert_eq!(raster.into_raw(), [8, 7, 6, 5]);
+    }
+
+    #[test]
+    fn image_color_resources_follow_the_page_and_painted_form_scope() {
+        let mut doc = Document::with_version("1.5");
+        let image = gray_scan(&mut doc, &[0, 1], 2);
+        doc.get_object_mut(image).unwrap().as_stream_mut().unwrap()
+            .dict.set("ColorSpace", "CS0");
+        let palette = |black, white| Object::Array(vec![
+            Object::Name(b"Indexed".to_vec()), Object::Name(b"DeviceGray".to_vec()),
+            1.into(), Object::String(vec![black, white], lopdf::StringFormat::Hexadecimal),
+        ]);
+        let light = doc.add_object(palette(240, 200));
+        let dark = doc.add_object(palette(5, 30));
+        let form = doc.add_object(Stream::new(dictionary! {
+            "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()],
+            "Resources" => dictionary! {
+                "ColorSpace" => dictionary! { "CS0" => dark },
+                "XObject" => dictionary! { "Image" => image },
+            },
+        }, b"/Image Do".to_vec()));
+        let resources = dictionary! {
+            "ColorSpace" => dictionary! { "CS0" => light },
+            "XObject" => dictionary! { "Image" => image, "Form" => form },
+        };
+        let a = page_stream(&mut doc, b"/Image Do");
+        let b = page_stream(&mut doc, b"/Form Do");
+        let pdf = pages(doc, resources, vec![a.into(), b.into()]);
+        assert_eq!(pdf.render(0).unwrap().into_luma8().into_raw(), [240, 200]);
+        assert_eq!(pdf.render(1).unwrap().into_luma8().into_raw(), [5, 30]);
+    }
+
+    #[test]
+    fn named_icc_profile_and_bad_color_resource_can_share_a_document() {
+        let mut doc = Document::with_version("1.5");
+        let scan = gray_scan(&mut doc, &[23, 249], 2);
+        let bad = gray_scan(&mut doc, &[7], 1);
+        for (id, name) in [(scan, "GrayICC"), (bad, "Cycle")] {
+            doc.get_object_mut(id).unwrap().as_stream_mut().unwrap().dict.set("ColorSpace", name);
+        }
+        let profile = doc.add_object(Stream::new(dictionary! { "N" => 1 }, vec![]));
+        let resources = dictionary! {
+            "ColorSpace" => dictionary! {
+                "GrayICC" => vec!["ICCBased".into(), profile.into()],
+                "Cycle" => "Other", "Other" => "Cycle",
+            },
+            "XObject" => dictionary! { "Good" => scan, "Bad" => bad },
+        };
+        let a = page_stream(&mut doc, b"/Bad Do");
+        let b = page_stream(&mut doc, b"/Good Do");
+        let pdf = pages(doc, resources, vec![a.into(), b.into()]);
+        assert!(pdf.render(0).unwrap_err().to_string().contains("cyclic"));
+        assert_eq!(pdf.render(1).unwrap().into_luma8().into_raw(), [23, 249]);
     }
 
     #[test]
