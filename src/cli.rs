@@ -1583,7 +1583,8 @@ fn write_figure(img: &image::DynamicImage, path: &Path, fmt: FigureFormat) -> Fo
                 .map_err(enc)?;
         }
     }
-    Ok(())
+    std::io::Write::flush(&mut writer)
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("flush figure {}: {e}", path.display())))
 }
 
 /// One figure written to disk, for the JSON `figures` array.
@@ -1736,6 +1737,36 @@ impl FigureWriter {
             });
         }
         Ok(md)
+    }
+
+    /// Ground each figure on its strip, then crop it from the upright source.
+    /// Rebase its filename index across the screenshot but keep the local
+    /// markdown token until this strip's references have been rewritten.
+    fn process_strip(
+        &mut self,
+        source: &image::DynamicImage,
+        strip: crate::tall::Strip,
+        doc: &mut native_engine::RecognizedDocument,
+    ) -> FocrResult<()> {
+        let height = strip.bottom - strip.top;
+        let mut refs =
+            native_engine::postprocess::figure_refs(&doc.raw, source.width(), height, "");
+        if refs.is_empty() {
+            return Ok(());
+        }
+        for figure in &mut refs {
+            for bbox in &mut figure.boxes {
+                for y in [1, 3] {
+                    bbox[y] = bbox[y].clamp(0, i64::from(height)) + i64::from(strip.top);
+                }
+            }
+        }
+        let mut crops = native_engine::crop_figure_refs(&refs, source);
+        for (index, crop) in crops.iter_mut().enumerate() {
+            crop.index = self.written.len() + index;
+        }
+        doc.markdown = self.process_page(1, None, &doc.markdown, crops)?;
+        Ok(())
     }
 
     /// Re-fetch only figure-bearing pages, after the retryable OCR pass.
@@ -2009,6 +2040,21 @@ fn run_pdf_text(
     Ok(())
 }
 
+/// Pixel dimensions in the same EXIF orientation the OCR engine reads.
+fn upright_dimensions(path: &Path) -> image::ImageResult<(u32, u32)> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    // EXIF orientations 5–8 swap the two axes.
+    Ok(if matches!(decoder.orientation()?.to_exif(), 5..=8) {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
 /// What `focr ocr --check` says about the input: a single image from its
 /// header, a document from its page list. `named` is the input as given.
 fn check_input(
@@ -2032,7 +2078,7 @@ fn check_input(
             "source_pages": source.source_len(),
         }));
     }
-    let (width, height) = image::image_dimensions(path)
+    let (width, height) = upright_dimensions(path)
         .map_err(|e| FocrError::InputDecode(format!("{}: {e}", named.display())))?;
     Ok(serde_json::json!({
         "path": named,
@@ -2260,6 +2306,15 @@ fn run_ocr_inner(
             emit(&stages.entered(name, budget));
         })));
     }
+    let image_dims = source
+        .is_none()
+        .then(|| upright_dimensions(&request.image).ok())
+        .flatten();
+    // Region prompts use whole-image coordinates. Specialty outputs such as
+    // charts and music also require the whole image.
+    let strip_ocr = args.request.task == OcrTask::Ocr
+        && request.region.is_none()
+        && image_dims.is_some_and(|(w, h)| crate::tall::is_tall(w, h));
     let mut document_outcome = DocumentOutcome::default();
     let (recognition, figures): (Recognition, Vec<WrittenFigure>) = match (&figure_plan, source) {
         (plan, Some(source)) if request.multi_page => {
@@ -2293,6 +2348,11 @@ fn run_ocr_inner(
             document_outcome.independent = ends;
             (Recognition::Document(pages), figs)
         }
+        (plan, None) if strip_ocr => {
+            let (doc, figures) =
+                recognize_tall_capture(&engine, &request, robot_mode, plan.as_ref())?;
+            (Recognition::Single(doc), figures)
+        }
         (Some(plan), None) => {
             let (mut doc, raw) =
                 recognize_with_autodownload(&request, robot_mode, |model| match model {
@@ -2304,42 +2364,26 @@ fn run_ocr_inner(
             (Recognition::Single(doc), writer.into_written())
         }
         (None, None) => {
-            // Tall-capture routing (GH #15): a single pass over an
-            // extreme-aspect image squashes glyphs below legibility and
-            // returns near-empty markdown with exit 0. Route such images
-            // through smart-cut horizontal strips instead (document-OCR task
-            // only — specialty outputs are not line-concatenable).
-            let tall_dims = (args.request.task == OcrTask::Ocr)
-                .then(|| image::image_dimensions(&request.image).ok())
-                .flatten()
-                .filter(|&(w, h)| crate::tall::is_tall(w, h));
-            if let Some((width, height)) = tall_dims {
-                let doc = recognize_tall_capture(&engine, &request, robot_mode, width, height)?;
-                (Recognition::Single(doc), Vec::new())
-            } else {
-                // The resident warm-model path (GH #9): serve eligible
-                // single-image runs from a per-model background daemon that keeps
-                // the weights loaded across invocations. `Ok(None)` — daemon
-                // unavailable, ineligible, or any transport-shaped failure —
-                // falls through to the classic in-process load; the observable
-                // output contract is identical either way.
-                let doc = match resident_recognition(&args, &request, stages.as_deref())? {
-                    Some(reply) => {
-                        resident_report = reply.report;
-                        resident_model = reply.model;
-                        resident_music = reply.music;
-                        resident_chart = reply.chart;
-                        reply.document
-                    }
-                    None => {
-                        recognize_with_autodownload(&request, robot_mode, |model| match model {
-                            Some(m) => engine.recognize_with_layout_model(m, &request.image),
-                            None => engine.recognize_with_layout(&request.image),
-                        })?
-                    }
-                };
-                (Recognition::Single(doc), Vec::new())
-            }
+            // The resident warm-model path (GH #9): serve eligible
+            // single-image runs from a per-model background daemon that keeps
+            // the weights loaded across invocations. `Ok(None)` — daemon
+            // unavailable, ineligible, or any transport-shaped failure —
+            // falls through to the classic in-process load; the observable
+            // output contract is identical either way.
+            let doc = match resident_recognition(&args, &request, stages.as_deref())? {
+                Some(reply) => {
+                    resident_report = reply.report;
+                    resident_model = reply.model;
+                    resident_music = reply.music;
+                    resident_chart = reply.chart;
+                    reply.document
+                }
+                None => recognize_with_autodownload(&request, robot_mode, |model| match model {
+                    Some(m) => engine.recognize_with_layout_model(m, &request.image),
+                    None => engine.recognize_with_layout(&request.image),
+                })?,
+            };
+            (Recognition::Single(doc), Vec::new())
         }
     };
 
@@ -2428,9 +2472,7 @@ fn run_ocr_inner(
     let low_yield = if is_document || args.request.task != OcrTask::Ocr {
         None
     } else {
-        image::image_dimensions(&request.image)
-            .ok()
-            .and_then(|(w, h)| crate::tall::low_yield_assessment(markdown, w, h))
+        image_dims.and_then(|(w, h)| crate::tall::low_yield_assessment(markdown, w, h))
     };
     if let Some(assessment) = &low_yield {
         if args.request.fail_on_low_yield {
@@ -2972,12 +3014,10 @@ fn recognize_tall_capture(
     engine: &OcrEngine,
     request: &OcrRequest,
     robot_mode: bool,
-    width: u32,
-    height: u32,
-) -> FocrResult<native_engine::RecognizedDocument> {
-    let img = image::open(&request.image).map_err(|e| {
-        FocrError::InputDecode(format!("failed to decode {}: {e}", request.image.display()))
-    })?;
+    figures: Option<&FigurePlan>,
+) -> FocrResult<(native_engine::RecognizedDocument, Vec<WrittenFigure>)> {
+    let img = crate::preprocess::decode_path(&request.image)?;
+    let (width, height) = (img.width(), img.height());
     let profile = crate::tall::ink_profile(&img);
     let plan = crate::tall::plan_strips(width, height, &profile);
     crate::native_engine::timing_log(&format!(
@@ -2987,18 +3027,31 @@ fn recognize_tall_capture(
         f64::from(height) / f64::from(width),
         plan.len()
     ));
-    let strips = crate::tall::cut_strips(&img, &plan);
-    recognize_with_autodownload(request, robot_mode, |model| {
-        let mut parts = Vec::with_capacity(strips.len());
-        for (strip, bounds) in strips.iter().zip(&plan) {
+    let mut parts = recognize_with_autodownload(request, robot_mode, |model| {
+        let mut parts = Vec::with_capacity(plan.len());
+        for bounds in &plan {
+            crate::cancel_checkpoint()?;
+            let strip = img.crop_imm(0, bounds.top, width, bounds.bottom - bounds.top);
             let doc = match model {
-                Some(m) => engine.recognize_dynamic_with_layout_model(m, strip.clone())?,
-                None => engine.recognize_dynamic_with_layout(strip.clone())?,
+                Some(m) => engine.recognize_dynamic_with_layout_model(m, strip)?,
+                None => engine.recognize_dynamic_with_layout(strip)?,
             };
             parts.push((doc, bounds.top));
         }
-        Ok(crate::tall::merge_documents(parts))
-    })
+        Ok(parts)
+    })?;
+    // Keep disk writes outside the retryable forward. Each strip starts its
+    // placeholder numbering at zero, so rewrite before joining the markdown.
+    let mut writer = figures.map(FigurePlan::writer);
+    if let Some(writer) = &mut writer {
+        for ((doc, _), bounds) in parts.iter_mut().zip(plan) {
+            writer.process_strip(&img, bounds, doc)?;
+        }
+    }
+    Ok((
+        crate::tall::merge_documents(parts),
+        writer.map(FigureWriter::into_written).unwrap_or_default(),
+    ))
 }
 
 /// The page source of a document input (a PDF, TIFF or directory of page
@@ -7477,6 +7530,55 @@ mod tests {
             choose_figure_format(&image::DynamicImage::ImageRgb8(photo)),
             FigureFormat::Jpeg
         );
+    }
+
+    #[test]
+    fn strip_figures_use_global_boxes_and_unique_references() {
+        let dir = std::env::temp_dir().join(format!("focr_stripfig_{}", std::process::id()));
+        let plan = FigurePlan {
+            dir: dir.clone(),
+            ref_prefix: "figs/".into(),
+        };
+        let mut writer = plan.writer();
+        let source = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(10, 20, |_, y| {
+            image::Rgb([if y < 10 { 20 } else { 190 }, 0, 0])
+        }));
+        let raw = "<|ref|>image<|/ref|><|det|>[[0, 0, 999, 999]]<|/det|>";
+        let mut parts = Vec::new();
+        for (i, top) in [0, 10].into_iter().enumerate() {
+            let bounds = crate::tall::Strip {
+                top,
+                bottom: top + 10,
+            };
+            let mut doc = native_engine::RecognizedDocument {
+                raw: raw.into(),
+                markdown: "![](images/0.jpg)".into(),
+                layout: vec![],
+            };
+            writer.process_strip(&source, bounds, &mut doc).unwrap();
+            let n = i + 1;
+            assert_eq!(
+                doc.markdown,
+                format!("![figure {n}](figs/page1_figure_{n}.png)")
+            );
+            let record = &writer.written[i];
+            assert_eq!(record.page, 1);
+            assert_eq!(record.bbox[1], i64::from(top));
+            assert!(record.bbox[3] > record.bbox[1] && record.bbox[3] <= i64::from(bounds.bottom));
+            let crop = image::open(dir.join(format!("page1_figure_{n}.png")))
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(
+                crop.get_pixel(0, 0).0,
+                [if i == 0 { 20 } else { 190 }, 0, 0]
+            );
+            parts.push((doc, top));
+        }
+        assert_eq!(
+            crate::tall::merge_documents(parts).markdown.lines().count(),
+            3
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
