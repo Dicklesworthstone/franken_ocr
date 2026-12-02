@@ -1,7 +1,7 @@
 //! Determine which scanned image is painted by a page and its nested Forms.
 
 use anyhow::{Context, Result, ensure};
-use image::{DynamicImage, GenericImage, RgbImage};
+use image::{DynamicImage, GenericImage, GenericImageView, RgbImage};
 use lopdf::xobject::PdfImage;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
@@ -37,8 +37,15 @@ pub(super) fn render(
     allow_vector: bool,
 ) -> Result<Option<DynamicImage>> {
     let page = doc.get_dictionary(page_id)?;
+    // Resource-only legacy pages have no placement matrix.
+    let viewport = if page.has(b"Contents") {
+        visible_box(doc, page_id)
+    } else {
+        None
+    };
     let mut finder = Finder {
         doc,
+        viewport,
         budget: ContentBudget::default(),
         forms: Vec::new(),
         best: None,
@@ -85,12 +92,12 @@ pub(super) fn render(
     let rotation = super::page_rotation(doc, page_id);
     if let Some(candidates) = finder.tiles
         && candidates.len() > 1
-        && let Some(bounds) = visible_box(doc, page_id)
+        && let Some(bounds) = viewport
         && let Some(layout) = TileLayout::new(&candidates, bounds)
     {
         return Ok(Some(super::apply_rotation(layout.render(doc)?, rotation)));
     }
-    finder.best.map(|best| best.decode(doc, rotation)).transpose()
+    finder.best.map(|best| best.visible_image(doc, viewport, rotation)).transpose()
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +114,29 @@ impl<'a> Candidate<'a> {
         let (image, placement) = self.finish(doc)?;
         let decoded = super::decode_image_xobject(doc, &image).map_err(anyhow::Error::msg)?;
         Ok(placement.orient(decoded, rotation))
+    }
+
+    fn visible_image(
+        self,
+        doc: &Document,
+        viewport: Option<[f64; 4]>,
+        rotation: i64,
+    ) -> Result<DynamicImage> {
+        if let Some(page) = viewport
+            && let Some((bounds, w, h)) = tile_geometry(&self)
+        {
+            let crop = RasterWindow::visible(bounds, w, h, page);
+            if (crop.width, crop.height) != (w, h) {
+                let image = self.decode(doc, 0)?;
+                ensure!(
+                    image.dimensions() == (w, h),
+                    "decoded scan disagrees with its PDF dimensions"
+                );
+                let image = image.crop_imm(crop.x, crop.y, crop.width, crop.height);
+                return Ok(super::apply_rotation(image, rotation));
+            }
+        }
+        self.decode(doc, rotation)
     }
 
     fn finish(self, doc: &Document) -> Result<(PdfImage<'a>, Placement)> {
@@ -201,6 +231,30 @@ fn pixel_edge(value: f64) -> Option<u32> {
         .then(|| rounded as u32)
 }
 
+/// A PDF viewport selects the native samples whose pixel centers it contains.
+/// Use the same half-open boundary on both sides of every tile seam.
+#[derive(Clone, Copy)]
+struct RasterWindow {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl RasterWindow {
+    fn visible(bounds: [f64; 4], w: u32, h: u32, page: [f64; 4]) -> Self {
+        let edge = |distance: f64, extent: f64, pixels| {
+            ((distance / extent * f64::from(pixels) - 0.5).ceil()
+                .clamp(0.0, f64::from(pixels))) as u32
+        };
+        let x = edge(page[0] - bounds[0], bounds[2] - bounds[0], w);
+        let y = edge(bounds[3] - page[3], bounds[3] - bounds[1], h);
+        let right = edge(page[2] - bounds[0], bounds[2] - bounds[0], w);
+        let bottom = edge(bounds[3] - page[1], bounds[3] - bounds[1], h);
+        Self { x, y, width: right - x, height: bottom - y }
+    }
+}
+
 struct Tile<'a> {
     image: Candidate<'a>,
     x: u32,
@@ -210,25 +264,43 @@ struct Tile<'a> {
 }
 
 struct TileLayout<'a> {
-    width: u32,
-    height: u32,
+    crop: RasterWindow,
     tiles: Vec<Tile<'a>>,
 }
 
 impl<'a> TileLayout<'a> {
     fn new(candidates: &[Candidate<'a>], page: [f64; 4]) -> Option<Self> {
         let (first, w, h) = tile_geometry(candidates.first()?)?;
+        // Prove coverage on the native grid of the painted images. A CropBox
+        // can cut through pixels or a strip boundary while that grid stays complete.
+        let mut grid = first;
+        for tile in candidates.iter().skip(1) {
+            let (bounds, _, _) = tile_geometry(tile)?;
+            grid = [grid[0].min(bounds[0]), grid[1].min(bounds[1]),
+                    grid[2].max(bounds[2]), grid[3].max(bounds[3])];
+        }
         let sx = f64::from(w) / (first[2] - first[0]);
         let sy = f64::from(h) / (first[3] - first[1]);
-        let width = pixel_edge((page[2] - page[0]) * sx)?;
-        let height = pixel_edge((page[3] - page[1]) * sy)?;
+        // A grid of illustrations that leaves part of the page uncovered
+        // remains a principal-image page. Tolerate the same subpixel rounding
+        // as pixel_edge at PDF producer boundaries.
+        if (grid[0] - page[0]) * sx > 0.01 || (grid[1] - page[1]) * sy > 0.01
+            || (page[2] - grid[2]) * sx > 0.01 || (page[3] - grid[3]) * sy > 0.01 {
+            return None;
+        }
+        let width = pixel_edge((grid[2] - grid[0]) * sx)?;
+        let height = pixel_edge((grid[3] - grid[1]) * sy)?;
+        let crop = RasterWindow::visible(grid, width, height, page);
+        if crop.width == 0 || crop.height == 0 {
+            return None;
+        }
         let mut tiles = Vec::with_capacity(candidates.len());
         for image in candidates {
             let (bounds, w, h) = tile_geometry(image)?;
-            let x = pixel_edge((bounds[0] - page[0]) * sx)?;
-            let y = pixel_edge((page[3] - bounds[3]) * sy)?;
-            let right = pixel_edge((bounds[2] - page[0]) * sx)?;
-            let bottom = pixel_edge((page[3] - bounds[1]) * sy)?;
+            let x = pixel_edge((bounds[0] - grid[0]) * sx)?;
+            let y = pixel_edge((grid[3] - bounds[3]) * sy)?;
+            let right = pixel_edge((bounds[2] - grid[0]) * sx)?;
+            let bottom = pixel_edge((grid[3] - bounds[1]) * sy)?;
             if x.checked_add(w)? != right || y.checked_add(h)? != bottom
                 || right > width || bottom > height
             {
@@ -255,27 +327,36 @@ impl<'a> TileLayout<'a> {
                 y += row_height;
             }
         }
-        (x == 0 && y == height).then_some(Self { width, height, tiles })
+        (x == 0 && y == height).then_some(Self { crop, tiles })
     }
 
     fn render(self, doc: &Document) -> Result<DynamicImage> {
         // Pixel data in memory consists of one finite canvas plus the current
         // decoded tile. Refuse an oversized *recognized* mosaic as a whole.
         const MAX_MOSAIC_PIXELS: u64 = 64 * 1024 * 1024;
-        let pixels = u64::from(self.width) * u64::from(self.height);
+        let crop = self.crop;
+        let pixels = u64::from(crop.width) * u64::from(crop.height);
         ensure!(pixels <= MAX_MOSAIC_PIXELS, "tiled scan exceeds {MAX_MOSAIC_PIXELS} pixels");
         let bytes = usize::try_from(pixels * 3)?;
         let mut data = Vec::new();
         data.try_reserve_exact(bytes).context("allocate scan mosaic")?;
         data.resize(bytes, 0);
-        let mut page = RgbImage::from_raw(self.width, self.height, data).context("scan canvas")?;
+        let mut page = RgbImage::from_raw(crop.width, crop.height, data).context("scan canvas")?;
         for tile in self.tiles {
+            let x = tile.x.max(crop.x);
+            let y = tile.y.max(crop.y);
+            let right = (tile.x + tile.width).min(crop.x + crop.width);
+            let bottom = (tile.y + tile.height).min(crop.y + crop.height);
+            if x >= right || y >= bottom {
+                continue;
+            }
             let image = tile.image.decode(doc, 0)?.into_rgb8();
             ensure!(
                 image.dimensions() == (tile.width, tile.height),
                 "decoded scan tile disagrees with its PDF dimensions"
             );
-            page.copy_from(&image, tile.x, tile.y)?;
+            let view = image.view(x - tile.x, y - tile.y, right - x, bottom - y);
+            page.copy_from(&*view, x - crop.x, y - crop.y)?;
         }
         Ok(DynamicImage::ImageRgb8(page))
     }
@@ -283,6 +364,7 @@ impl<'a> TileLayout<'a> {
 
 struct Finder<'a> {
     doc: &'a Document,
+    viewport: Option<[f64; 4]>,
     budget: ContentBudget,
     forms: Vec<ObjectId>,
     best: Option<Candidate<'a>>,
@@ -303,7 +385,17 @@ impl<'a> Finder<'a> {
         ensure!(width > 0 && height > 0, "invalid scan dimensions");
         // A PDF image paints the transformed unit square regardless of its
         // native pixel size. Break equal-area ties by source resolution.
-        let candidate = Candidate { id, stream, width, height, area, ctm };
+        let mut candidate = Candidate { id, stream, width, height, area, ctm };
+        if let Some(page) = self.viewport
+            && let Some((bounds, w, h)) = tile_geometry(&candidate)
+        {
+            let crop = RasterWindow::visible(bounds, w, h, page);
+            if crop.width == 0 || crop.height == 0 {
+                return Ok(());
+            }
+            candidate.area = (bounds[2].min(page[2]) - bounds[0].max(page[0]))
+                * (bounds[3].min(page[3]) - bounds[1].max(page[1]));
+        }
         if let Some(tiles) = &mut self.tiles {
             if tiles.len() < 1024
                 && !stream.dict.has(b"Mask")
@@ -316,8 +408,8 @@ impl<'a> Finder<'a> {
             }
         }
         if self.best.as_ref().is_none_or(|best| {
-            area > best.area
-                || (area == best.area
+            candidate.area > best.area
+                || (candidate.area == best.area
                     && i128::from(width) * i128::from(height)
                         > i128::from(best.width) * i128::from(best.height))
         }) {
@@ -574,6 +666,50 @@ mod tests {
         for idx in 1..pdf.len() {
             assert_eq!(pdf.render(idx).unwrap().into_luma8().into_raw(), vec![1]);
         }
+    }
+
+    #[test]
+    fn crop_crossing_strips_preserves_pixels_and_skips_hidden_image() {
+        let mut doc = Document::with_version("1.5");
+        let top = gray_scan(&mut doc, &(1..=8).collect::<Vec<_>>(), 4);
+        let bottom = gray_scan(&mut doc, &(9..=16).collect::<Vec<_>>(), 4);
+        // A broken image wholly outside the crop must never be decoded.
+        let hidden = doc.add_object(Stream::new(dictionary! {
+            "Subtype" => "Image", "Width" => 40, "Height" => 40,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        }, vec![]));
+        let resources = dictionary! { "XObject" => dictionary! {
+            "Top" => top, "Bottom" => bottom, "Hidden" => hidden
+        } };
+        let content = page_stream(&mut doc,
+            b"q 20 0 0 10 0 0 cm /Bottom Do Q q 20 0 0 10 0 10 cm /Top Do Q q 100 0 0 100 20 0 cm /Hidden Do Q");
+        let mut pdf = pages(doc, resources, vec![content.into()]);
+        // Inherited CropBox; the edges need not lie exactly on a pixel.
+        let id = pdf.pages[0];
+        let parent = pdf.doc.get_dictionary(id).unwrap().get(b"Parent").unwrap().as_reference().unwrap();
+        pdf.doc.get_object_mut(parent).unwrap().as_dict_mut().unwrap()
+            .set("CropBox", vec![4.into(), 5.into(), 16.into(), 15.into()]);
+        let page = pdf.render_scan(0).unwrap().unwrap().into_luma8();
+        assert_eq!(page.dimensions(), (2, 2));
+        assert_eq!(page.into_raw(), [6, 7, 10, 11]);
+        pdf.doc.get_object_mut(id).unwrap().as_dict_mut().unwrap().set("Rotate", 90);
+        assert_eq!(pdf.render(0).unwrap().into_luma8().into_raw(), [10, 6, 11, 7]);
+    }
+
+    #[test]
+    fn principal_scan_crop_is_in_page_space_after_placement() {
+        let mut doc = Document::with_version("1.5");
+        let scan = gray_scan(&mut doc, &(1..=12).collect::<Vec<_>>(), 4);
+        let resources = dictionary! { "XObject" => dictionary! { "Scan" => scan } };
+        // A quarter-turned source covers a 15x20 page rectangle. A narrow
+        // crop selects the middle column of the oriented 3x4 scan.
+        let contents = page_stream(&mut doc, b"q 0 20 -15 0 15 0 cm /Scan Do Q");
+        let mut pdf = pages(doc, resources, vec![contents.into()]);
+        pdf.doc.get_object_mut(pdf.pages[0]).unwrap().as_dict_mut().unwrap()
+            .set("CropBox", vec![5.into(), 0.into(), 10.into(), 20.into()]);
+        let raster = pdf.render(0).unwrap().into_luma8();
+        assert_eq!(raster.dimensions(), (1, 4));
+        assert_eq!(raster.into_raw(), [8, 7, 6, 5]);
     }
 
     #[test]
