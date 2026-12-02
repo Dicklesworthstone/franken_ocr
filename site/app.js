@@ -19,7 +19,7 @@ const pending = new Map(); // id -> {resolve, reject, timer}
 
 // Watchdogs catch "never", not "slow" — generous ceilings per call type.
 // recognize: hard archive pages measured at up to ~15 min in-tab (int4 wasm), so the ceiling is 30 min.
-const CEILINGS_MS = { init: 60_000, load: 10 * 60_000, recognize: 30 * 60_000, cancel: 5_000 };
+const CEILINGS_MS = { init: 60_000, load: 10 * 60_000, recognize: 30 * 60_000 };
 
 function call(type, payload = {}, transfer = []) {
   return new Promise((resolve, reject) => {
@@ -136,6 +136,8 @@ let documentIndex = null;
 let documentTotal = 0;
 let documentDone = 0;
 let cancelled = false;
+let workerCanInterrupt = false;
+let cancelWord = null; // shared with the worker for one Run, including all selected pages
 
 function resetRecognizeProgress() {
   recognizeProgress = { staff: 0, staves: 1, done: 0, stage: null };
@@ -295,7 +297,8 @@ async function boot() {
     $("reset-hint").hidden = false;
   }
   try {
-    const { info } = await call("init");
+    const { info, sharedCancel } = await call("init");
+    workerCanInterrupt = sharedCancel === true;
     $("route").textContent = `${info.detected_tier} / ${info.dense_route}`;
     setStatus("Engine ready. Load the model to begin.", "ok");
     $("load-model").disabled = false;
@@ -631,6 +634,9 @@ $("run").addEventListener("click", async () => {
   ++previewRequest;
   $("model-select").disabled = true;
   cancelled = false;
+  cancelWord = workerCanInterrupt && window.crossOriginIsolated && typeof SharedArrayBuffer === "function"
+    ? new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+    : null;
   refreshRunButton();
   $("cancel").hidden = false;
   resetRecognizeProgress();
@@ -642,15 +648,21 @@ $("run").addEventListener("click", async () => {
       await runSinglePage();
     }
   } catch (err) {
-    setStatus(`Recognition failed: ${err.message}`, "err");
+    if (cancelled) setStatus("Cancelled.", "warn");
+    else setStatus(`Recognition failed: ${err.message}`, "err");
   } finally {
     busy = false;
+    cancelWord = null;
     $("model-select").disabled = false;
     hideRecognizeProgress();
     $("cancel").hidden = true;
     refreshRunButton();
   }
 });
+
+function recognize(bytes, question) {
+  return call("recognize", { bytes, question, cancelBuffer: cancelWord?.buffer }, [bytes]);
+}
 
 async function runSinglePage() {
   clearResult();
@@ -660,7 +672,11 @@ async function runSinglePage() {
   const bytes = currentImage.bytes.slice(0);
   // Only SmolVLM2 reads a question; the worker ignores it for the other lanes.
   const question = modelId === "smolvlm2" ? $("question").value.trim() : "";
-  const { result, ms } = await call("recognize", { bytes, question }, [bytes]);
+  const { result, ms } = await recognize(bytes, question);
+  if (cancelled) {
+    setStatus("Cancelled.", "warn");
+    return;
+  }
   lastResult = { ...result, inputName: currentImage.name };
   renderResult(lastResult, ms);
   setStatus(`Done in ${(ms / 1000).toFixed(1)}s on this device.`, "ok");
@@ -709,6 +725,7 @@ async function runDocument() {
     try {
       ({ png } = await call("pdf-render-page", { page }));
     } catch (err) {
+      if (cancelled) break;
       row.state = "skipped";
       row.reason = err.message;
       paintLedger();
@@ -721,6 +738,7 @@ async function runDocument() {
     if (currentImage?.url) URL.revokeObjectURL(currentImage.url);
     const stem = currentPdf.name.replace(/\.pdf$/i, "");
     const bytes = await blob.arrayBuffer();
+    if (cancelled) break;
     currentImage = {
       bytes,
       url: URL.createObjectURL(blob),
@@ -735,7 +753,7 @@ async function runDocument() {
       // with `currentImage` for the preview, so it must not be the transferred
       // buffer — transferring detaches it.
       const owned = bytes.slice(0);
-      const { result } = await call("recognize", { bytes: owned, question }, [owned]);
+      const { result } = await recognize(owned, question);
       row.state = "done";
       row.output = result.output;
       row.chars = result.output.length;
@@ -791,10 +809,19 @@ async function runDocument() {
   );
 }
 $("cancel").addEventListener("click", () => {
-  // Stop the WHOLE document, not just the page in flight: the engine cancels
-  // the current forward, and the flag stops the loop from starting the next.
+  if (!busy || cancelled) return;
   cancelled = true;
-  call("cancel");
+  if (cancelWord) {
+    Atomics.store(cancelWord, 0, 1);
+    setStatus("Cancelling at the next engine checkpoint…", "warn");
+  } else {
+    setStatus(
+      currentPdf
+        ? "Stopping after the current page. Any completed pages will be kept."
+        : "Waiting for this image to finish. Its result will be discarded.",
+      "warn",
+    );
+  }
 });
 
 function renderResult(result, ms) {

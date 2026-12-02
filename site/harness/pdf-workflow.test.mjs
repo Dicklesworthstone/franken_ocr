@@ -5,10 +5,11 @@ import test from "node:test";
 async function verifyPdfWorkflow(source) {
   // The real app's picker, Run, Cancel and download handlers drive each case.
   // The worker returns page-number bytes so recognition can only see a rendered page.
-  async function playground({ pages, model = "unlimited-ocr", render, recognize }) {
+  async function playground({ pages, model = "unlimited-ocr", render, recognize, sharedCancel = false, isolated = true }) {
     const elements = new Map();
     const downloads = [];
     const reads = [];
+    const requests = [];
     const urls = new Map();
     let seq = 0;
     class Element {
@@ -45,11 +46,12 @@ async function verifyPdfWorkflow(source) {
       async arrayBuffer() { return this.parts[0].buffer; }
     }
     class Worker {
-      postMessage({ id, type, page, bytes }) {
+      postMessage({ id, type, page, bytes, cancelBuffer }) {
+        requests.push(type);
         Promise.resolve().then(() => {
           try {
             let payload = {};
-            if (type === "init") payload.info = {};
+            if (type === "init") payload = { info: {}, sharedCancel };
             if (type === "load") payload.model_id = model;
             if (type === "pdf-open") payload.info = { pages };
             if (type === "pdf-render-page") {
@@ -59,7 +61,7 @@ async function verifyPdfWorkflow(source) {
             if (type === "recognize") {
               const n = new Uint8Array(bytes)[0];
               reads.push(n);
-              const output = recognize ? recognize(n, el) : `transcript ${n}`;
+              const output = recognize ? recognize(n, el, cancelBuffer) : `transcript ${n}`;
               payload = { result: { model_id: model, output }, ms: 1 };
             }
             this.onmessage({ data: { id, type: `${type}:ok`, ...payload } });
@@ -70,7 +72,9 @@ async function verifyPdfWorkflow(source) {
       }
     }
     const dependencies = {
-      document, window: {}, localStorage: { getItem() {} }, Worker, Blob: TestBlob,
+      document, window: { crossOriginIsolated: isolated },
+      SharedArrayBuffer: isolated ? SharedArrayBuffer : undefined, Atomics,
+      localStorage: { getItem() {} }, Worker, Blob: TestBlob,
       URL: {
         createObjectURL(blob) {
           const id = `blob:${++seq}`;
@@ -89,14 +93,14 @@ async function verifyPdfWorkflow(source) {
     await el("consent-yes").click();
     const select = async (name, arrayBuffer = async () => new ArrayBuffer(1)) => {
       const picker = el("file-input");
-      picker.files = [{ name, type: "application/pdf", arrayBuffer }];
+      picker.files = [{ name, type: name.endsWith(".pdf") ? "application/pdf" : "image/png", arrayBuffer }];
       await picker.listeners.change({ target: picker });
     };
     const save = () => {
       el("download-xml").click();
       return downloads.at(-1);
     };
-    return { select, el, reads, downloads, save, run: () => el("run").click() };
+    return { select, el, reads, requests, downloads, save, run: () => el("run").click() };
   }
   function check(ok, reason) {
     if (!ok) throw new Error(reason);
@@ -156,6 +160,56 @@ async function verifyPdfWorkflow(source) {
   await cancel.run();
   check(String(cancel.reads) === "1,2" && /Cancelled after 1 of 3/.test(cancel.el("status").textContent), "cancellation changed page accounting");
   check(cancel.save().blob.parts[0] === "<!-- page 1 -->\n\nfirst", "cancellation lost the completed page");
+
+  let fallbackStatus;
+  let fallbackBuffer;
+  const finishPage = await playground({
+    pages: 3,
+    recognize(page, el, cancelBuffer) {
+      if (page === 2) {
+        fallbackBuffer = cancelBuffer;
+        el("cancel").click();
+        fallbackStatus = el("status").textContent;
+      }
+      return `read ${page}`;
+    },
+  });
+  await finishPage.select("fallback.pdf");
+  await finishPage.run();
+  check(!fallbackBuffer && /after the current page/i.test(fallbackStatus), "fallback concealed its page boundary");
+  check(String(finishPage.reads) === "1,2" && /2 of 3/.test(finishPage.el("status").textContent), "fallback started another page or discarded a completed page");
+  check(finishPage.save().blob.parts[0].endsWith("read 2"), "fallback lost its completed output");
+  check(!finishPage.requests.includes("cancel"), "a cancel message was queued behind the page");
+
+  for (const isolated of [true, false]) {
+    const words = [];
+    let immediateStatus;
+    const image = await playground({
+      pages: 1, sharedCancel: true, isolated,
+      recognize(_page, el, buffer) {
+        words.push(buffer);
+        if (words.length === 1) {
+          el("cancel").click();
+          immediateStatus = el("status").textContent;
+        }
+        return "finished";
+      },
+    });
+    await image.select("scan.png");
+    await image.run();
+    image.save();
+    if (isolated) {
+      check(Atomics.load(new Int32Array(words[0]), 0) === 1 && /checkpoint/.test(immediateStatus), "Cancel did not signal the active forward");
+    } else {
+      check(!words[0] && /discarded/.test(immediateStatus), "single-image fallback feedback is missing");
+    }
+    check(image.el("result-wrap").hidden && image.downloads.length === 0 && /Cancelled/.test(image.el("status").textContent), "late image result replaced cancellation");
+    await image.run();
+    check(image.save()?.name === "scan.md" && !image.requests.includes("cancel"), "warm model could not recognize the next input cleanly");
+    if (isolated) {
+      check(words[1] !== words[0] && Atomics.load(new Int32Array(words[1]), 0) === 0, "next run reused a stopped flag");
+    }
+  }
 
   const xml = '<?xml version="1.0"?><score-partwise/>';
   const score = await playground({ pages: 2, model: "tromr", recognize: () => xml });

@@ -117,6 +117,7 @@ function stage(name) {
 // text is the point) and so does the terminal count of a determinate stage.
 const PROGRESS_MIN_INTERVAL_MS = 200;
 let relayProgress = false;
+let cancelWord = null; // shared with the page while recognize_json occupies this worker
 let lastProgressPost = 0;
 let lastProgressStage = null;
 
@@ -124,6 +125,12 @@ function installProgressRelay() {
   if (typeof pkg?.set_progress_callback !== "function") return;
   pkg.set_progress_callback((stageName, current, total) => {
     if (!relayProgress) return;
+    // The worker cannot dispatch messages during recognize_json. Poll the page's
+    // atomic on every engine callback, including those dropped by the UI throttle.
+    if (cancelWord && Atomics.load(cancelWord, 0)) {
+      pkg.request_cancel();
+      return;
+    }
     const now = performance.now();
     const isNewStage = stageName !== lastProgressStage;
     const isStageEnd = total > 0 && current >= total;
@@ -164,7 +171,11 @@ async function dispatch(data) {
       }
       threads = 1; // the pool is armed after hydration, never before
       installProgressRelay();
-      return { info: JSON.parse(pkg.engine_info()), pkg: pkgDir, threaded };
+      const sharedCancel = self.crossOriginIsolated === true &&
+        typeof SharedArrayBuffer === "function" &&
+        typeof pkg.set_progress_callback === "function" &&
+        typeof pkg.request_cancel === "function";
+      return { info: JSON.parse(pkg.engine_info()), pkg: pkgDir, threaded, sharedCancel };
     }
     case "load": {
       const { MODELS } = await import(`./model-manifest.js?v=@SITEV@`);
@@ -287,16 +298,20 @@ async function dispatch(data) {
       lastProgressPost = 0;
       lastProgressStage = null;
       try {
+        cancelWord = data.cancelBuffer ? new Int32Array(data.cancelBuffer) : null;
+        if (cancelWord && Atomics.load(cancelWord, 0)) throw new Error("cancelled");
         const json = engine.recognize_json(new Uint8Array(data.bytes));
+        if (cancelWord && Atomics.load(cancelWord, 0)) throw new Error("cancelled");
         const ms = Math.round(performance.now() - t0);
         stage("ready");
         return { result: JSON.parse(json), ms };
       } finally {
         relayProgress = false;
+        cancelWord = null;
       }
     }
     case "cancel": {
-      // Cooperative: the decode loop observes the flag at its next token.
+      // Legacy messages can only run between synchronous forwards.
       pkg?.request_cancel();
       return {};
     }
