@@ -1106,12 +1106,22 @@ impl Weights {
         })
     }
 
-    /// Whether this load took the mmap backing, whose pages the kernel can
-    /// take back.
+    /// Whether every byte of this load is mapped and reclaimable by the kernel.
+    /// A shard that fell back to owned storage makes the whole artifact
+    /// conservatively non-reclaimable for the memory estimator.
     pub(super) fn is_mapped(&self) -> bool {
         #[cfg(feature = "mmap")]
         {
-            matches!(*self.bytes, Backing::Mapped(_))
+            match &*self.bytes {
+                Backing::Mapped(_) => true,
+                Backing::Segmented { segments, .. } => {
+                    !segments.is_empty()
+                        && segments
+                            .iter()
+                            .all(|segment| matches!(segment.bytes, SegmentBytes::Mapped(_)))
+                }
+                Backing::Owned(_) => false,
+            }
         }
         #[cfg(not(feature = "mmap"))]
         {
@@ -1326,6 +1336,18 @@ impl Weights {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.directory.is_empty()
+    }
+
+    /// Bytes held by the loaded artifact, including container headers.
+    ///
+    /// A segmented artifact counts every segment once; a raw checkpoint counts
+    /// every shard file rather than its small index JSON. This describes the
+    /// backing already in use, so it also works for byte-loaded models and does
+    /// not depend on the original path still naming the same file. Hydrated
+    /// tensors and other forward scratch are accounted for separately.
+    #[must_use]
+    pub fn storage_bytes(&self) -> u64 {
+        self.bytes.len()
     }
 
     /// Whether this was loaded from a `.focrq` container (vs. a safetensors
@@ -2492,6 +2514,8 @@ mod tests {
         let segmented =
             Weights::from_segments(split_at(&blob, &cuts)).expect("segmented blob loads");
 
+        assert_eq!(whole.storage_bytes(), blob.len() as u64);
+        assert_eq!(segmented.storage_bytes(), blob.len() as u64);
         assert_eq!(segmented.artifact_sha256(), whole.artifact_sha256());
 
         let names: Vec<String> = whole.names().map(str::to_owned).collect();
@@ -3296,7 +3320,10 @@ mod tests {
         let mapped =
             Weights::load_opened_with_mmap_policy(file, &tmp, true).expect("explicit mmap load");
         assert!(mapped.is_mapped(), "explicit mmap policy must map");
+        let expected_bytes = blob.len() as u64;
         let owned = Weights::from_bytes(blob).expect("owned parse");
+        assert_eq!(mapped.storage_bytes(), expected_bytes);
+        assert_eq!(owned.storage_bytes(), expected_bytes);
 
         let a: Vec<&str> = mapped.names().collect();
         let b: Vec<&str> = owned.names().collect();
@@ -3369,6 +3396,11 @@ mod tests {
 
         let _rules = test_rules::supply(&POSITION_IDS_RULE);
         let sharded = Weights::from_shard_bytes(&index, shards.clone()).expect("sharded load");
+        assert_eq!(
+            sharded.storage_bytes(),
+            shards.iter().map(|shard| shard.len() as u64).sum::<u64>(),
+            "all shard bytes count, including the headers and skipped I64 tensor"
+        );
         use sha2::{Digest, Sha256};
         let raw_sha = format!("{:x}", Sha256::digest(&plain));
         let single = Weights::from_bytes(plain).expect("plain-file load");
@@ -3444,20 +3476,47 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let mut mapped = Vec::new();
-        for (name, bytes) in index.shards().iter().zip(&shards) {
+        let mut mixed = Vec::new();
+        for (i, (name, bytes)) in index.shards().iter().zip(&shards).enumerate() {
             let path = dir.join(name);
             std::fs::write(&path, bytes).expect("write shard");
             let file = std::fs::File::open(&path).expect("open shard");
+            mixed.push(if i == 0 {
+                read_or_map(
+                    file.try_clone().expect("clone shard descriptor"),
+                    &path,
+                    true,
+                )
+                .expect("map first mixed shard")
+            } else {
+                SegmentBytes::Owned(bytes.clone())
+            });
             let segment = read_or_map(file, &path, true).expect("map shard");
             assert!(matches!(segment, SegmentBytes::Mapped(_)), "{segment:?}");
             mapped.push(segment);
         }
+        assert!(matches!(mixed[0], SegmentBytes::Mapped(_)));
+        assert!(matches!(mixed[1], SegmentBytes::Owned(_)));
         let _rules = test_rules::supply(&POSITION_IDS_RULE);
         let from_maps = Weights::from_shard_segments(&index, mapped).expect("mapped load");
+        let from_mixed = Weights::from_shard_segments(&index, mixed).expect("mixed load");
         let owned = Weights::from_shard_bytes(&index, shards).expect("owned load");
+        assert!(from_maps.is_mapped(), "all shard bytes are reclaimable");
+        assert!(!owned.is_mapped(), "owned shards cannot be reclaimed");
+        assert!(
+            !from_mixed.is_mapped(),
+            "an owned fallback prevents full reclamation"
+        );
+        assert_eq!(from_maps.storage_bytes(), owned.storage_bytes());
+        assert_eq!(from_mixed.storage_bytes(), owned.storage_bytes());
         for name in owned.names() {
             assert_eq!(
                 from_maps.tensor(name).expect("mapped").data,
+                owned.tensor(name).expect("owned").data,
+                "{name}"
+            );
+            assert_eq!(
+                from_mixed.tensor(name).expect("mixed").data,
                 owned.tensor(name).expect("owned").data,
                 "{name}"
             );
