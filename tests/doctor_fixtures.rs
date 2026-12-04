@@ -699,6 +699,251 @@ fn robot_health_verify_hashes_every_raw_shard_instead_of_only_the_index() {
     assert_eq!(model["artifact_verification"], "mismatch");
 }
 
+#[test]
+fn doctor_verify_shards_reports_a_truncated_pinned_source_without_mutation() {
+    use sha2::{Digest as _, Sha256};
+
+    let home = fresh_home("verify_single");
+    let directory = home.join("raw-source");
+    std::fs::create_dir_all(&directory).expect("raw directory");
+    let source = directory.join("model-00001-of-000001.safetensors");
+    let bytes = b"truncated";
+    std::fs::write(&source, bytes).expect("damaged canonical shard");
+    for input in [&directory, &source] {
+        let out = focr(
+            &home,
+            &[
+                "doctor",
+                "--verify-shards",
+                input.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report = json_stdout(&out);
+        assert_eq!(report["command"], "doctor.verify_shards");
+        assert_eq!(report["model_id"], "unlimited-ocr");
+        assert_eq!(report["verified"], false);
+        assert_eq!(
+            report["source_sha256"],
+            format!("{:x}", Sha256::digest(bytes))
+        );
+        let shard = &report["shards"][0];
+        assert_eq!(shard["name"], "model-00001-of-000001.safetensors");
+        assert_eq!(shard["size"], bytes.len());
+        assert_eq!(shard["expected_size"], 6_672_547_120u64);
+        assert_eq!(
+            shard["expected_sha256"],
+            "2bc48a7a110061ea58fff65d3169367eebe3aee371ca6968dc2219c1b2855fc6"
+        );
+        assert!(
+            shard["error"]
+                .as_str()
+                .unwrap()
+                .contains("model-00001-of-000001.safetensors")
+        );
+        assert_eq!(shard["verified"], false);
+        assert!(!report["errors"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(std::fs::read(&source).expect("left untouched"), bytes);
+    assert!(
+        !runs_dir(&home).exists(),
+        "verification does not create a repair run"
+    );
+    assert!(
+        !directory.join("tokenizer.json").exists(),
+        "no tokenizer is needed or downloaded"
+    );
+}
+
+#[test]
+fn doctor_verify_shards_hashes_every_v2_shard_and_reports_their_pins() {
+    use sha2::{Digest as _, Sha256};
+
+    let home = fresh_home("verify_multiple");
+    let directory = home.join("raw-source");
+    std::fs::create_dir_all(&directory).expect("raw directory");
+    let names = [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ];
+    let bytes = [
+        b"first damaged shard".as_slice(),
+        b"second damaged shard".as_slice(),
+    ];
+    for (name, bytes) in names.iter().zip(bytes) {
+        std::fs::write(directory.join(name), bytes).expect("damaged canonical shard");
+    }
+    let index = directory.join("model.safetensors.index.json");
+    let index_bytes = serde_json::to_vec(&serde_json::json!({
+        "metadata": {"total_size": 0}, "weight_map": {"a": names[0], "b": names[1]}
+    }))
+    .expect("index JSON");
+    std::fs::write(&index, &index_bytes).expect("index");
+    let out = focr(
+        &home,
+        &[
+            "doctor",
+            "--verify-shards",
+            directory.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json_stdout(&out);
+    assert_eq!(report["model_id"], "unlimited-ocr-2");
+    assert_eq!(report["verified"], false);
+    let shards = report["shards"].as_array().expect("source shard reports");
+    assert_eq!(shards.len(), 2, "{report}");
+    let mut combined = Sha256::new();
+    for (i, actual) in shards.iter().enumerate() {
+        let hash = Sha256::digest(bytes[i]);
+        combined.update(hash);
+        assert_eq!(actual["name"], names[i]);
+        assert_eq!(actual["sha256"], format!("{hash:x}"));
+        assert_eq!(
+            actual["expected_size"],
+            [4_998_430_312u64, 1_689_875_264][i]
+        );
+        assert_ne!(actual["sha256"], actual["expected_sha256"]);
+        assert_eq!(actual["verified"], false);
+        assert!(actual["error"].as_str().unwrap().contains(names[i]));
+        assert_eq!(std::fs::read(directory.join(names[i])).unwrap(), bytes[i]);
+    }
+    assert_eq!(
+        report["source_sha256"],
+        format!("{:x}", combined.finalize())
+    );
+    assert_ne!(
+        report["source_sha256"],
+        format!("{:x}", Sha256::digest(&index_bytes))
+    );
+    assert_eq!(std::fs::read(&index).unwrap(), index_bytes);
+    assert!(!runs_dir(&home).exists());
+}
+
+#[test]
+fn doctor_verify_shards_fails_closed_on_missing_and_invalid_indexes() {
+    let home = fresh_home("verify_refused");
+    let directory = home.join("raw-source");
+    std::fs::create_dir_all(&directory).expect("raw directory");
+    let index = directory.join("model.safetensors.index.json");
+    let known = directory.join("model-00001-of-000001.safetensors");
+    std::fs::write(&known, b"another damaged shard").expect("single source beside index");
+    let cases = [
+        (
+            serde_json::json!({"metadata":{"total_size":0}, "weight_map":{"w":"missing.safetensors"}}),
+            3,
+            "missing.safetensors",
+        ),
+        (
+            serde_json::json!({"metadata":{"total_size":0}, "weight_map":{"w":"../outside.safetensors"}}),
+            7,
+            "plain",
+        ),
+        (
+            serde_json::json!({"metadata":{"total_size":0}, "weight_map":{}}),
+            7,
+            "maps no tensors",
+        ),
+    ];
+    for (value, code, message) in cases {
+        let bytes = serde_json::to_vec(&value).expect("case JSON");
+        std::fs::write(&index, &bytes).expect("invalid source index");
+        let out = focr(
+            &home,
+            &[
+                "doctor",
+                "--verify-shards",
+                directory.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{out:?}"
+        );
+        assert_eq!(std::fs::read(&index).unwrap(), bytes);
+        assert_eq!(std::fs::read(&known).unwrap(), b"another damaged shard");
+    }
+    let malformed = b"not JSON";
+    std::fs::write(&index, malformed).expect("malformed index");
+    let out = focr(
+        &home,
+        &["doctor", "--verify-shards", directory.to_str().unwrap()],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "bad index must not fall through to the single shard: {out:?}"
+    );
+    assert_eq!(std::fs::read(&index).unwrap(), malformed);
+    assert!(!runs_dir(&home).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_verify_shards_follows_snapshot_symlinks_and_refuses_device_targets() {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::symlink;
+
+    let home = fresh_home("verify_symlink");
+    let directory = home.join("snapshot");
+    std::fs::create_dir_all(&directory).expect("snapshot directory");
+    let blob = home.join("blob");
+    let bytes = b"damaged cache blob";
+    std::fs::write(&blob, bytes).expect("cache blob");
+    let linked = directory.join("model-00001-of-000001.safetensors");
+    symlink(&blob, &linked).expect("HF-style linked source");
+    let out = focr(
+        &home,
+        &[
+            "doctor",
+            "--verify-shards",
+            directory.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a regular linked file can be hashed: {out:?}"
+    );
+    assert_eq!(
+        json_stdout(&out)["shards"][0]["sha256"],
+        format!("{:x}", Sha256::digest(bytes))
+    );
+    assert_eq!(std::fs::read(&blob).unwrap(), bytes);
+
+    let device = home.join("device.safetensors");
+    symlink("/dev/zero", &device).expect("nonregular source target");
+    let out = focr(
+        &home,
+        &["doctor", "--verify-shards", device.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a regular file"),
+        "{out:?}"
+    );
+
+    // A nonregular index must not be bypassed to the regular single shard
+    // beside it, even though the ordinary model resolver can find that shard.
+    symlink("/dev/zero", directory.join("model.safetensors.index.json"))
+        .expect("nonregular index target");
+    let out = focr(
+        &home,
+        &["doctor", "--verify-shards", directory.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a regular file"),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read(&blob).unwrap(), bytes);
+}
+
 /// A nonregular artifact must not block either the resolver's recipe probe,
 /// an empty package's diagnostic placeholder, or explicit index verification.
 #[cfg(unix)]

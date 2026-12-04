@@ -95,6 +95,16 @@ pub(crate) fn source_shards(census: TensorCensus) -> &'static [(&'static str, &'
     }
 }
 
+/// Whole-file byte sizes corresponding to [`source_shards`], in index order.
+/// Doctor's explicit source verification uses the same pins as conversion.
+#[cfg(feature = "native")]
+pub(crate) fn source_shard_sizes(census: TensorCensus) -> &'static [u64] {
+    match census {
+        TensorCensus::UnlimitedOcrV1 => &[SOURCE_FILE_SIZE],
+        TensorCensus::UnlimitedOcrV2 => &V2_SOURCE_SHARD_SIZES,
+    }
+}
+
 /// The I64 tensors `census` accepts only to verify and skip (D8).
 pub(crate) fn int64_rules(census: TensorCensus) -> &'static [Int64Rule] {
     match census {

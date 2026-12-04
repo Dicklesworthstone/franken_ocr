@@ -434,6 +434,7 @@ fn verify_model_health(health: &mut crate::native_engine::ModelHealth) {
 pub struct SourceShardVerification {
     pub name: String,
     pub size: u64,
+    pub expected_size: Option<u64>,
     pub sha256: String,
     pub expected_sha256: Option<String>,
     pub verified: bool,
@@ -467,7 +468,8 @@ pub struct ShardVerification {
 /// [`FocrError::ModelNotFound`] (exit 3) for missing/unreadable files;
 /// [`FocrError::FormatMismatch`] (exit 7) for an invalid index, nonregular
 /// file, converted artifact, or a checkpoint without identifiable source
-/// pins; [`FocrError::Cancelled`] (exit 6) on cooperative shutdown. A
+/// pins, or a source changed during verification; [`FocrError::Cancelled`]
+/// (exit 6) or [`FocrError::Timeout`] on cooperative shutdown. A
 /// successfully hashed but mismatched checkpoint returns a report
 /// with `verified: false` (the CLI exits 1).
 pub fn verify_shards(path: &Path) -> FocrResult<ShardVerification> {
@@ -486,13 +488,31 @@ pub fn verify_shards(path: &Path) -> FocrResult<ShardVerification> {
             })?
             .join(path)
     };
-    std::fs::metadata(&path).map_err(|error| {
+    let metadata = std::fs::metadata(&path).map_err(|error| {
         FocrError::ModelNotFound(format!(
             "cannot stat checkpoint {}: {error}",
             path.display()
         ))
     })?;
-    let resolved = native_engine::OcrModel::resolve_model(&path)?;
+    let resolved = if metadata.is_dir() {
+        let index = path.join(shards::SHARD_INDEX_NAME);
+        // An existing index is authoritative even when its target is invalid.
+        // The loader's regular-file probe must not bypass it to another shard.
+        match std::fs::symlink_metadata(&index) {
+            Ok(_) => index,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                native_engine::OcrModel::resolve_model(&path)?
+            }
+            Err(error) => {
+                return Err(FocrError::ModelNotFound(format!(
+                    "cannot stat checkpoint index {}: {error}",
+                    index.display()
+                )));
+            }
+        }
+    } else {
+        native_engine::OcrModel::resolve_model(&path)?
+    };
     native_engine::validate_model_file_type(&resolved)?;
     let source = shards::SourceShards::open(&resolved)?;
     for (_, file) in source.files() {
@@ -513,12 +533,19 @@ pub fn verify_shards(path: &Path) -> FocrResult<ShardVerification> {
         }
     }
 
-    let from_header = native_engine::read_source_headers(&source)
-        .and_then(|(header, _)| native_engine::conversion_arch(None, &header));
+    let from_header = native_engine::read_source_headers(&source).and_then(|(header, prefixes)| {
+        native_engine::conversion_arch(None, &header).map(|arch| (arch, prefixes))
+    });
+    if let Err(
+        error @ (FocrError::ModelNotFound(_) | FocrError::Cancelled | FocrError::Timeout(_)),
+    ) = from_header
+    {
+        return Err(error);
+    }
     let arch = from_header
         .as_ref()
         .ok()
-        .copied()
+        .map(|(arch, _)| *arch)
         .filter(|arch| arch.tensor_census().is_some())
         .or_else(|| {
             model_arch::registry().iter().copied().find(|arch| {
@@ -540,44 +567,31 @@ pub fn verify_shards(path: &Path) -> FocrResult<ShardVerification> {
                 resolved.display()
             ))
         })?;
-    let pins = unlimited_ocr_census::source_shards(arch.tensor_census().ok_or_else(|| {
+    let census = arch.tensor_census().ok_or_else(|| {
         FocrError::FormatMismatch(format!("{} has no pinned source shards", arch.id()))
-    })?);
+    })?;
+    let pins = unlimited_ocr_census::source_shards(census);
+    let pin_sizes = unlimited_ocr_census::source_shard_sizes(census);
+    if pins.len() != pin_sizes.len() {
+        return Err(FocrError::Other(anyhow::anyhow!(
+            "{} source pin sizes do not match its shard list",
+            arch.id()
+        )));
+    }
 
     // Use the source plan already inspected above, not a second read of the
     // index that could name different files. Only one fixed-size hash buffer
     // is live; a multi-gigabyte shard is never retained in memory.
-    let mut digests = Vec::with_capacity(source.files().len());
-    for (name, path) in source.files() {
-        crate::cancel_checkpoint()?;
-        native_engine::validate_model_file_type(path)?;
-        let file = std::fs::File::open(path).map_err(|error| {
-            FocrError::ModelNotFound(format!("cannot read {}: {error}", path.display()))
-        })?;
-        let metadata = file.metadata().map_err(|error| {
-            FocrError::ModelNotFound(format!("cannot stat {}: {error}", path.display()))
-        })?;
-        if !metadata.is_file() {
-            return Err(FocrError::FormatMismatch(format!(
-                "{} is not a regular source shard",
-                path.display()
-            )));
-        }
-        let (size, sha256) = shards::stream_sha256(file, path, |_| crate::cancel_checkpoint())?;
-        if size != metadata.len() {
-            return Err(FocrError::FormatMismatch(format!(
-                "{} changed size while it was hashed ({} -> {size} bytes)",
-                path.display(),
-                metadata.len()
-            )));
-        }
-        digests.push(shards::ShardDigest {
-            name: name.clone(),
-            size,
-            sha256,
-        });
-    }
-    let shards = compare_source_shards(&digests, pins);
+    let digests = hash_source_shards(
+        &source,
+        &resolved,
+        from_header
+            .as_ref()
+            .ok()
+            .map(|(_, prefixes)| prefixes.as_slice()),
+        crate::cancel_checkpoint,
+    )?;
+    let shards = compare_source_shards(&digests, pins, pin_sizes);
     let mut errors = Vec::new();
     if let Err(error) = from_header {
         // The names let us diagnose damaged bytes, but cannot certify an
@@ -614,24 +628,28 @@ pub fn verify_shards(path: &Path) -> FocrResult<ShardVerification> {
 fn compare_source_shards(
     digests: &[crate::native_engine::shards::ShardDigest],
     pins: &[(&str, &str)],
+    pin_sizes: &[u64],
 ) -> Vec<SourceShardVerification> {
     digests
         .iter()
         .map(|digest| {
             // A complete single-shard checkpoint may be renamed. In an indexed
             // checkpoint the shard names, not just their positions, bind the pins.
-            let expected = if pins.len() == 1 && digests.len() == 1 {
-                pins.first()
+            let position = if pins.len() == 1 && digests.len() == 1 {
+                Some(0)
             } else {
-                pins.iter().find(|(name, _)| *name == digest.name)
-            }
-            .map(|(_, hash)| *hash);
+                pins.iter().position(|(name, _)| *name == digest.name)
+            };
+            let expected = position
+                .and_then(|position| pins.get(position).zip(pin_sizes.get(position)))
+                .map(|((_, hash), size)| (*hash, *size));
             let actual = digest.sha256_hex();
-            let verified = expected == Some(actual.as_str());
+            let verified = expected == Some((actual.as_str(), digest.size));
             let error = match expected {
-                Some(expected) if !verified => Some(format!(
-                    "{} has SHA-256 {actual}, expected pinned SHA-256 {expected}",
-                    digest.name
+                Some((expected, size)) if !verified => Some(format!(
+                    "{} has {} bytes and SHA-256 {actual}, expected {size} bytes and \
+                     pinned SHA-256 {expected}",
+                    digest.name, digest.size
                 )),
                 None => Some(format!("{} has no pinned source SHA-256", digest.name)),
                 _ => None,
@@ -639,13 +657,147 @@ fn compare_source_shards(
             SourceShardVerification {
                 name: digest.name.clone(),
                 size: digest.size,
+                expected_size: expected.map(|(_, size)| size),
                 sha256: actual,
-                expected_sha256: expected.map(str::to_owned),
+                expected_sha256: expected.map(|(hash, _)| hash.to_owned()),
                 verified,
                 error,
             }
         })
         .collect()
+}
+
+/// Hash the inspected source plan while checking that its files and index
+/// remain the same. The callback is the production cancellation checkpoint;
+/// tests use it to exercise deterministic changes during streaming.
+fn hash_source_shards(
+    source: &crate::native_engine::shards::SourceShards,
+    checkpoint_path: &Path,
+    prefixes: Option<&[Vec<u8>]>,
+    mut checkpoint: impl FnMut() -> FocrResult<()>,
+) -> FocrResult<Vec<crate::native_engine::shards::ShardDigest>> {
+    use crate::native_engine::{self, shards};
+    use std::io::Read as _;
+
+    let mut digests = Vec::with_capacity(source.files().len());
+    let mut versions = Vec::with_capacity(source.files().len());
+    for (position, (name, path)) in source.files().iter().enumerate() {
+        checkpoint()?;
+        native_engine::validate_model_file_type(path)?;
+        let file = std::fs::File::open(path).map_err(|error| {
+            FocrError::ModelNotFound(format!("cannot read {}: {error}", path.display()))
+        })?;
+        let before = file.metadata().map_err(|error| {
+            FocrError::ModelNotFound(format!("cannot stat {}: {error}", path.display()))
+        })?;
+        if !before.is_file() {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} is not a regular source shard",
+                path.display()
+            )));
+        }
+        let prefix = prefixes.and_then(|prefixes| prefixes.get(position));
+        let mut prefix_read = 0usize;
+        let mut prefix_changed = false;
+        // One extra byte detects growth without following an append-only
+        // writer indefinitely. Retain the descriptor for its metadata check.
+        let (size, sha256) = shards::stream_sha256(
+            (&file).take(before.len().saturating_add(1)),
+            path,
+            |chunk| {
+                checkpoint()?;
+                if let Some(prefix) = prefix {
+                    let take = chunk.len().min(prefix.len() - prefix_read);
+                    prefix_changed |= chunk[..take] != prefix[prefix_read..prefix_read + take];
+                    prefix_read += take;
+                }
+                Ok(())
+            },
+        )?;
+        checkpoint()?;
+        if size != before.len() {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} changed size while it was hashed ({} -> {size} bytes)",
+                path.display(),
+                before.len()
+            )));
+        }
+        if prefix_changed || prefix.is_some_and(|prefix| prefix_read != prefix.len()) {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} header changed between validation and hashing",
+                path.display()
+            )));
+        }
+        let after = file.metadata().map_err(|error| {
+            FocrError::ModelNotFound(format!("cannot stat {}: {error}", path.display()))
+        })?;
+        if !same_source_file(&before, &after) {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} changed while it was hashed",
+                path.display()
+            )));
+        }
+        digests.push(shards::ShardDigest {
+            name: name.clone(),
+            size,
+            sha256,
+        });
+        versions.push(before);
+    }
+    // Earlier files may change while later shards are read. Following the
+    // supplied paths also detects retargeted HF snapshot symlinks.
+    for ((_, path), before) in source.files().iter().zip(versions) {
+        checkpoint()?;
+        let after = std::fs::metadata(path).map_err(|error| {
+            FocrError::ModelNotFound(format!("cannot stat {}: {error}", path.display()))
+        })?;
+        if !same_source_file(&before, &after) {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} changed while its source shards were verified",
+                path.display()
+            )));
+        }
+    }
+    if let Some(index) = source.index() {
+        checkpoint()?;
+        native_engine::validate_model_file_type(checkpoint_path)?;
+        if &shards::read_index(checkpoint_path)? != index {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} changed while its source shards were verified",
+                checkpoint_path.display()
+            )));
+        }
+    }
+    Ok(digests)
+}
+
+/// Compare the target file, not the spelling of a snapshot symlink. Unix
+/// change time catches same-size writes even if mtime is restored, and the
+/// device/inode pair detects replacement of the supplied path.
+fn same_source_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if !after.is_file()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || before
+            .created()
+            .ok()
+            .zip(after.created().ok())
+            .is_some_and(|(left, right)| left != right)
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn detect_stale_focrq_format(root: &DoctorRoot, out: &mut Vec<Finding>) {
@@ -1485,8 +1637,11 @@ pub fn robot_docs() -> String {
 
 #[cfg(test)]
 mod shard_verification_tests {
-    use super::compare_source_shards;
-    use crate::native_engine::shards::ShardDigest;
+    use super::*;
+    use crate::native_engine::{
+        read_source_headers,
+        shards::{ShardDigest, SourceShards},
+    };
     use sha2::{Digest as _, Sha256};
 
     #[test]
@@ -1522,12 +1677,12 @@ mod shard_verification_tests {
             },
         ];
         assert!(
-            compare_source_shards(&digests, &pins)
+            compare_source_shards(&digests, &pins, &[6, 5])
                 .iter()
                 .all(|shard| shard.verified)
         );
         digests[1].sha256[0] ^= 1;
-        let verdicts = compare_source_shards(&digests, &pins);
+        let verdicts = compare_source_shards(&digests, &pins, &[6, 5]);
         assert!(verdicts[0].verified);
         assert!(!verdicts[1].verified);
         assert!(
@@ -1538,7 +1693,7 @@ mod shard_verification_tests {
                 .contains("b.safetensors")
         );
         digests[0].name = "unlisted.safetensors".into();
-        let verdicts = compare_source_shards(&digests, &pins);
+        let verdicts = compare_source_shards(&digests, &pins, &[6, 5]);
         assert!(!verdicts[0].verified);
         assert!(verdicts[0].expected_sha256.is_none());
     }
@@ -1553,16 +1708,324 @@ mod shard_verification_tests {
             size: 10,
             sha256,
         }];
-        assert!(compare_source_shards(&digests, &pins)[0].verified);
+        assert!(compare_source_shards(&digests, &pins, &[10])[0].verified);
         digests.push(ShardDigest {
             name: "extra.safetensors".into(),
             size: 10,
             sha256,
         });
         assert!(
-            compare_source_shards(&digests, &pins)
+            compare_source_shards(&digests, &pins, &[10])
                 .iter()
                 .all(|shard| !shard.verified)
+        );
+    }
+
+    struct Fixture {
+        directory: PathBuf,
+        index: PathBuf,
+        bytes: [Vec<u8>; 2],
+        hashes: [String; 2],
+    }
+
+    fn shard(name: &str, value: f32) -> Vec<u8> {
+        let mut header = serde_json::Map::new();
+        header.insert(
+            name.into(),
+            serde_json::json!({
+                "dtype": "F32", "shape": [1], "data_offsets": [0, 4],
+            }),
+        );
+        let header = serde_json::to_vec(&header).expect("tensor header");
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header);
+        bytes.extend(value.to_le_bytes());
+        bytes
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let directory = std::env::temp_dir().join(format!(
+                "focr_verify_shards_{tag}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos(),
+            ));
+            std::fs::create_dir_all(&directory).expect("source directory");
+            let bytes = [shard("tensor_a", 1.0), shard("tensor_b", 2.0)];
+            for (name, bytes) in ["model-a.safetensors", "model-b.safetensors"]
+                .iter()
+                .zip(&bytes)
+            {
+                std::fs::write(directory.join(name), bytes).expect("source shard");
+            }
+            let index = directory.join(crate::native_engine::shards::SHARD_INDEX_NAME);
+            std::fs::write(&index, serde_json::to_vec(&serde_json::json!({
+                "metadata": {"total_size": 8},
+                "weight_map": {"tensor_a": "model-a.safetensors", "tensor_b": "model-b.safetensors"},
+            })).expect("index JSON")).expect("source index");
+            let hashes = bytes
+                .each_ref()
+                .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+            Self {
+                directory,
+                index,
+                bytes,
+                hashes,
+            }
+        }
+
+        fn digests(
+            &self,
+            checkpoint: impl FnMut() -> FocrResult<()>,
+        ) -> FocrResult<Vec<ShardDigest>> {
+            let source = SourceShards::open(&self.index)?;
+            let (_, prefixes) = read_source_headers(&source)?;
+            hash_source_shards(&source, &self.index, Some(&prefixes), checkpoint)
+        }
+
+        fn verdicts(&self, digests: &[ShardDigest]) -> Vec<SourceShardVerification> {
+            let pins = [
+                ("model-a.safetensors", self.hashes[0].as_str()),
+                ("model-b.safetensors", self.hashes[1].as_str()),
+            ];
+            let sizes = self.bytes.each_ref().map(|bytes| bytes.len() as u64);
+            compare_source_shards(digests, &pins, &sizes)
+        }
+    }
+
+    #[test]
+    fn source_verification_matches_every_shard_and_the_combined_identity() {
+        let fixture = Fixture::new("intact");
+        let digests = fixture.digests(|| Ok(())).expect("stable source");
+        let verdicts = fixture.verdicts(&digests);
+        let mut combined = Sha256::new();
+        for (index, verdict) in verdicts.iter().enumerate() {
+            assert!(verdict.verified, "{verdict:?}");
+            assert_eq!(verdict.sha256, fixture.hashes[index]);
+            assert_eq!(
+                verdict.expected_size,
+                Some(fixture.bytes[index].len() as u64)
+            );
+            combined.update(Sha256::digest(&fixture.bytes[index]));
+            assert_eq!(
+                std::fs::read(fixture.directory.join(&verdict.name)).unwrap(),
+                fixture.bytes[index]
+            );
+        }
+        let expected: [u8; 32] = combined.finalize().into();
+        assert_eq!(
+            crate::native_engine::shards::source_sha256(&digests),
+            expected
+        );
+        // A digest match alone must not bypass the registered size pin.
+        let pins = [(digests[0].name.as_str(), fixture.hashes[0].as_str())];
+        let wrong_size = compare_source_shards(&digests[..1], &pins, &[1]);
+        assert!(!wrong_size[0].verified);
+        assert_eq!(wrong_size[0].expected_size, Some(1));
+    }
+
+    #[test]
+    fn one_flipped_payload_byte_fails_only_the_corrupted_shard() {
+        let fixture = Fixture::new("flipped");
+        let clean = fixture.digests(|| Ok(())).unwrap();
+        let mut damaged = fixture.bytes[1].clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let path = fixture.directory.join("model-b.safetensors");
+        std::fs::write(&path, &damaged).unwrap();
+        let digests = fixture
+            .digests(|| Ok(()))
+            .expect("corrupt payload with stable header");
+        let verdicts = fixture.verdicts(&digests);
+        assert!(verdicts[0].verified);
+        assert!(!verdicts[1].verified);
+        assert_eq!(verdicts[1].size, clean[1].size);
+        assert_eq!(
+            verdicts[1].expected_sha256.as_deref(),
+            Some(fixture.hashes[1].as_str())
+        );
+        assert!(
+            verdicts[1]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("model-b.safetensors")
+        );
+        assert_ne!(
+            crate::native_engine::shards::source_sha256(&digests),
+            crate::native_engine::shards::source_sha256(&clean)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), damaged);
+    }
+
+    #[test]
+    fn header_and_index_changes_during_verification_cannot_pass() {
+        for (tag, index_changed) in [("header", false), ("index", true)] {
+            let fixture = Fixture::new(tag);
+            let mut checkpoints = 0;
+            let error = fixture
+                .digests(|| {
+                    checkpoints += 1;
+                    if checkpoints == 1 {
+                        if index_changed {
+                            let mut index: serde_json::Value =
+                                serde_json::from_slice(&std::fs::read(&fixture.index).unwrap())
+                                    .unwrap();
+                            index["metadata"]["total_size"] = 12.into();
+                            std::fs::write(&fixture.index, serde_json::to_vec(&index).unwrap())
+                                .unwrap();
+                        } else {
+                            std::fs::write(
+                                fixture.directory.join("model-a.safetensors"),
+                                shard("tensor_c", 1.0),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    Ok(())
+                })
+                .expect_err("changed source plan must fail closed");
+            assert!(matches!(error, FocrError::FormatMismatch(_)), "{error}");
+            assert!(
+                error.to_string().contains(if index_changed {
+                    "index.json changed"
+                } else {
+                    "header changed"
+                }),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_verification_rejects_edits_to_already_hashed_bytes() {
+        for (tag, mutate_at) in [("during_read", 2), ("later_shard", 5)] {
+            let fixture = Fixture::new(tag);
+            let path = fixture.directory.join("model-a.safetensors");
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let mut damaged = fixture.bytes[0].clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            let mut checkpoints = 0;
+            let error = fixture
+                .digests(|| {
+                    checkpoints += 1;
+                    if checkpoints == mutate_at {
+                        std::fs::write(&path, &damaged).unwrap();
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)
+                            .unwrap()
+                            .set_modified(modified + std::time::Duration::from_secs(1))
+                            .unwrap();
+                    }
+                    Ok(())
+                })
+                .expect_err("already-hashed bytes changed");
+            assert!(checkpoints >= mutate_at);
+            assert!(
+                matches!(error, FocrError::FormatMismatch(_)),
+                "{tag}: {error}"
+            );
+            assert!(error.to_string().contains("changed"), "{error}");
+            assert_eq!(std::fs::read(path).unwrap(), damaged);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_verification_rejects_retargeted_snapshot_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("retargeted");
+        let path = fixture.directory.join("model-a.safetensors");
+        let original = fixture.directory.join("original-blob");
+        std::fs::rename(&path, &original).unwrap();
+        symlink(&original, &path).unwrap();
+        assert!(
+            fixture
+                .verdicts(&fixture.digests(|| Ok(())).unwrap())
+                .iter()
+                .all(|shard| shard.verified)
+        );
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut damaged = fixture.bytes[0].clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let replacement = fixture.directory.join("replacement-blob");
+        std::fs::write(&replacement, &damaged).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let link = fixture.directory.join("replacement-link");
+        symlink(&replacement, &link).unwrap();
+        let mut checkpoints = 0;
+        let error = fixture
+            .digests(|| {
+                checkpoints += 1;
+                if checkpoints == 2 {
+                    std::fs::rename(&link, &path).unwrap();
+                }
+                Ok(())
+            })
+            .expect_err("same-size, same-mtime replacement must fail");
+        assert!(matches!(error, FocrError::FormatMismatch(_)), "{error}");
+        assert!(error.to_string().contains("changed"));
+        assert_eq!(std::fs::read(original).unwrap(), fixture.bytes[0]);
+        assert_eq!(std::fs::read(path).unwrap(), damaged);
+    }
+
+    #[test]
+    fn source_verification_preserves_in_stream_cancellation() {
+        let fixture = Fixture::new("cancelled");
+        let mut checkpoints = 0;
+        let error = fixture
+            .digests(|| {
+                checkpoints += 1;
+                if checkpoints == 2 {
+                    Err(FocrError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("streaming cancellation");
+        assert!(matches!(error, FocrError::Cancelled), "{error}");
+        assert_eq!(checkpoints, 2);
+    }
+
+    #[test]
+    fn growing_source_is_bounded_to_its_initial_size_plus_one() {
+        use std::io::Write as _;
+        let fixture = Fixture::new("growing");
+        let path = fixture.directory.join("model-a.safetensors");
+        let mut checkpoints = 0;
+        let error = fixture
+            .digests(|| {
+                checkpoints += 1;
+                if matches!(checkpoints, 2 | 3) {
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap()
+                        .write_all(&[0; 4096])
+                        .unwrap();
+                }
+                Ok(())
+            })
+            .expect_err("growing source must fail after a bounded read");
+        assert!(matches!(error, FocrError::FormatMismatch(_)), "{error}");
+        assert_eq!(
+            checkpoints, 4,
+            "open, original bytes, one extra byte, final checkpoint"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("-> {} bytes", fixture.bytes[0].len() + 1)),
+            "{error}"
         );
     }
 }
