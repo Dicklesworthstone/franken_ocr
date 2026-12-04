@@ -34,5 +34,13 @@
 "uocr2_windowed" = { kind = "regenerated-committed", script = "scripts/extract_uocr2_windowed_fixtures.py", note = "U2-D2a windowed SGLang oracle runs compacted (U2-D2b): per run the plan, forced fallbacks and bodies; per window the copy plan, forced and generated ids, retention and the sha256 of each per-row coordinate array. The dumps live off-tree (PROVENANCE.md, \"Windowed SGLang oracle runs\")" }
 "cjk_stream" = { kind = "regenerated-committed", script = "scripts/gen_cjk_stream_fixture.py", note = "two rendered Chinese-text pages whose rarer characters the v1 tokenizer splits across byte tokens; the armed U2-X1 multi-page streaming test (Hiragino Sans GB, macOS)" }
 "lilypond_selectable_text.pdf" = { kind = "committed", note = "real LilyPond-generated PDF with selectable text; exact-text + opaque-music-glyph golden for src/pdf_text.rs (added by eea10a5)" }
+"jpeg_pdf_decode.pdf" = { kind = "committed", note = "JPEG Adobe CMYK/YCCK and ICC component Decode regression pages for src/pdf_jpeg.rs" }
+"mapped_truetype.pdf" = { kind = "committed", note = "compressed TrueType and CID glyph maps at declared PDF widths for src/pdf_vector.rs" }
+"mixed_text_and_scan.pdf" = { kind = "committed", note = "embedded text, scanned, blank and mixed pages for text extraction and OCR fallback in tests/mixed_pdf.rs" }
+"reportlab_ascii85_scans.pdf" = { kind = "committed", note = "ReportLab 4.4.9 ASCII85-wrapped JPEG scan pages for native decoding in src/pdf.rs" }
+"scan_decode_samples.pdf" = { kind = "committed", note = "packed scan component Decode mappings before palette lookup and color conversion for src/pdf.rs" }
+"scan_group3_fax.pdf" = { kind = "committed", note = "libtiff Group 3 fax strips with optional markers, mixed coding and makeup runs for src/pdf_fax.rs" }
+"scan_icc_alternates.pdf" = { kind = "committed", note = "ICCBased scan device alternates, component ranges and malformed profile declarations for src/pdf.rs" }
+"scan_predictors.pdf" = { kind = "committed", note = "Flate/LZW scans with TIFF and PNG predictors, packed samples and malformed rows for src/pdf.rs" }
 "PROVENANCE.md" = { kind = "committed", note = "this catalogue's prose twin" }
 "MANIFEST.toml" = { kind = "committed", note = "this file" }

@@ -924,6 +924,7 @@ focr robot health                            # model present? arch features? thr
 focr robot backends                          # detected SIMD tiers + core count
 focr robot selftest                          # int8 kernel vs scalar oracle on this host
 focr robot triage                            # quick_ref + health + recommendations + commands
+focr robot triage book.pdf                   # page count, model advice and v1 context estimate
 ```
 
 `focr robot selftest` runs the selected dense-int8 implementation against the bit-identical scalar oracle across a shape battery, including the worst-case `K=6848` i32-accumulation overflow case, and emits one JSON verdict; it exits 1 on either numeric divergence or a route-trace mismatch. The payload separates `hardware_selected` from the effective `selected` route and lists the branch-derived `executed_routes`. `oracle_independent=false` is explicit for scalar/autovec because those paths invoke the oracle implementation itself. Set `FOCR_FORCE_ARCH` to verify each available intrinsic tier independently.
@@ -932,6 +933,15 @@ focr robot triage                            # quick_ref + health + recommendati
 checkout or host. It returns one JSON object with a compact command reference,
 the live health payload, state-aware next commands, command templates, and the
 exit-code dictionary.
+
+Give triage an image, PDF, multipage TIFF or directory of page images to inspect
+its headers and page list before OCR. For documents over 10 pages it recommends
+a ready Unlimited-OCR-2 artifact, or `focr pull unlimited-ocr-2` if none is ready,
+followed by a command for windowed document mode. The JSON includes both a quoted
+POSIX command and a shell-independent argument array. Its v1 context estimate
+states the assumed output length and distinguishes a dense-document estimate
+from visual tokens that already exhaust the 32,768-position limit. Triage does
+not decode pixels, load model weights, download files or record an OCR run.
 
 For TrOMR music runs, robot mode adds a `staff` event before `run_complete` for
 each detected staff. The event carries the 1-based staff index, total detected

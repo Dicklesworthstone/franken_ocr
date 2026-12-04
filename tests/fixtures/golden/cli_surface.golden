@@ -99,6 +99,7 @@ focr robot quant-config
 focr robot quant-config <artifact> Set value=ARTIFACT required
 focr robot selftest
 focr robot triage
+focr robot triage <input> Set value=INPUT
 focr runs
 focr runs --id Set value=ID
 focr runs --limit Set value=LIMIT default=20

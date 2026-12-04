@@ -9,13 +9,16 @@ A step that needs an artifact skips with success when it is absent. Decoding
 steps beyond what the token golden gate covers run only with FOCR_E2E_LONG=1,
 and `focr pull` only with FOCR_E2E_NETWORK=1:
 
-    scripts/uocr2_e2e.sh                      # fast steps: h refused, j, k, l
+    scripts/uocr2_e2e.sh                      # fast steps: h refused, j, k, l, p
     FOCR_E2E_LONG=1 scripts/uocr2_e2e.sh      # every step, required at milestone exits
 
 Artifacts: FOCR_E2E_V2_MODEL and FOCR_E2E_V1_MODEL, each beside its
 tokenizer.json, or the newest match in FOCR_MODEL_DIR and
 ~/.cache/franken_ocr/models. Pages: FOCR_CORPUS_DIR (default
 ~/.cache/franken_ocr/corpus/pages).
+
+Step p uses tiny synthetic model headers, a foreign tokenizer sidecar, and a
+metadata-only PDF to check diagnostics without model weights or inference.
 
 Each run gets its own HOME and FOCR_MODEL_PATH=/nonexistent, so nothing can
 fall back to another model, and steps name their artifact with --model. The
@@ -384,6 +387,11 @@ def write_pdf(pages: list[Path], path: Path) -> None:
             + bytes(idat)
             + b"\nendstream"
         )
+    write_pdf_objects(objects, path)
+
+
+def write_pdf_objects(objects: list[bytes], path: Path) -> None:
+    """Write numbered PDF objects with a complete cross-reference table."""
     with path.open("wb") as out:
         out.write(b"%PDF-1.5\n")
         offsets = []
@@ -398,6 +406,20 @@ def write_pdf(pages: list[Path], path: Path) -> None:
             b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
             % (len(objects) + 1, xref)
         )
+
+
+def write_metadata_pdf(page_count: int, path: Path) -> None:
+    """A valid PDF page tree with no content streams or raster payloads."""
+    kids = " ".join(f"{3 + page} 0 R" for page in range(page_count))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Count {page_count} /Kids [{kids}] >>".encode(),
+    ]
+    objects.extend(
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"
+        for _ in range(page_count)
+    )
+    write_pdf_objects(objects, path)
 
 
 def step_c_twenty_pages(step: Step) -> None:
@@ -616,6 +638,134 @@ def step_l_v1_reporting(step: Step) -> None:
     step.check(line in run.stderr, "the warning did not reach stderr")
 
 
+def write_health_artifact(directory: Path, model_id: str) -> Path:
+    """Match FocrqBuilder's small BF16 header fixture, without real weights."""
+    notices = {
+        "unlimited-ocr": "Baidu Unlimited-OCR - Copyright (c) 2026 Baidu, MIT License",
+        "unlimited-ocr-2": "Baidu Unlimited-OCR-2 - Copyright (c) 2026 Baidu, MIT License",
+    }
+    header: dict[str, Any] = {
+        "arch_target": 0,
+        "format_version": 1,
+        "license_notice": notices[model_id],
+    }
+    # FocrqBuilder omits the v1 tag; its absence permanently identifies v1.
+    if model_id != "unlimited-ocr":
+        header["model_id"] = model_id
+    header["source_sha256"] = "0" * 64
+    header["tensors"] = {
+        "model.embed_tokens.weight": {
+            "byte_len": 2,
+            "byte_offset": 0,
+            "dtype": "BF16",
+            "shape": [1, 1],
+        }
+    }
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    prefix = b"FOCRQ\0" + struct.pack("<IB32sQ", 1, 0, bytes(32), len(encoded))
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{model_id}.int8.focrq"
+    path.write_bytes(prefix + encoded + bytes(2))
+    return path
+
+
+def step_p_diagnostics(step: Step) -> None:
+    """Health, doctor and long-PDF triage inspect synthetic packages read-only."""
+    home = step.dir / "home"
+    models = home / ".cache" / "franken_ocr" / "models"
+    artifacts = {
+        model_id: write_health_artifact(models / model_id, model_id)
+        for model_id in ("unlimited-ocr", "unlimited-ocr-2")
+    }
+    foreign = artifacts["unlimited-ocr-2"].with_name("tokenizer.json")
+    # This is deliberately foreign JSON, not an authentic tokenizer for v1 or v2.
+    foreign.write_bytes(b"{}")
+    document = step.dir / "book 35's.pdf"
+    write_metadata_pdf(35, document)
+    step.inputs.extend([*artifacts.values(), foreign, document])
+    original = {path: path.read_bytes() for path in step.inputs}
+    home_entries = {path.relative_to(home) for path in home.rglob("*")}
+    env = {"FOCR_MODEL_DIR": str(models)}
+
+    before = step.focr("robot", "triage", env=env)
+    step.exits(before, 0)
+    step.check("input" not in json.loads(before.stdout), "no-input triage added input advice")
+
+    health = step.focr("robot", "health", "--verify", env=env)
+    step.exits(health, 0)
+    report = json.loads(health.stdout)
+    step.check(report.get("verification") == "sha256", "health did not request byte verification")
+    step.check(report.get("inventory_complete") is True, f"incomplete inventory: {report}")
+    inventory = report.get("models", [])
+    step.check(len(inventory) == 2, f"health must list both synthetic packages: {report}")
+    by_id = {model.get("model_id"): model for model in inventory}
+    step.check(set(by_id) == set(artifacts), f"wrong installed model IDs: {report}")
+    for model_id, path in artifacts.items():
+        model = by_id[model_id]
+        measured = hashlib.sha256(original[path]).hexdigest()
+        step.check(model.get("artifact_path") == str(path), f"wrong {model_id} artifact path")
+        step.check(model.get("header_valid") is True, f"invalid {model_id} fixture: {model}")
+        step.check(model.get("artifact_sha256") == measured, f"{model_id} hash is not measured")
+        step.check(model.get("source_sha256") != measured, "health confused source and file hashes")
+        step.check(model.get("ready") is False, f"synthetic {model_id} package reported ready")
+        wanted = "missing_tokenizer" if model_id == "unlimited-ocr" else "tokenizer_mismatch"
+        step.check(
+            any(issue.get("kind") == wanted for issue in model.get("issues", [])),
+            f"{model_id} did not report {wanted}: {model}",
+        )
+
+    doctor = step.focr("doctor", "--json", env=env)
+    step.exits(doctor, 1)
+    findings = json.loads(doctor.stdout).get("findings", [])
+    mismatches = [
+        finding for finding in findings
+        if finding.get("detector") == "tokenizer_mismatch"
+        and finding.get("path") == str(foreign)
+    ]
+    step.check(len(mismatches) == 1, f"doctor did not identify the foreign sidecar: {findings}")
+    mismatch = mismatches[0]
+    step.check(mismatch.get("severity") == "error", "foreign tokenizer is not an error")
+    step.check(
+        mismatch.get("fixability", {}).get("recommended_command") == "focr pull unlimited-ocr-2",
+        f"doctor did not name the exact safe reinstall command: {mismatch}",
+    )
+
+    triage = step.focr("robot", "triage", document, env=env)
+    step.exits(triage, 0)
+    advice = json.loads(triage.stdout)
+    inspected = advice.get("input", {})
+    step.check(inspected.get("kind") == "pdf" and inspected.get("pages") == 35, f"bad PDF index: {advice}")
+    step.check(inspected.get("pixels_decoded") is False, "triage must not rasterize the PDF")
+    step.check(inspected.get("recommended_model") == "unlimited-ocr-2", "long PDF did not select v2")
+    step.check(inspected.get("recommended_model_ready") is False, "foreign tokenizer reported ready")
+    step.check(
+        advice.get("recommendations", [])[:1] == ["focr pull unlimited-ocr-2"],
+        f"long-PDF advice did not lead with the v2 pull: {advice}",
+    )
+    context = inspected.get("v1_context", {})
+    step.check(context.get("exceeds_context_estimate") is True, f"missing v1 context pressure: {context}")
+    step.check(context.get("visual_tokens_exceed_context") is False, "35 pages cannot exhaust v1 on visuals alone")
+    step.check(
+        inspected.get("ocr_argv") == [
+            "focr", "ocr", "--model", "unlimited-ocr-2", "--multi-page", "--", str(document),
+        ],
+        f"unsafe or incomplete document command: {inspected}",
+    )
+
+    after = step.focr("robot", "triage", env=env)
+    step.exits(after, 0)
+    step.check(
+        before.stdout_path.read_bytes() == after.stdout_path.read_bytes(),
+        "diagnostics changed no-input triage output",
+    )
+    step.check(
+        {path.relative_to(home) for path in home.rglob("*")} == home_entries,
+        "diagnostics created or removed cache files/directories",
+    )
+    for path, contents in original.items():
+        step.check(path.read_bytes() == contents, f"diagnostics changed {path.name}")
+
+
 def step_r_batch(step: Step) -> None:
     """`ocr-batch` on v2 equals its solo runs, and `--multi-page` its document."""
     step.need_long()
@@ -649,6 +799,7 @@ STEPS: dict[str, Callable[[Step], None]] = {
     "j_ignored_lever": step_j_ignored_lever,
     "k_cjk_streaming": step_k_cjk_streaming,
     "l_v1_reporting": step_l_v1_reporting,
+    "p_diagnostics": step_p_diagnostics,
     "r_batch": step_r_batch,
 }
 

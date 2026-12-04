@@ -112,6 +112,94 @@ fn robot_triage_is_a_one_round_trip_mega_command() {
         ok,
         "triage payload incomplete or not state-aware:\n{stdout}"
     );
+    assert!(
+        v.get("input").is_none(),
+        "no-input contract remains unchanged"
+    );
+}
+
+#[test]
+fn robot_triage_inspects_small_long_and_over_context_pdfs_without_a_model() {
+    use lopdf::{Document, Object, dictionary};
+    let home = hermetic_home();
+    let root = fresh_store(&home).with_extension("triage");
+    std::fs::create_dir_all(&root).expect("triage inputs");
+    let before = run_focr(&["robot", "triage"]);
+    for count in [3usize, 35, 300] {
+        let mut pdf = Document::with_version("1.5");
+        let pages = pdf.new_object_id();
+        let kids: Vec<Object> = (0..count)
+            .map(|_| {
+                Object::Reference(pdf.add_object(dictionary! {
+                    "Type" => "Page", "Parent" => pages,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                }))
+            })
+            .collect();
+        pdf.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Count" => count as i64, "Kids" => kids,
+            }),
+        );
+        let catalog = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+        pdf.trailer.set("Root", catalog);
+        let path = root.join(format!("book {count}'s.pdf"));
+        pdf.save(&path).expect("write metadata-only PDF");
+        let bytes_before = std::fs::read(&path).unwrap();
+        let out = run_focr(&["robot", "triage", path.to_str().unwrap()]);
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("triage must emit one JSON object: {out:?}"));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(value["input"]["kind"], "pdf");
+        assert_eq!(value["input"]["pages"], count);
+        assert_eq!(value["input"]["pixels_decoded"], false);
+        assert_eq!(
+            value["input"]["v1_context"]["exceeds_context_estimate"],
+            count > 29
+        );
+        assert_eq!(
+            value["input"]["v1_context"]["visual_tokens_exceed_context"],
+            count == 300
+        );
+        if count > 10 {
+            assert_eq!(value["recommendations"][0], "focr pull unlimited-ocr-2");
+            assert_eq!(value["input"]["recommended_model_ready"], false);
+            assert_eq!(value["input"]["ocr_argv"][3], "unlimited-ocr-2");
+            assert_eq!(value["input"]["ocr_argv"][4], "--multi-page");
+        } else {
+            assert!(value["input"].get("recommended_model").is_none());
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes_before,
+            "input is read-only"
+        );
+        emit("input_triage_pdf", true, &format!(r#""pages":{count}"#));
+    }
+    let after = run_focr(&["robot", "triage"]);
+    assert_eq!(
+        before.stdout, after.stdout,
+        "input triage changes no health state"
+    );
+}
+
+#[test]
+fn robot_triage_invalid_input_is_a_structured_decode_error() {
+    let home = hermetic_home();
+    let path = fresh_store(&home).with_extension("png");
+    std::fs::write(&path, b"not an image").expect("invalid image fixture");
+    let out = run_focr(&["robot", "triage", path.to_str().unwrap()]);
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("expected one robot error: {out:?}"));
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(value["event"], "run_error");
+    assert_eq!(value["code"], 4);
+    assert!(
+        !path.with_extension("db").exists(),
+        "triage creates no run store"
+    );
+    emit("input_triage_invalid", true, "");
 }
 
 /// The self-describing contract: `robot schema` emits the versioned event +

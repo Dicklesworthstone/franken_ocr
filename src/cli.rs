@@ -1192,7 +1192,11 @@ pub enum RobotCmd {
     /// recommendations + copy-pasteable command templates + the exit-code
     /// dictionary, in a single JSON object (the mega-command an agent runs
     /// FIRST).
-    Triage,
+    Triage {
+        /// Inspect a local image, PDF, TIFF or directory of page images and
+        /// recommend a model and document mode before starting OCR.
+        input: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1289,9 +1293,13 @@ pub fn run(cli: Cli) -> FocrResult<()> {
             cmd: RobotCmd::Selftest,
         } => run_robot_selftest(),
         Command::Robot {
-            cmd: RobotCmd::Triage,
+            cmd: RobotCmd::Triage { input },
         } => {
-            emit(&robot_triage_payload());
+            let mut payload = robot_triage_payload();
+            if let Some(input) = input {
+                add_input_triage(&mut payload, &input)?;
+            }
+            emit(&payload);
             Ok(())
         }
         Command::Ocr(args) if args.robot => {
@@ -2065,10 +2073,9 @@ fn upright_dimensions(path: &Path) -> image::ImageResult<(u32, u32)> {
 /// header, a document from its page list. `named` is the input as given.
 fn check_input(
     named: &Path,
-    request: &OcrRequest,
+    path: &Path,
     source: Option<&PageSource>,
 ) -> FocrResult<serde_json::Value> {
-    let path = &request.image;
     if let Some(source) = source {
         let kind = if path.is_dir() {
             "directory"
@@ -2135,7 +2142,7 @@ fn report_check(
         }
         other => other,
     })?;
-    let input = check_input(&args.request.image, request, source)?;
+    let input = check_input(&args.request.image, &request.image, source)?;
     if let Some(output) = args.output.as_deref() {
         check_output(output)?;
     }
@@ -3324,21 +3331,24 @@ fn document_run_files(
 /// This process's command line, quoted for a POSIX shell, for `focr doctor`
 /// to report: re-running it continues the document.
 fn resume_command() -> String {
-    let quoted = std::env::args().skip(1).map(|arg| {
-        let plain = !arg.is_empty()
-            && arg
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c));
-        if plain {
-            arg
-        } else {
-            format!("'{}'", arg.replace('\'', r"'\''"))
-        }
-    });
+    let quoted = std::env::args().skip(1).map(|arg| shell_argument(&arg));
     std::iter::once("focr".to_owned())
         .chain(quoted)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// One literal argument in the POSIX command suggestions printed by the CLI.
+fn shell_argument(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c))
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
 }
 
 /// `error` with what a later run continues from, when a document stopped.
@@ -4920,7 +4930,7 @@ fn run_doctor(args: &DoctorArgs) -> FocrResult<()> {
         }
         let report = doctor::verify_shards(path)?;
         if args.json {
-            emit(&serde_json::json!(&report));
+            emit(&serde_json::to_value(&report).map_err(|e| FocrError::Other(e.into()))?);
         } else {
             println!("{}: {}", report.model_id, report.path.display());
             for shard in &report.shards {
@@ -5280,6 +5290,120 @@ fn robot_triage_payload() -> serde_json::Value {
     })
 }
 
+/// Add document advice to the established no-input triage payload. Opening a
+/// page source only indexes it: this neither rasterizes pages nor loads weights.
+fn add_input_triage(payload: &mut serde_json::Value, path: &Path) -> FocrResult<()> {
+    if path == Path::new("-") {
+        return Err(FocrError::Usage(
+            "robot triage needs a local file or directory; use `focr ocr --check -` for stdin"
+                .into(),
+        ));
+    }
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| FocrError::InputDecode(format!("{}: {e}", path.display())))?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(FocrError::InputDecode(format!(
+            "{} is not a regular file or directory",
+            path.display()
+        )));
+    }
+    let document =
+        metadata.is_dir() || crate::pdf::looks_like_pdf(path) || crate::tiff::looks_like_tiff(path);
+    let source = document.then(|| PageSource::open(path)).transpose()?;
+    let mut input = check_input(path, path, source.as_ref())?;
+    let pages = source.as_ref().map_or(1, PageSource::len);
+    input["pages"] = pages.into();
+    input["inspection"] = "headers_and_page_index".into();
+    input["pixels_decoded"] = false.into();
+    if let Some(source) = source {
+        input["warnings"] = source
+            .warnings()
+            .iter()
+            .map(native_engine::RunWarning::to_json)
+            .collect::<Vec<_>>()
+            .into();
+        // v1 infer_multi uses 640px base views: (10 + 1) * 10 + 1 =
+        // 111 visual/structural tokens per page (SPEC-101, OQ-18).
+        // Output length is unknowable without OCR. Expose the assumptions
+        // rather than treating a rough dense-page estimate as an admission gate.
+        let grid = crate::preprocess::num_queries(640) as u64;
+        let visual_per_page = (grid + 1) * grid + 1;
+        let visual_tokens = (pages as u64).saturating_mul(visual_per_page);
+        let prompt_reserve = 64u64;
+        let output_per_page = 1024u64;
+        let estimated_total = visual_tokens
+            .saturating_add(prompt_reserve)
+            .saturating_add((pages as u64).saturating_mul(output_per_page));
+        let context = native_engine::sampler::DEFAULT_MAX_POSITIONS as u64;
+        input["v1_context"] = serde_json::json!({
+            "position_limit": context,
+            "visual_tokens_per_page": visual_per_page,
+            "visual_tokens": visual_tokens,
+            "prompt_reserve_tokens": prompt_reserve,
+            "assumed_output_tokens_per_page": output_per_page,
+            "estimated_total_tokens": estimated_total,
+            "exceeds_context_estimate": estimated_total > context,
+            "visual_tokens_exceed_context": visual_tokens >= context,
+            "scope": "v1 --multi-page base mode; prompt and output share the context",
+            "note": "Output length depends on page content. This is a planning estimate, not a guarantee that a document fits.",
+        });
+    }
+
+    let mut argv = vec!["focr".to_owned(), "ocr".to_owned()];
+    let mut suggestions = Vec::new();
+    if document && pages > 10 {
+        let model_id = "unlimited-ocr-2";
+        let installed = payload["health"]["models"].as_array().and_then(|models| {
+            models.iter().find(|model| {
+                model["model_id"] == model_id
+                    && model["ready"].as_bool() == Some(true)
+                    && model["artifact_path"].as_str().is_some()
+            })
+        });
+        // Use the exact inspected artifact, including a nonstandard filename.
+        // A registry-id suggestion could select a different, broken sibling.
+        let model = installed
+            .and_then(|model| model["artifact_path"].as_str())
+            .unwrap_or(model_id);
+        argv.extend(["--model".into(), model.into(), "--multi-page".into()]);
+        input["recommended_model"] = model_id.into();
+        input["recommended_model_ready"] = installed.is_some().into();
+        input["reason"] = if input["v1_context"]["visual_tokens_exceed_context"] == true {
+            "The v1 visual tokens alone exhaust its 32,768-position context; use v2's windowed document mode."
+        } else if input["v1_context"]["exceeds_context_estimate"] == true {
+            "This document exceeds v1's 32,768-position context under the stated output-length estimate; use v2's windowed document mode."
+        } else {
+            "For more than 10 pages, v2's windowed document mode preserves page boundaries and continues across decode windows."
+        }
+        .into();
+        if installed.is_none() {
+            suggestions.push(serde_json::Value::from("focr pull unlimited-ocr-2"));
+        }
+    }
+    // `--` protects filenames starting with '-', while quoting below protects
+    // spaces, apostrophes and shell metacharacters. argv is shell-independent.
+    argv.extend(["--".into(), path.to_string_lossy().into_owned()]);
+    let command = argv
+        .iter()
+        .map(|arg| shell_argument(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    input["ocr_argv"] = serde_json::json!(argv);
+    payload["commands"]["input_ocr"] = command.clone().into();
+    suggestions.push(command.into());
+    let prioritize_input = (document && pages > 10) || payload["health"]["ready"] == true;
+    if let Some(existing) = payload["recommendations"].as_array_mut() {
+        if prioritize_input {
+            suggestions.append(existing);
+            *existing = suggestions;
+        } else {
+            existing.extend(suggestions);
+        }
+    }
+    payload["input"] = input;
+    Ok(())
+}
+
 fn emit(value: &serde_json::Value) {
     // Robot-facing commands emit exactly one JSON object per line.
     println!(
@@ -5547,7 +5671,10 @@ impl ErrorMode {
         match &cli.command {
             Command::Ocr(args) if args.robot => Self::Robot,
             Command::Robot {
-                cmd: RobotCmd::Run(_) | RobotCmd::QuantConfig { .. },
+                cmd:
+                    RobotCmd::Run(_)
+                    | RobotCmd::QuantConfig { .. }
+                    | RobotCmd::Triage { input: Some(_) },
             } => Self::Robot,
             _ => Self::Human,
         }
@@ -5882,6 +6009,86 @@ mod tests {
             payload["model_license_notice"],
             serde_json::json!(FOCR_MODEL_LICENSE_NOTICE)
         );
+    }
+
+    #[test]
+    fn input_triage_uses_a_ready_v2_artifact_and_reports_v1_context_pressure() {
+        let dir = std::env::temp_dir().join(format!(
+            "focr_triage_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("page directory");
+        // Invalid pixels are intentional: triage must count the directory's
+        // page list without decoding it or starting the OCR engine.
+        for page in 0..35 {
+            std::fs::write(dir.join(format!("page{page}.png")), b"not decoded")
+                .expect("page entry");
+        }
+        std::fs::write(dir.join("notes.txt"), b"not a page").expect("ignored entry");
+        let base = serde_json::json!({
+            "health": {"ready": false, "models": [
+                {"model_id": V2, "ready": false, "artifact_path": "/broken.focrq"},
+                {"model_id": V2, "ready": true, "artifact_path": "/models/book's weights.focrq"},
+            ]},
+            "commands": {},
+            "recommendations": ["focr doctor --json"],
+        });
+        let mut payload = base.clone();
+        add_input_triage(&mut payload, &dir).expect("metadata-only triage");
+        let input = &payload["input"];
+        assert_eq!(input["pages"], 35);
+        assert_eq!(input["pixels_decoded"], false);
+        assert_eq!(input["recommended_model"], V2);
+        assert_eq!(input["recommended_model_ready"], true);
+        assert_eq!(input["v1_context"]["visual_tokens"], 3885);
+        assert_eq!(input["v1_context"]["estimated_total_tokens"], 39789);
+        assert_eq!(input["v1_context"]["exceeds_context_estimate"], true);
+        assert_eq!(input["v1_context"]["visual_tokens_exceed_context"], false);
+        assert_eq!(input["warnings"][0]["kind"], "ignored_files");
+        let argv: Vec<String> = serde_json::from_value(input["ocr_argv"].clone()).unwrap();
+        let parsed = Cli::try_parse_from(&argv).expect("suggestion is executable CLI syntax");
+        let Command::Ocr(args) = parsed.command else {
+            panic!("triage must recommend OCR");
+        };
+        assert!(args.request.multi_page);
+        assert_eq!(args.request.image, dir);
+        assert_eq!(
+            args.request.model.as_deref(),
+            Some(Path::new("/models/book's weights.focrq"))
+        );
+        assert!(
+            payload["commands"]["input_ocr"]
+                .as_str()
+                .unwrap()
+                .contains("'/models/book'\\''s weights.focrq'")
+        );
+        assert_eq!(payload["health"], base["health"], "health is preserved");
+
+        let mut missing = base;
+        missing["health"]["models"][1]["ready"] = false.into();
+        add_input_triage(&mut missing, &dir).expect("missing-model advice");
+        assert_eq!(missing["input"]["recommended_model_ready"], false);
+        assert_eq!(missing["recommendations"][0], "focr pull unlimited-ocr-2");
+        assert_eq!(missing["input"]["ocr_argv"][3], V2);
+    }
+
+    #[test]
+    fn shard_verification_flags_cannot_request_repairs() {
+        for flag in ["--fix", "--dry-run", "--robot-triage"] {
+            assert!(
+                Cli::try_parse_from(["focr", "doctor", "--verify-shards", "checkpoint", flag,])
+                    .is_err()
+            );
+        }
+        let parsed =
+            Cli::try_parse_from(["focr", "doctor", "--verify-shards", "checkpoint", "--json"])
+                .expect("read-only verification parses");
+        let Command::Doctor(args) = parsed.command else {
+            panic!("doctor command");
+        };
+        assert_eq!(args.verify_shards.as_deref(), Some(Path::new("checkpoint")));
+        assert!(args.json);
     }
 
     #[test]
