@@ -856,6 +856,274 @@ fn held_lock_exits_concurrency_lost() {
     );
 }
 
+#[test]
+fn verify_shards_hashes_every_file_and_preserves_the_checkpoint() {
+    use sha2::{Digest as _, Sha256};
+
+    let home = fresh_home("verify_shards");
+    let checkpoint = home.join("raw-v2");
+    std::fs::create_dir(&checkpoint).unwrap();
+    let names = [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ];
+    // Intentionally damaged headers exercise the important diagnostic path:
+    // a truncated known checkpoint still gets a named hash mismatch, exit 1.
+    let payloads = [b"first raw shard".to_vec(), b"second raw shard".to_vec()];
+    for (name, bytes) in names.iter().zip(&payloads) {
+        std::fs::write(checkpoint.join(name), bytes).unwrap();
+    }
+    let index_path = checkpoint.join("model.safetensors.index.json");
+    let index = serde_json::to_vec(&serde_json::json!({
+        "metadata": {"total_size": 4},
+        "weight_map": {"a.weight": names[0], "b.weight": names[1]}
+    }))
+    .unwrap();
+    std::fs::write(&index_path, &index).unwrap();
+    let out = focr(
+        &home,
+        &[
+            "doctor",
+            "--verify-shards",
+            checkpoint.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json_stdout(&out);
+    assert_eq!(report["command"], "doctor.verify_shards");
+    assert_eq!(report["model_id"], "unlimited-ocr-2");
+    assert_eq!(report["verified"], false);
+    assert!(
+        report["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("checkpoint headers did not validate")
+    );
+    let pins: serde_json::Value = serde_json::from_str(include_str!(
+        "../src/native_engine/unlimited_ocr_2_manifest.json"
+    ))
+    .unwrap();
+    let mut combined = Sha256::new();
+    for (i, bytes) in payloads.iter().enumerate() {
+        let actual = Sha256::digest(bytes);
+        combined.update(actual);
+        let shard = &report["shards"][i];
+        assert_eq!(shard["name"], names[i]);
+        assert_eq!(shard["size"], bytes.len());
+        assert_eq!(shard["sha256"], format!("{actual:x}"));
+        assert_eq!(shard["expected_sha256"], pins["source_shards"][i]["sha256"]);
+        assert_eq!(shard["verified"], false);
+        assert!(shard["error"].as_str().unwrap().contains(names[i]));
+        assert_eq!(std::fs::read(checkpoint.join(names[i])).unwrap(), *bytes);
+    }
+    assert_eq!(
+        report["source_sha256"],
+        format!("{:x}", combined.finalize())
+    );
+    assert_eq!(std::fs::read(&index_path).unwrap(), index);
+    assert_eq!(std::fs::read_dir(&checkpoint).unwrap().count(), 3);
+    assert!(!home.join(".cache/franken_ocr/.doctor").exists());
+
+    // A same-length corruption in shard 2 changes only its own observed hash
+    // and the combined identity. The expected pins never follow input bytes.
+    let mut damaged = payloads[1].clone();
+    damaged[0] ^= 1;
+    std::fs::write(checkpoint.join(names[1]), &damaged).unwrap();
+    let out = focr(
+        &home,
+        &[
+            "doctor",
+            "--verify-shards",
+            index_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let changed = json_stdout(&out);
+    assert_eq!(changed["shards"][0], report["shards"][0]);
+    assert_ne!(
+        changed["shards"][1]["sha256"],
+        report["shards"][1]["sha256"]
+    );
+    assert_eq!(
+        changed["shards"][1]["expected_sha256"],
+        report["shards"][1]["expected_sha256"]
+    );
+    assert_ne!(changed["source_sha256"], report["source_sha256"]);
+    assert_eq!(std::fs::read(checkpoint.join(names[1])).unwrap(), damaged);
+    assert!(!home.join(".cache/franken_ocr/.doctor").exists());
+}
+
+#[test]
+fn verify_shards_distinguishes_missing_unpinned_and_converted_sources() {
+    let home = fresh_home("verify_shards_errors");
+    let missing = home.join("missing");
+    let out = focr(
+        &home,
+        &["doctor", "--verify-shards", missing.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing"));
+
+    let source = home.join("custom.safetensors");
+    // A structurally valid checkpoint is still untrusted when no source pin
+    // identifies its tensor census. A parser failure alone cannot prove that.
+    let header = serde_json::to_vec(&serde_json::json!({
+        "weight": {"dtype": "BF16", "shape": [1, 1], "data_offsets": [0, 2]}
+    }))
+    .unwrap();
+    let mut unpinned = (header.len() as u64).to_le_bytes().to_vec();
+    unpinned.extend_from_slice(&header);
+    unpinned.extend_from_slice(&[0, 0]);
+    franken_ocr::native_engine::weights::Weights::from_bytes(unpinned.clone())
+        .expect("the unpinned fixture is a valid safetensors container");
+    std::fs::write(&source, &unpinned).unwrap();
+    let out = focr(
+        &home,
+        &[
+            "doctor",
+            "--verify-shards",
+            source.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pinned source shards"));
+
+    // A canonical name permits a diagnostic hash comparison, never a false
+    // certification of unrelated but well-formed weights.
+    let converted = home.join("model-00001-of-000001.safetensors");
+    std::fs::write(&converted, &unpinned).unwrap();
+    let out = focr(
+        &home,
+        &[
+            "doctor",
+            "--verify-shards",
+            converted.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json_stdout(&out);
+    assert_eq!(report["verified"], false);
+    assert_eq!(report["shards"][0]["verified"], false);
+    assert!(!report["errors"].as_array().unwrap().is_empty());
+
+    // Do not identify a converted artifact by a deliberately misleading
+    // canonical raw file name.
+    std::fs::write(&converted, b"FOCRQ\0converted bytes").unwrap();
+    let out = focr(
+        &home,
+        &["doctor", "--verify-shards", converted.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("converted .focrq"));
+    assert_eq!(
+        std::fs::read(&converted).unwrap(),
+        b"FOCRQ\0converted bytes"
+    );
+
+    let index = home.join("model.safetensors.index.json");
+    std::fs::write(
+        &index,
+        br#"{"metadata":{"total_size":2},"weight_map":{"weight":"lost.safetensors"}}"#,
+    )
+    .unwrap();
+    let out = focr(
+        &home,
+        &["doctor", "--verify-shards", index.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("lost.safetensors"));
+
+    // Index corruption and paths escaping its directory are format errors,
+    // before any referenced payload can be opened or hashed.
+    std::fs::write(
+        &index,
+        br#"{"metadata":{"total_size":2},"weight_map":{"weight":"../custom.safetensors"}}"#,
+    )
+    .unwrap();
+    let out = focr(
+        &home,
+        &["doctor", "--verify-shards", index.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("plain *.safetensors"));
+    assert_eq!(std::fs::read(&source).unwrap(), unpinned);
+    assert!(!home.join(".cache/franken_ocr/.doctor").exists());
+}
+
+#[test]
+fn verify_shards_refuses_repair_modes_without_writing() {
+    let home = fresh_home("verify_shards_options");
+    let shard = home.join("model-00001-of-000001.safetensors");
+    std::fs::write(&shard, b"truncated").unwrap();
+    for flag in ["--fix", "--dry-run", "--robot-triage", "capabilities"] {
+        let out = focr(
+            &home,
+            &["doctor", "--verify-shards", shard.to_str().unwrap(), flag],
+        );
+        assert_eq!(out.status.code(), Some(2), "{flag}: {out:?}");
+        assert!(!home.join(".cache/franken_ocr/.doctor").exists());
+        assert_eq!(std::fs::read(&shard).unwrap(), b"truncated");
+    }
+    let out = focr(
+        &home,
+        &[
+            "doctor",
+            "--verify-shards",
+            shard.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json_stdout(&out);
+    assert_eq!(report["model_id"], "unlimited-ocr");
+    assert_eq!(report["shards"][0]["size"], 9);
+    assert_eq!(report["source_sha256"], report["shards"][0]["sha256"]);
+    assert!(!home.join(".cache/franken_ocr/.doctor").exists());
+}
+
+/// Full source-hash acceptance needs the real checkpoint; synthetic tests
+/// above exercise failure reports without pretending to be a pinned source.
+#[test]
+fn the_pinned_v2_shards_verify() {
+    let Some(checkpoint) = std::env::var_os("FOCR_UOCR2_SOURCE_DIR") else {
+        eprintln!(
+            r#"{{"schema_version":1,"test":"doctor_fixtures","case":"pinned_v2_shards","event":"skip_no_model","reason":"FOCR_UOCR2_SOURCE_DIR unset"}}"#
+        );
+        return;
+    };
+    let home = fresh_home("verify_real_v2");
+    let out = focr(
+        &home,
+        &[
+            "doctor",
+            "--verify-shards",
+            checkpoint.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report = json_stdout(&out);
+    assert_eq!(report["model_id"], "unlimited-ocr-2");
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["shards"].as_array().unwrap().len(), 2);
+    assert!(
+        report["shards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|shard| shard["verified"] == true)
+    );
+    assert_eq!(
+        report["source_sha256"],
+        "da73bc2203a906313f8448dd92be7d0866853234c8e7087f79e202257be6a5f3"
+    );
+    assert!(!home.join(".cache/franken_ocr/.doctor").exists());
+}
+
 /// Contract surfaces: capabilities + robot-docs + robot-triage all answer.
 #[test]
 fn contract_surfaces_answer() {
@@ -864,9 +1132,22 @@ fn contract_surfaces_answer() {
     let caps_ok = caps["exit_codes"]["5"]
         .as_str()
         .is_some_and(|s| s.contains("lock"))
-        && caps["detectors"].as_array().is_some_and(|d| d.len() == 12);
+        && caps["detectors"].as_array().is_some_and(|d| d.len() == 12)
+        && caps["verify_shards"]["read_only"] == true
+        && caps["verify_shards"]["exit_codes"]["2"]
+            .as_str()
+            .is_some_and(|s| s.contains("conflicting"))
+        && caps["verify_shards"]["exit_codes"]["6"]
+            .as_str()
+            .is_some_and(|s| s.contains("cancelled"))
+        && caps["verify_shards"]["exit_codes"]["7"]
+            .as_str()
+            .is_some_and(|s| s.contains("unpinned") || s.contains("pins"));
     let docs = focr(&home, &["doctor", "robot-docs"]);
-    let docs_ok = String::from_utf8_lossy(&docs.stdout).contains("focr doctor undo");
+    let docs_text = String::from_utf8_lossy(&docs.stdout);
+    let docs_ok = docs_text.contains("focr doctor undo")
+        && docs_text.contains("focr doctor --verify-shards")
+        && docs_text.contains("exit 0/1/2/3/6/7");
     let triage = json_stdout(&focr(&home, &["doctor", "--robot-triage"]));
     let triage_ok = !triage["recommended_command"].is_null() && !triage["summary"].is_null();
     let ok = caps_ok && docs_ok && triage_ok;

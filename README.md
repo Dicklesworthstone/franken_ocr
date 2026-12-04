@@ -983,10 +983,23 @@ focr doctor                                 # human-readable detect-only report
 focr doctor --json                          # one JSON object with typed findings
 focr doctor --dry-run                       # planned blast radius, no mutation
 focr doctor --fix                           # safe reversible repairs only
+focr doctor --verify-shards /path/to/checkpoint --json  # verify raw source bytes
 focr doctor undo <run-id>                   # restore a prior --fix run
 focr doctor capabilities                    # detector/fixer/exit-code contract
 focr doctor robot-docs                      # paste-ready agent handbook
 ```
+
+`--verify-shards` accepts a local raw safetensors directory, index, or single
+file. It streams each shard through SHA-256 and compares it with the model's
+pinned source hash, reporting the actual and expected digests per shard and the
+combined source identity. It also checks the checkpoint headers and index. This
+does not load a model, check tokenizer readiness, download files, or modify the
+checkpoint. Ctrl+C interrupts hashing cooperatively. Verification exits 0 when
+everything matches, 1 for a hash/header/shard-count mismatch, 3 for a missing or
+unreadable file, 6 when cancelled, and 7 for an invalid index, unsupported source,
+or converted artifact. Use `focr robot health --verify` for installed `.focrq`
+artifacts. Shard verification cannot be combined with repair flags or doctor
+subcommands; conflicting options exit 2.
 
 ---
 

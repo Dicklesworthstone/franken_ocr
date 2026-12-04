@@ -115,6 +115,7 @@ focr doctor --json SetTrue
 focr doctor --fix SetTrue
 focr doctor --dry-run SetTrue
 focr doctor --robot-triage SetTrue
+focr doctor --verify-shards Set value=PATH
 focr doctor undo
 focr doctor undo <run_id> Set value=RUN_ID required
 focr doctor capabilities

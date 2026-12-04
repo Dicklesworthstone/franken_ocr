@@ -1100,6 +1100,12 @@ pub struct DoctorArgs {
     /// recommended_command} in one JSON object.
     #[arg(long)]
     pub robot_triage: bool,
+    /// Stream a raw checkpoint's shards through SHA-256 and compare source
+    /// pins without loading weights. Read-only; exit 0 verified, 1 mismatch,
+    /// 2 conflicting options, 3 missing/unreadable, 6 cancelled,
+    /// 7 invalid/unpinned checkpoint.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["fix", "dry_run", "robot_triage"])]
+    pub verify_shards: Option<std::path::PathBuf>,
     #[command(subcommand)]
     pub cmd: Option<DoctorCmd>,
 }
@@ -4904,6 +4910,45 @@ fn run_models(args: &ModelsArgs) -> FocrResult<()> {
 fn run_doctor(args: &DoctorArgs) -> FocrResult<()> {
     use crate::doctor;
 
+    if let Some(path) = &args.verify_shards {
+        if args.cmd.is_some() {
+            return Err(FocrError::Usage(
+                "--verify-shards cannot be combined with a doctor subcommand".into(),
+            ));
+        }
+        let report = doctor::verify_shards(path)?;
+        if args.json {
+            emit(&serde_json::json!(&report));
+        } else {
+            println!("{}: {}", report.model_id, report.path.display());
+            for shard in &report.shards {
+                println!(
+                    "[{}] {} ({} bytes): {}",
+                    if shard.verified {
+                        "verified"
+                    } else {
+                        "mismatch"
+                    },
+                    shard.name,
+                    shard.size,
+                    shard.sha256
+                );
+                if let Some(error) = &shard.error {
+                    println!("    {error}");
+                }
+            }
+            for error in &report.errors {
+                println!("[mismatch] {error}");
+            }
+            println!("source_sha256: {}", report.source_sha256);
+        }
+        std::process::exit(if report.verified {
+            doctor::EXIT_HEALTHY
+        } else {
+            doctor::EXIT_FINDINGS
+        });
+    }
+
     // Contract sub-surfaces first: they never touch disk.
     match &args.cmd {
         Some(DoctorCmd::Capabilities) => {
@@ -5830,7 +5875,7 @@ mod tests {
 
     #[test]
     fn robot_health_carries_single_source_model_license_notice() {
-        let payload = robot_health_payload();
+        let payload = robot_health_payload(false);
         assert_eq!(
             payload["model_license_notice"],
             serde_json::json!(FOCR_MODEL_LICENSE_NOTICE)

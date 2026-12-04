@@ -429,6 +429,225 @@ fn verify_model_health(health: &mut crate::native_engine::ModelHealth) {
     };
 }
 
+/// One raw checkpoint shard compared with its published source pin.
+#[derive(Debug, Serialize)]
+pub struct SourceShardVerification {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub expected_sha256: Option<String>,
+    pub verified: bool,
+    pub error: Option<String>,
+}
+
+/// Read-only, streaming integrity report for an explicit raw checkpoint.
+/// This checks weight bytes against the source pins; it neither loads a model
+/// nor checks its tokenizer or inference readiness.
+#[derive(Debug, Serialize)]
+pub struct ShardVerification {
+    pub schema_version: u32,
+    pub command: &'static str,
+    pub model_id: &'static str,
+    pub path: PathBuf,
+    pub source_sha256: String,
+    pub verified: bool,
+    pub shards: Vec<SourceShardVerification>,
+    pub errors: Vec<String>,
+}
+
+/// Stream an explicit safetensors directory, index or single file through
+/// SHA-256 and compare every shard with its model's source pins (U2-E7, D16).
+///
+/// Header damage must not make a known source impossible to diagnose: when
+/// its census no longer reads, the exact pinned shard names identify which
+/// hashes to compare. A converted `.focrq` is never a raw source checkpoint.
+/// Nothing is written, downloaded or loaded for inference.
+///
+/// # Errors
+/// [`FocrError::ModelNotFound`] (exit 3) for missing/unreadable files;
+/// [`FocrError::FormatMismatch`] (exit 7) for an invalid index, nonregular
+/// file, converted artifact, or a checkpoint without identifiable source
+/// pins; [`FocrError::Cancelled`] (exit 6) on cooperative shutdown. A
+/// successfully hashed but mismatched checkpoint returns a report
+/// with `verified: false` (the CLI exits 1).
+pub fn verify_shards(path: &Path) -> FocrResult<ShardVerification> {
+    use crate::native_engine::{self, model_arch, shards, unlimited_ocr_census};
+
+    crate::cancel_checkpoint()?;
+    // This command names a local path, never an id to search in an unrelated
+    // model cache. Make even `unlimited-ocr-2/` explicitly path-like before
+    // passing it to the shared raw-directory resolver.
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                FocrError::ModelNotFound(format!("cannot resolve checkpoint path: {error}"))
+            })?
+            .join(path)
+    };
+    std::fs::metadata(&path).map_err(|error| {
+        FocrError::ModelNotFound(format!(
+            "cannot stat checkpoint {}: {error}",
+            path.display()
+        ))
+    })?;
+    let resolved = native_engine::OcrModel::resolve_model(&path)?;
+    native_engine::validate_model_file_type(&resolved)?;
+    let source = shards::SourceShards::open(&resolved)?;
+    for (_, file) in source.files() {
+        native_engine::validate_model_file_type(file)?;
+    }
+    if source.index().is_none() {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&resolved).map_err(|error| {
+            FocrError::ModelNotFound(format!("cannot read {}: {error}", resolved.display()))
+        })?;
+        let mut magic = [0; 6];
+        if file.read_exact(&mut magic).is_ok() && magic == *native_engine::weights::FOCRQ_MAGIC {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} is a converted .focrq artifact, not a raw source checkpoint; \
+                 use `focr robot health --verify` to verify installed artifacts",
+                resolved.display()
+            )));
+        }
+    }
+
+    let from_header = native_engine::read_source_headers(&source)
+        .and_then(|(header, _)| native_engine::conversion_arch(None, &header));
+    let arch = from_header
+        .as_ref()
+        .ok()
+        .copied()
+        .filter(|arch| arch.tensor_census().is_some())
+        .or_else(|| {
+            model_arch::registry().iter().copied().find(|arch| {
+                arch.tensor_census().is_some_and(|census| {
+                    let pins = unlimited_ocr_census::source_shards(census);
+                    source.files().len() == pins.len()
+                        && source
+                            .files()
+                            .iter()
+                            .zip(pins)
+                            .all(|((name, _), (pin, _))| name.as_str() == *pin)
+                })
+            })
+        })
+        .ok_or_else(|| {
+            FocrError::FormatMismatch(format!(
+                "{} is not a raw checkpoint of a model with pinned source shards; \
+                 neither its tensor census nor its shard names identify one",
+                resolved.display()
+            ))
+        })?;
+    let pins = unlimited_ocr_census::source_shards(arch.tensor_census().ok_or_else(|| {
+        FocrError::FormatMismatch(format!("{} has no pinned source shards", arch.id()))
+    })?);
+
+    // Use the source plan already inspected above, not a second read of the
+    // index that could name different files. Only one fixed-size hash buffer
+    // is live; a multi-gigabyte shard is never retained in memory.
+    let mut digests = Vec::with_capacity(source.files().len());
+    for (name, path) in source.files() {
+        crate::cancel_checkpoint()?;
+        native_engine::validate_model_file_type(path)?;
+        let file = std::fs::File::open(path).map_err(|error| {
+            FocrError::ModelNotFound(format!("cannot read {}: {error}", path.display()))
+        })?;
+        let metadata = file.metadata().map_err(|error| {
+            FocrError::ModelNotFound(format!("cannot stat {}: {error}", path.display()))
+        })?;
+        if !metadata.is_file() {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} is not a regular source shard",
+                path.display()
+            )));
+        }
+        let (size, sha256) = shards::stream_sha256(file, path, |_| crate::cancel_checkpoint())?;
+        if size != metadata.len() {
+            return Err(FocrError::FormatMismatch(format!(
+                "{} changed size while it was hashed ({} -> {size} bytes)",
+                path.display(),
+                metadata.len()
+            )));
+        }
+        digests.push(shards::ShardDigest {
+            name: name.clone(),
+            size,
+            sha256,
+        });
+    }
+    let shards = compare_source_shards(&digests, pins);
+    let mut errors = Vec::new();
+    if let Err(error) = from_header {
+        // The names let us diagnose damaged bytes, but cannot certify an
+        // index whose tensor mapping disagrees with otherwise intact shards.
+        errors.push(format!("checkpoint headers did not validate: {error}"));
+    }
+    if digests.len() != pins.len() {
+        errors.push(format!(
+            "{} requires {} pinned source shards; this checkpoint has {}",
+            arch.id(),
+            pins.len(),
+            digests.len()
+        ));
+    }
+    let source_sha256 =
+        shards::source_sha256(&digests)
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
+    Ok(ShardVerification {
+        schema_version: DOCTOR_SCHEMA_VERSION,
+        command: "doctor.verify_shards",
+        model_id: arch.id(),
+        path: resolved,
+        source_sha256,
+        verified: errors.is_empty() && shards.iter().all(|shard| shard.verified),
+        shards,
+        errors,
+    })
+}
+
+fn compare_source_shards(
+    digests: &[crate::native_engine::shards::ShardDigest],
+    pins: &[(&str, &str)],
+) -> Vec<SourceShardVerification> {
+    digests
+        .iter()
+        .map(|digest| {
+            // A complete single-shard checkpoint may be renamed. In an indexed
+            // checkpoint the shard names, not just their positions, bind the pins.
+            let expected = if pins.len() == 1 && digests.len() == 1 {
+                pins.first()
+            } else {
+                pins.iter().find(|(name, _)| *name == digest.name)
+            }
+            .map(|(_, hash)| *hash);
+            let actual = digest.sha256_hex();
+            let verified = expected == Some(actual.as_str());
+            let error = match expected {
+                Some(expected) if !verified => Some(format!(
+                    "{} has SHA-256 {actual}, expected pinned SHA-256 {expected}",
+                    digest.name
+                )),
+                None => Some(format!("{} has no pinned source SHA-256", digest.name)),
+                _ => None,
+            };
+            SourceShardVerification {
+                name: digest.name.clone(),
+                size: digest.size,
+                sha256: actual,
+                expected_sha256: expected.map(str::to_owned),
+                verified,
+                error,
+            }
+        })
+        .collect()
+}
+
 fn detect_stale_focrq_format(root: &DoctorRoot, out: &mut Vec<Finding>) {
     let entries = model_cache_dirs(root)
         .into_iter()
@@ -1194,6 +1413,19 @@ pub fn capabilities() -> serde_json::Value {
         },
         "mutation_contract": "single chokepoint: backup-first into .doctor/runs/<run-id>/backups/, before/after SHA-256 + mode in actions.jsonl, one lock per run; blast radius = the user cache root only",
         "undo": "focr doctor undo <run-id>  # byte-for-byte restore, hash-verified, fails closed",
+        "verify_shards": {
+            "command": "focr doctor --verify-shards <path> --json",
+            "scope": "raw safetensors directory, index or single shard; streaming full-file SHA-256 against pinned source shards, without loading weights or checking tokenizer readiness",
+            "read_only": true,
+            "exit_codes": {
+                "0": "checkpoint headers validate and every source shard matches its pin",
+                "1": "source hash, header or shard count mismatch",
+                "2": "conflicting command options",
+                "3": "missing or unreadable checkpoint/shard",
+                "6": "verification cancelled",
+                "7": "invalid index, nonregular file, converted artifact or checkpoint without identifiable source pins",
+            },
+        },
         "env": ["HOME (cache root)", "FOCR_MODEL_PATH", "FOCR_MODEL_DIR"],
         "run_artifact_schema_version": DOCTOR_SCHEMA_VERSION,
     })
@@ -1225,6 +1457,10 @@ pub fn robot_docs() -> String {
     );
     let _ = writeln!(
         s,
+        "focr doctor --verify-shards <path> --json  # read-only raw checkpoint hashes. exit 0/1/2/3/6/7 (separate from repair codes; see capabilities)"
+    );
+    let _ = writeln!(
+        s,
         "focr doctor undo <run-id>  # byte-for-byte restore, hash-verified"
     );
     let _ = writeln!(
@@ -1245,6 +1481,90 @@ pub fn robot_docs() -> String {
     );
     let _ = writeln!(s, "blast radius is the user cache root only.");
     s
+}
+
+#[cfg(test)]
+mod shard_verification_tests {
+    use super::compare_source_shards;
+    use crate::native_engine::shards::ShardDigest;
+    use sha2::{Digest as _, Sha256};
+
+    #[test]
+    fn shard_verification_checks_cancellation_before_opening_a_source() {
+        let stage = std::sync::Arc::new(crate::StageStop::default());
+        stage.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _running = crate::RunningStage::enter(stage);
+        let error = super::verify_shards(std::path::Path::new("/nonexistent/checkpoint"))
+            .expect_err("a stopped verification must not open its input");
+        assert!(matches!(error, crate::FocrError::Timeout(_)), "{error}");
+    }
+
+    #[test]
+    fn shard_pins_bind_names_and_localize_a_corrupted_shard() {
+        let first: [u8; 32] = Sha256::digest(b"first").into();
+        let second: [u8; 32] = Sha256::digest(b"second").into();
+        let first_pin = format!("{:x}", Sha256::digest(b"first"));
+        let second_pin = format!("{:x}", Sha256::digest(b"second"));
+        let pins = [
+            ("b.safetensors", second_pin.as_str()),
+            ("a.safetensors", first_pin.as_str()),
+        ];
+        let mut digests = vec![
+            ShardDigest {
+                name: "a.safetensors".into(),
+                size: 5,
+                sha256: first,
+            },
+            ShardDigest {
+                name: "b.safetensors".into(),
+                size: 6,
+                sha256: second,
+            },
+        ];
+        assert!(
+            compare_source_shards(&digests, &pins)
+                .iter()
+                .all(|shard| shard.verified)
+        );
+        digests[1].sha256[0] ^= 1;
+        let verdicts = compare_source_shards(&digests, &pins);
+        assert!(verdicts[0].verified);
+        assert!(!verdicts[1].verified);
+        assert!(
+            verdicts[1]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("b.safetensors")
+        );
+        digests[0].name = "unlisted.safetensors".into();
+        let verdicts = compare_source_shards(&digests, &pins);
+        assert!(!verdicts[0].verified);
+        assert!(verdicts[0].expected_sha256.is_none());
+    }
+
+    #[test]
+    fn single_shard_pin_covers_a_renamed_file_but_not_extra_shards() {
+        let sha256: [u8; 32] = Sha256::digest(b"checkpoint").into();
+        let pin = format!("{:x}", Sha256::digest(b"checkpoint"));
+        let pins = [("canonical.safetensors", pin.as_str())];
+        let mut digests = vec![ShardDigest {
+            name: "renamed.safetensors".into(),
+            size: 10,
+            sha256,
+        }];
+        assert!(compare_source_shards(&digests, &pins)[0].verified);
+        digests.push(ShardDigest {
+            name: "extra.safetensors".into(),
+            size: 10,
+            sha256,
+        });
+        assert!(
+            compare_source_shards(&digests, &pins)
+                .iter()
+                .all(|shard| !shard.verified)
+        );
+    }
 }
 
 #[cfg(test)]

@@ -691,7 +691,7 @@ mod tests {
         let out = BatchScheduler::new(2, 0)
             .run(vec![stream(0, 0), stream(1, 0)], &mut step)
             .unwrap();
-        assert_eq!(out, [vec![], vec![]]);
+        assert_eq!(out, [Vec::<u32>::new(), Vec::<u32>::new()]);
         assert!(step.batch_sizes.is_empty());
     }
 
