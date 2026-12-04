@@ -7304,26 +7304,27 @@ impl OcrModel {
         require_experimental_full_int8_recipe()
     }
 
-    /// What this model's weights take in memory.
-    fn model_memory(&self) -> FocrResult<memory::ModelMemory> {
-        let artifact = std::fs::metadata(&self.path)
-            .map_err(|e| FocrError::Other(anyhow::anyhow!("{}: {e}", self.path.display())))?
-            .len();
-        Ok(memory::ModelMemory::of(&self.weights, artifact))
+    /// What this model's loaded weights take in memory. The backing is the
+    /// authority: a sharded model's path names its index, and an in-memory
+    /// model has no file to stat.
+    fn model_memory(&self) -> memory::ModelMemory {
+        memory::ModelMemory::of(&self.weights, self.weights.storage_bytes())
     }
 
     /// This model's estimated peak for a document in windows of `page_window`
     /// pages, each reaching `tokens_per_page` (U2-D3, plan §6.3).
     ///
+    /// The estimate uses the loaded storage and performs no filesystem reads.
+    ///
     /// # Errors
-    /// The artifact's size cannot be read.
+    /// Currently infallible for an already-loaded model.
     pub fn estimate_peak_bytes(
         &self,
         page_window: usize,
         tokens_per_page: usize,
     ) -> FocrResult<memory::Estimate> {
         Ok(memory::estimate_peak_bytes(
-            &self.model_memory()?,
+            &self.model_memory(),
             memory::EstimateAssumptions {
                 page_window,
                 tokens_per_page,
@@ -7335,7 +7336,7 @@ impl OcrModel {
     /// The page window [`PageWindow::Auto`] means on this machine.
     fn fitting_page_window(&self) -> FocrResult<usize> {
         let budget = memory::memory_budget()?;
-        let model = self.model_memory()?;
+        let model = self.model_memory();
         let at = |page_window| {
             memory::estimate_peak_bytes(
                 &model,
@@ -10186,6 +10187,61 @@ mod tests {
             )
             .expect("add minimal compatible test-model tensor");
         builder
+    }
+
+    #[test]
+    fn document_memory_estimates_byte_loaded_models_without_a_file() {
+        let blob = compatible_test_model_builder().build();
+        let expected = blob.len() as u64;
+        let model = OcrModel::from_weights(
+            Weights::from_bytes(blob).expect("valid in-memory artifact"),
+            SidecarBundle::default(),
+        )
+        .expect("byte-loaded model");
+        let estimate = model.estimate_peak_bytes(2, 1000).expect("memory estimate");
+        assert_eq!(estimate.breakdown.artifact, expected);
+        assert_eq!(model.path(), Path::new("<in-memory>"));
+    }
+
+    #[test]
+    fn document_memory_budget_counts_shards_instead_of_the_index() {
+        use shards::tests::{index_json, safetensors_file};
+
+        let first = safetensors_file(&[("first", "F32", vec![1024], vec![0; 4096])]);
+        let second = safetensors_file(&[("second", "F32", vec![1024], vec![0; 4096])]);
+        let expected = (first.len() + second.len()) as u64;
+        let index_bytes = index_json(
+            &[
+                ("first", "model-00001-of-00002.safetensors"),
+                ("second", "model-00002-of-00002.safetensors"),
+            ],
+            8192,
+        );
+        let index = shards::ShardIndex::parse(&index_bytes).expect("valid shard index");
+        let weights = Weights::from_shard_bytes(&index, vec![first, second])
+            .expect("valid synthetic checkpoint");
+        let model = OcrModel::assemble(
+            "<in-memory-sharded-checkpoint>".into(),
+            SidecarBundle::default(),
+            model_arch::arch_by_id("unlimited-ocr-2").expect("registered v2"),
+            weights,
+            None,
+        );
+        let actual = model.estimate_peak_bytes(1, 1000).expect("memory estimate");
+        assert_eq!(actual.breakdown.artifact, expected);
+
+        // The old index-file accounting admitted this budget even though the
+        // loaded shards cannot fit. Exercise the same window selector used by
+        // --page-window auto, without a process-global environment override.
+        let mut index_only = model.model_memory();
+        index_only.artifact = index_bytes.len() as u64;
+        assert!(index_only.artifact < expected);
+        let budget = memory::estimate_peak_bytes(&index_only, actual.assumptions).total;
+        let refused = memory::fitting_window(1, budget, |window| {
+            model.estimate_peak_bytes(window, 1000).expect("memory estimate")
+        })
+        .expect_err("the loaded shards exceed the index-only budget");
+        assert_eq!(refused.breakdown.artifact, expected);
     }
 
     fn incomplete_unlimited_builder() -> crate::quant::focrq::FocrqBuilder {
