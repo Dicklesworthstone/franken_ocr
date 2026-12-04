@@ -1652,14 +1652,27 @@ fn unlimited_vision_cache_enabled() -> bool {
 /// elsewhere so desktop keeps the throughput of a retained tower. `FOCR_STREAM_VISION`
 /// overrides in both directions for A/B measurement.
 fn stream_vision_tower() -> bool {
-    static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STREAM.get_or_init(|| match std::env::var("FOCR_STREAM_VISION").ok() {
-        Some(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        ),
-        None => cfg!(target_os = "ios"),
+    stream_vision_override().unwrap_or(cfg!(target_os = "ios"))
+}
+
+fn stream_vision_override_for(value: Option<&str>) -> Option<bool> {
+    value.map(is_truthy)
+}
+
+/// Preserve the distinction between the platform default and an explicit
+/// operator request. Unlimited's conservative artifacts keep their existing
+/// cached default on every platform; the zoo towers retain their iOS default.
+fn stream_vision_override() -> Option<bool> {
+    static STREAM: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *STREAM.get_or_init(|| {
+        stream_vision_override_for(std::env::var("FOCR_STREAM_VISION").ok().as_deref())
     })
+}
+
+fn unlimited_streamed_vision_for(wasm_recipe: bool, requested: Option<bool>) -> bool {
+    // The wasm artifact's mandatory residency policy cannot be disabled by a
+    // false override: its whole-tower f32 caches exceed the wasm memory ceiling.
+    wasm_recipe || requested.unwrap_or(false)
 }
 
 /// Use the experimental all-int8 decoder cache instead of the conservative
@@ -6914,10 +6927,12 @@ impl OcrModel {
     ///
     /// When the continuous-batch decode spine is armed
     /// ([`batch_scheduler::spine_enabled`], `FOCR_BATCH_SPINE`) AND the int8 decode
-    /// path is active, every page is prefilled and then decoded TOGETHER through
-    /// the [`batch_scheduler`] — the int8 weight cache and the embed table are read
-    /// ONCE for the whole batch, and the scheduler is the single sequential driver
-    /// (Doctrine #5: the model is already an owned `Arc`, no per-step relock).
+    /// path is active, pages are admitted in groups bounded by `FOCR_BATCH_SIZE`
+    /// and decoded together through the [`batch_scheduler`]. A group's images,
+    /// vision features and KV caches are released before preparing the next
+    /// group. The loaded weight caches are reused, and the scheduler is the
+    /// single sequential driver (Doctrine #5: the model is already an owned
+    /// `Arc`, no per-step relock).
     /// Otherwise each image falls back to the proven sequential
     /// [`Self::recognize`].
     ///
@@ -6982,13 +6997,77 @@ impl OcrModel {
             && matches!(self.arch().id(), "got-ocr2" | "smolvlm2" | "onechart")
         {
             let _admission = forward_admission().acquire();
-            return self.recognize_batch_dense(image_paths);
+            return self.recognize_bounded_batch(
+                image_paths,
+                batch_scheduler::scheduler_batch_size(),
+                |pages| self.recognize_batch_dense(pages),
+            );
         }
         if !spine {
             return Ok(self.recognize_sequential_batch(image_paths, |p| self.recognize(p)));
         }
         let _admission = forward_admission().acquire();
-        self.recognize_batch_spine(image_paths)
+        self.recognize_bounded_batch(
+            image_paths,
+            batch_scheduler::scheduler_batch_size(),
+            |pages| self.recognize_batch_spine(pages),
+        )
+    }
+
+    /// Bound the entire preparation/vision/prefill/decode lifecycle, not just
+    /// the scheduler's active streams. Neither batch backend may retain a
+    /// corpus's worth of raster or KV storage before its first decode starts.
+    /// Only completed text and per-page metadata accumulate across groups.
+    fn recognize_bounded_batch(
+        &self,
+        image_paths: &[&Path],
+        batch_size: usize,
+        mut recognize: impl FnMut(&[&Path]) -> FocrResult<Vec<FocrResult<String>>>,
+    ) -> FocrResult<Vec<FocrResult<String>>> {
+        let batch_size = batch_size.clamp(1, batch_scheduler::MAX_BATCH_SIZE);
+        let mut results = Vec::with_capacity(image_paths.len());
+        let mut reports = vec![None; image_paths.len()];
+        let mut charts = vec![None; image_paths.len()];
+        let result = (|| {
+            for (group, paths) in image_paths.chunks(batch_size).enumerate() {
+                crate::cancel_checkpoint()?;
+                // A backend may produce only one kind of metadata. Clear both
+                // slots so the previous group cannot leak into this one's rows.
+                self.set_batch_decodes(vec![None; paths.len()]);
+                self.set_batch_charts(vec![None; paths.len()]);
+                let rows = recognize(paths)?;
+                if rows.len() != paths.len() {
+                    return Err(FocrError::Other(anyhow::anyhow!(
+                        "batch backend returned {} rows for {} inputs",
+                        rows.len(),
+                        paths.len()
+                    )));
+                }
+                results.extend(rows);
+                let start = group * batch_size;
+                let end = start + paths.len();
+                for (slot, report) in reports[start..end]
+                    .iter_mut()
+                    .zip(self.take_batch_decodes())
+                {
+                    *slot = report;
+                }
+                for (slot, chart) in charts[start..end].iter_mut().zip(self.take_batch_charts()) {
+                    *slot = chart;
+                }
+            }
+            Ok(results)
+        })();
+        // Shared setup/execution failures remain outer errors, as before.
+        // Their callers generate one error row per original input, so no
+        // partial group's metadata may be attached to those replacement rows.
+        if result.is_err() {
+            reports.fill(None);
+            charts.fill(None);
+        }
+        self.set_batch_decodes(reports);
+        self.set_batch_charts(charts);
+        result
     }
 
     fn recognize_sequential_batch(
@@ -7563,16 +7642,25 @@ impl OcrModel {
     /// The first vision-stage error (e.g. a missing or mis-shaped tensor surfaced
     /// by the `Weights`-backed SAM/CLIP/bridge entrypoints, or a kernel failure).
     fn vision_tower(&self, pre: &Preprocessed) -> FocrResult<Vec<Mat>> {
+        self.vision_tower_with_residency(pre, self.streams_unlimited_vision())
+    }
+
+    /// The same tower with its residency policy supplied explicitly, so the
+    /// conservative streamed and cached schedules can be compared in one run.
+    fn vision_tower_with_residency(
+        &self,
+        pre: &Preprocessed,
+        streamed: bool,
+    ) -> FocrResult<Vec<Mat>> {
         let _fwd = enter_forward();
         // bd-4l71 wasm-lane residency: with the 3 GB wasm artifact resident,
         // whole-tower f32 caches (~1.2 GB CLIP + ~0.4 GB SAM) do not fit the
-        // wasm32 4 GiB ceiling. For a wasm-recipe artifact ONLY, SAM/projector
-        // hydrate per view and drop (the existing uncached arm) and CLIP runs
-        // the per-block streamed forward — numerics bit-identical (gated by
-        // `streamed_clip_forward_is_bit_identical_to_cached`). Conservative
-        // artifacts keep their caches exactly as before.
-        let wasm_residency = self.artifact_stores_gated_int8();
-        let statics = if !wasm_residency && unlimited_vision_cache_enabled() {
+        // wasm32 4 GiB ceiling. Conservative v1/v2 artifacts may explicitly
+        // request that same per-block SAM/CLIP schedule with FOCR_STREAM_VISION.
+        // It changes residency only: both schedules use the same bf16 tensors
+        // and forward kernels. The wasm recipe always requires streaming.
+        let streamed = streamed || self.artifact_stores_gated_int8();
+        let statics = if !streamed && unlimited_vision_cache_enabled() {
             Some(self.unlimited_vision_statics()?)
         } else {
             None
@@ -7586,7 +7674,7 @@ impl OcrModel {
             views.len() as u64
                 * (vision_sam::DEPTH as u64 + vision_clip::ClipConfig::default().num_layers as u64),
         );
-        if wasm_residency {
+        if streamed {
             // bd-K2 per-view hydration hoist: the streamed lane re-dequants the
             // SAME bf16 blocks once per view, so a 2-view page pays the whole
             // hydration traffic twice. Run the views INSIDE the block loop
@@ -7606,10 +7694,6 @@ impl OcrModel {
                     )));
                 }
                 vision_sam::forward_with(&statics.sam, &view, side, side)?
-            } else if wasm_residency {
-                // Per-block hydrate/drop + bounded-scratch global attention —
-                // bit-identical, tens of MB of scratch instead of ~1.2 GB.
-                vision_sam::forward_streamed(&self.weights, &view, "model.sam_model")?
             } else {
                 vision_sam::forward(&self.weights, &view)?
             };
@@ -7617,19 +7701,11 @@ impl OcrModel {
             memory::log_peak_rss("sam forward");
             // CLIP tower fed SAM's x3 as patch_embeds -> [N+1, 1024] (CLS at 0).
             let tc = Instant::now();
-            let clip = if wasm_residency {
-                vision_clip::forward_from_sam_streamed(
-                    &vision_clip::ClipConfig::default(),
-                    &self.weights,
-                    &sam,
-                )?
-            } else {
-                vision_clip::forward_from_sam(
-                    &vision_clip::ClipConfig::default(),
-                    self.clip_weights()?,
-                    &sam,
-                )?
-            };
+            let clip = vision_clip::forward_from_sam(
+                &vision_clip::ClipConfig::default(),
+                self.clip_weights()?,
+                &sam,
+            )?;
             timing_log(&format!("  vision.clip {:.2}s", tc.elapsed().as_secs_f64()));
             memory::log_peak_rss("clip forward");
             // Bridge: concat CLIP[:,1:] ++ SAM (2048) -> projector -> [N, 1280].
@@ -7646,6 +7722,13 @@ impl OcrModel {
             features.push(projected);
         }
         Ok(features)
+    }
+
+    /// Use the existing bounded-residency tower for an explicit request or a
+    /// wasm-recipe artifact. A conservative artifact's platform default is
+    /// unchanged, including on iOS.
+    fn streams_unlimited_vision(&self) -> bool {
+        unlimited_streamed_vision_for(self.artifact_stores_gated_int8(), stream_vision_override())
     }
 
     /// The streamed (wasm-residency) vision lane with the per-view hydration
@@ -7720,6 +7803,24 @@ impl OcrModel {
     /// A weight-hydration failure, a non-square view, or any batched-forward
     /// rejection (e.g. a ragged same-side group, which Base mode cannot produce).
     fn vision_tower_batched_pages(&self, pres: &[&Preprocessed]) -> FocrResult<Vec<Vec<Mat>>> {
+        self.vision_tower_batched_pages_with_residency(pres, self.streams_unlimited_vision())
+    }
+
+    fn vision_tower_batched_pages_with_residency(
+        &self,
+        pres: &[&Preprocessed],
+        streamed: bool,
+    ) -> FocrResult<Vec<Vec<Mat>>> {
+        if streamed || self.artifact_stores_gated_int8() {
+            // Stream one page at a time before entering the cached batched
+            // forward. Otherwise FOCR_BATCH_VISION would silently restore the
+            // whole-tower caches and unbounded SAM scratch. Each page owns its
+            // forward guard; never nest it under another live forward.
+            return pres
+                .iter()
+                .map(|pre| self.vision_tower_with_residency(pre, true))
+                .collect();
+        }
         let _fwd = enter_forward();
         // (page, view-slot) inventory, preserving vision_tower's per-page order.
         let mut page_views: Vec<Vec<Mat>> = pres.iter().map(|pre| Self::views(pre)).collect();
@@ -10238,7 +10339,9 @@ mod tests {
         assert!(index_only.artifact < expected);
         let budget = memory::estimate_peak_bytes(&index_only, actual.assumptions).total;
         let refused = memory::fitting_window(1, budget, |window| {
-            model.estimate_peak_bytes(window, 1000).expect("memory estimate")
+            model
+                .estimate_peak_bytes(window, 1000)
+                .expect("memory estimate")
         })
         .expect_err("the loaded shards exceed the index-only budget");
         assert_eq!(refused.breakdown.artifact, expected);
@@ -11710,6 +11813,238 @@ mod tests {
         assert_eq!(model.take_chart_meta(), None);
         assert!(model.take_batch_decodes().is_empty());
         assert!(model.take_batch_charts().is_empty());
+    }
+
+    #[test]
+    fn bounded_batch_preserves_input_order_errors_and_metadata_across_groups() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<bounded-batch-test>"),
+            SidecarBundle::default(),
+            model_arch::default_arch(),
+            Weights::default(),
+            None,
+        );
+        let paths = ["zero", "bad", "two", "three", "four"].map(Path::new);
+        let mut groups = Vec::new();
+        let rows = model
+            .recognize_bounded_batch(&paths, 2, |group| {
+                groups.push(group.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>());
+                // The final backend returns no metadata. It must not inherit
+                // the previous group's reports or chart verdicts.
+                if group.len() == 2 {
+                    let reports = group
+                        .iter()
+                        .map(|p| {
+                            let index = paths.iter().position(|path| path == p).unwrap();
+                            (index != 1).then(|| {
+                                DecodeReport::v1_decode(
+                                    vec![index as u32],
+                                    &model.decode_params,
+                                    false,
+                                )
+                            })
+                        })
+                        .collect();
+                    model.set_batch_decodes(reports);
+                    model.set_batch_charts(
+                        group
+                            .iter()
+                            .map(|p| {
+                                (*p != paths[1]).then_some(ChartPageMeta {
+                                    pred_locs: Vec::new(),
+                                    reliable_distance: None,
+                                    reliable: Some(true),
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+                Ok(group
+                    .iter()
+                    .map(|p| {
+                        if *p == paths[1] {
+                            Err(FocrError::InputDecode("bad image".into()))
+                        } else {
+                            Ok(p.display().to_string())
+                        }
+                    })
+                    .collect())
+            })
+            .expect("per-image errors do not fail the batch");
+        assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1]);
+        assert_eq!(groups.into_iter().flatten().collect::<Vec<_>>(), paths);
+        assert_eq!(rows.len(), paths.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            if index == 1 {
+                assert!(matches!(row, Err(FocrError::InputDecode(_))));
+            } else {
+                assert_eq!(row.expect("recognized"), paths[index].display().to_string());
+            }
+        }
+        let reports = model.take_batch_decodes();
+        assert_eq!(reports.len(), paths.len());
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.as_ref().map(|r| r.ids.clone()))
+                .collect::<Vec<_>>(),
+            [Some(vec![0]), None, Some(vec![2]), Some(vec![3]), None]
+        );
+        assert_eq!(
+            model
+                .take_batch_charts()
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            [true, false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn bounded_batch_shared_failure_clears_partial_metadata_and_stops_admission() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<bounded-batch-error>"),
+            SidecarBundle::default(),
+            model_arch::default_arch(),
+            Weights::default(),
+            None,
+        );
+        let paths = ["one", "two", "three", "four", "never-opened"].map(Path::new);
+        let mut calls = 0;
+        let error = model
+            .recognize_bounded_batch(&paths, 2, |group| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(FocrError::FormatMismatch("broken shared weights".into()));
+                }
+                model.set_batch_decodes(vec![
+                    Some(DecodeReport::v1_decode(
+                        vec![7],
+                        &model.decode_params,
+                        false
+                    ));
+                    group.len()
+                ]);
+                model.set_batch_charts(vec![
+                    Some(ChartPageMeta {
+                        pred_locs: Vec::new(),
+                        reliable_distance: None,
+                        reliable: Some(true),
+                    });
+                    group.len()
+                ]);
+                Ok(group.iter().map(|_| Ok("finished".into())).collect())
+            })
+            .expect_err("shared failure is still an outer error");
+        assert!(matches!(error, FocrError::FormatMismatch(_)), "{error}");
+        assert_eq!(calls, 2);
+        assert_eq!(model.take_batch_decodes(), vec![None; paths.len()]);
+        assert_eq!(model.take_batch_charts(), vec![None; paths.len()]);
+    }
+
+    #[test]
+    fn bounded_batch_rejects_a_backend_that_loses_input_rows() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<bounded-batch-cardinality>"),
+            SidecarBundle::default(),
+            model_arch::default_arch(),
+            Weights::default(),
+            None,
+        );
+        let error = model
+            .recognize_bounded_batch(&[Path::new("one"), Path::new("two")], 2, |_| {
+                Ok(vec![Ok("only one".into())])
+            })
+            .expect_err("must not shift later pages onto the wrong inputs");
+        assert!(error.to_string().contains("1 rows for 2 inputs"), "{error}");
+        assert_eq!(model.take_batch_decodes(), vec![None, None]);
+        assert_eq!(model.take_batch_charts(), vec![None, None]);
+    }
+
+    /// Opt-in real-model gate that actually crosses an admission boundary.
+    /// Supply FOCR_BATCH_PARITY_MODEL and three comma-separated paths in
+    /// FOCR_PARITY_IMAGES. FOCR_MAX_NEW_TOKENS may cap the comparison prefix;
+    /// a v1 model still needs its normal full-int8 authorization.
+    #[test]
+    fn bounded_batch_matches_one_group_on_real_model() {
+        let (Ok(model_path), Ok(images)) = (
+            std::env::var("FOCR_BATCH_PARITY_MODEL"),
+            std::env::var("FOCR_PARITY_IMAGES"),
+        ) else {
+            eprintln!("skip-with-SUCCESS: FOCR_BATCH_PARITY_MODEL / FOCR_PARITY_IMAGES unset");
+            return;
+        };
+        let paths: Vec<&Path> = images
+            .split(',')
+            .filter(|path| !path.is_empty())
+            .take(3)
+            .map(Path::new)
+            .collect();
+        assert_eq!(paths.len(), 3, "the gate requires three page images");
+        let model = OcrModel::load(Path::new(&model_path)).expect("model loads");
+        let v1 = model.arch().unlimited_variant() == Some(model_arch::UnlimitedVariant::V1Rswa);
+        assert!(
+            v1 || matches!(model.arch().id(), "got-ocr2" | "smolvlm2" | "onechart"),
+            "the model must support a continuous-batch backend"
+        );
+        let run = |pages: &[&Path]| {
+            if v1 {
+                model.recognize_batch_spine(pages)
+            } else {
+                model.recognize_batch_dense(pages)
+            }
+        };
+        let normalize = |rows: Vec<FocrResult<String>>| {
+            rows.into_iter()
+                .map(|row| row.map_err(|error| (error.exit_code(), error.to_string())))
+                .collect::<Vec<_>>()
+        };
+        let _admission = forward_admission().acquire();
+        let whole = model
+            .recognize_bounded_batch(&paths, 3, run)
+            .expect("one group decodes");
+        assert!(
+            whole.iter().all(Result::is_ok),
+            "all gate inputs must decode"
+        );
+        let reports = model.take_batch_decodes();
+        let charts = model.take_batch_charts();
+        let bounded = model
+            .recognize_bounded_batch(&paths, 2, run)
+            .expect("two bounded groups decode");
+        assert_eq!(normalize(bounded), normalize(whole), "page text and order");
+        assert_eq!(
+            model.take_batch_decodes(),
+            reports,
+            "per-page token ids and stops"
+        );
+        assert_eq!(model.take_batch_charts(), charts, "per-page chart verdicts");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn bounded_batch_checks_cancellation_before_preparing_the_next_group() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<bounded-batch-stop>"),
+            SidecarBundle::default(),
+            model_arch::default_arch(),
+            Weights::default(),
+            None,
+        );
+        let stage = std::sync::Arc::new(crate::StageStop::default());
+        let _running = crate::RunningStage::enter(stage.clone());
+        let paths = ["one", "two", "never-opened"].map(Path::new);
+        let mut calls = 0;
+        let error = model
+            .recognize_bounded_batch(&paths, 2, |group| {
+                calls += 1;
+                stage.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(group.iter().map(|_| Ok("finished".into())).collect())
+            })
+            .expect_err("the next group must not start after cancellation");
+        assert!(matches!(error, FocrError::Timeout(_)), "{error}");
+        assert_eq!(calls, 1);
+        assert_eq!(model.take_batch_decodes(), vec![None; paths.len()]);
     }
 
     #[cfg(feature = "native")]
@@ -13923,6 +14258,61 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_streamed_vision_preserves_defaults_and_wasm_residency() {
+        assert_eq!(stream_vision_override_for(None), None);
+        assert!(!unlimited_streamed_vision_for(false, None));
+        for value in ["1", "on", " TRUE ", "yes"] {
+            let requested = stream_vision_override_for(Some(value));
+            assert_eq!(requested, Some(true), "{value}");
+            assert!(unlimited_streamed_vision_for(false, requested));
+        }
+        for value in ["0", "off", " FALSE ", "no", "", "invalid"] {
+            let requested = stream_vision_override_for(Some(value));
+            assert_eq!(requested, Some(false), "{value}");
+            assert!(!unlimited_streamed_vision_for(false, requested));
+        }
+        for requested in [None, Some(false), Some(true)] {
+            assert!(
+                unlimited_streamed_vision_for(true, requested),
+                "the wasm recipe always needs bounded vision residency"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_unlimited_batch_reaches_the_streamed_tower_before_hydrating_caches() {
+        for id in [
+            model_arch::UNLIMITED_OCR_V1_ID,
+            model_arch::UNLIMITED_OCR_V2_ID,
+        ] {
+            let model = OcrModel::assemble(
+                "<streamed-vision-test>".into(),
+                SidecarBundle::default(),
+                model_arch::arch_by_id(id).expect("registered Unlimited model"),
+                Weights::default(),
+                None,
+            );
+            // The streamed SAM entry point validates the view before hydrating
+            // weights. Falling through to the cached batch would instead fail
+            // on the absent SAM tensors, silently ignoring the residency request.
+            let invalid = Preprocessed::default();
+            let single = model
+                .vision_tower_with_residency(&invalid, true)
+                .expect_err("zero input channels");
+            let batch = model
+                .vision_tower_batched_pages_with_residency(&[&invalid], true)
+                .expect_err("the batch uses the same streamed entry point");
+            assert!(
+                single.to_string().contains("expected 3 input channels"),
+                "{single}"
+            );
+            assert_eq!(batch.to_string(), single.to_string(), "{id}");
+            assert!(model.unlimited_vision.value.get().is_none());
+            assert!(model.clip_cache.value.get().is_none());
+        }
+    }
+
+    #[test]
     fn batched_vision_cache_off_keeps_statics_batch_local() {
         let cache = FallibleOnce::<usize>::new();
         let initializations = std::cell::Cell::new(0usize);
@@ -13998,6 +14388,61 @@ mod tests {
                 assert!(
                     bits_equal,
                     "page {k} view {v}: batched vision != per-page tower (bit drift)"
+                );
+            }
+        }
+    }
+
+    /// Compare the conservative cached and streamed tower on exactly the same
+    /// artifact and pages. Model-free runs skip; this makes no timing/RSS claim.
+    #[test]
+    fn streamed_unlimited_vision_matches_cached_on_real_model() {
+        let (Ok(model_path), Ok(images)) = (
+            std::env::var("FOCR_MODEL_PATH"),
+            std::env::var("FOCR_PARITY_IMAGES"),
+        ) else {
+            eprintln!("skip-with-SUCCESS: FOCR_MODEL_PATH / FOCR_PARITY_IMAGES unset");
+            return;
+        };
+        let model = OcrModel::load(Path::new(&model_path)).expect("model loads");
+        if model.arch().unlimited_variant().is_none() || model.artifact_stores_gated_int8() {
+            eprintln!(
+                "skip-with-SUCCESS: this gate requires a conservative Unlimited-OCR artifact"
+            );
+            return;
+        }
+        let pres: Vec<Preprocessed> = images
+            .split(',')
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                preprocess::preprocess_image(
+                    Path::new(path),
+                    preprocess::PreprocessMode::base(),
+                    preprocess_profile(model.arch()),
+                )
+                .expect("page preprocesses")
+            })
+            .collect();
+        assert!(!pres.is_empty(), "FOCR_PARITY_IMAGES must name a page");
+        let refs: Vec<&Preprocessed> = pres.iter().collect();
+        let streamed = model
+            .vision_tower_batched_pages_with_residency(&refs, true)
+            .expect("streamed batch vision");
+        assert_eq!(streamed.len(), pres.len());
+        for (page, (pre, views)) in pres.iter().zip(&streamed).enumerate() {
+            let cached = model
+                .vision_tower_with_residency(pre, false)
+                .expect("cached vision");
+            assert_eq!(views.len(), cached.len(), "page {page} view count");
+            for (view, (streamed, cached)) in views.iter().zip(&cached).enumerate() {
+                assert_eq!(streamed.shape(), cached.shape(), "page {page} view {view}");
+                assert!(
+                    streamed
+                        .data
+                        .iter()
+                        .zip(&cached.data)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "page {page} view {view}: streamed vision changes a feature"
                 );
             }
         }

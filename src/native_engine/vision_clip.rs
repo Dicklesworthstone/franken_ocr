@@ -276,9 +276,12 @@ pub(crate) fn forward_from_sam(
 /// reads and the SAME [`LinearParams::from_row_major`] transpose feed the SAME
 /// [`transformer_block`] (gated by
 /// `streamed_clip_forward_is_bit_identical_to_cached`).
+/// Retained as the single-view reference for the streaming parity tests;
+/// production uses [`forward_from_sam_streamed_views`].
 ///
 /// # Errors
 /// As [`forward`].
+#[cfg(test)]
 pub(crate) fn forward_from_sam_streamed(
     cfg: &ClipConfig,
     weights: &Weights,
@@ -315,7 +318,7 @@ pub(crate) fn forward_from_sam_streamed(
     out
 }
 
-/// [`forward_from_sam_streamed`] over several views at once, hydrating each of
+/// `forward_from_sam_streamed` over several views at once, hydrating each of
 /// the `cfg.num_layers` blocks ONCE and running EVERY view through it before
 /// dropping it (bd-K2 per-view hydration hoist). The embeddings/pre-LN head is
 /// read once as well.
@@ -326,7 +329,7 @@ pub(crate) fn forward_from_sam_streamed(
 /// `streamed_views_is_bit_identical_to_per_view` gate.
 ///
 /// # Errors
-/// As [`forward_from_sam_streamed`], plus an empty view list.
+/// As [`forward`], plus an empty view list.
 pub(crate) fn forward_from_sam_streamed_views(
     cfg: &ClipConfig,
     weights: &Weights,
@@ -561,7 +564,7 @@ pub fn forward_with(
 /// The shared tower core: embeddings + pre-LN + the `cfg.num_layers` blocks,
 /// with each block obtained from `block_at` — borrowed from a cached
 /// [`ClipWeights`] ([`forward_with`], zero-cost) or hydrated on demand and
-/// dropped ([`forward_from_sam_streamed`], the bd-4l71 residency mode). ONE
+/// dropped (`forward_from_sam_streamed`, the single-view parity oracle). ONE
 /// body serves both, so cached and streamed forwards cannot drift numerically.
 #[allow(clippy::too_many_arguments)]
 fn forward_with_supplied<'w>(

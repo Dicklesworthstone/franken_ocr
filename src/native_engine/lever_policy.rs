@@ -297,7 +297,7 @@ pub(crate) static UOCR2_LEVER_POLICY: LeverPolicy = LeverPolicy {
         ),
         lever(
             "FOCR_STREAM_VISION",
-            Ignored("it streams only the GOT-OCR2, OneChart and SmolVLM2 vision towers"),
+            Supported("streams the vision tower per block without changing tensor precision"),
         ),
         lever("FOCR_TEST_FORCE_ERROR", AllowListed("CLI error-path tests")),
         lever("FOCR_TEST_LILYPOND_PDF", AllowListed("PDF text tests")),
@@ -650,7 +650,8 @@ mod tests {
         ("FOCR_BATCH_PACK", "1", Expect::Ignored),
         ("FOCR_BATCH_VISION", "0", Expect::Ignored),
         ("FOCR_BATCH_SIZE", "4", Expect::Ignored),
-        ("FOCR_STREAM_VISION", "1", Expect::Ignored),
+        ("FOCR_STREAM_VISION", "1", Expect::Silent),
+        ("FOCR_STREAM_VISION", "0", Expect::Silent),
         ("FOCR_INT4_GROUPS", "32", Expect::Ignored),
         ("FOCR_MAX_NEW_TOKENS", "100", Expect::Silent),
         ("FOCR_NO_REPEAT_NGRAM", "20", Expect::Silent),

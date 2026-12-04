@@ -217,6 +217,24 @@ twice the wall time, while RSS stays near 10 GiB because mapped pages still coun
 toward it. `PageWindow::Auto` picks the largest window whose estimate fits the memory
 budget. See `docs/planning/UNLIMITED_OCR_2_PLAN.md` §6.3.
 
+`OcrModel::estimate_peak_bytes` counts the artifact storage already loaded by
+`Weights`, including every segment or raw checkpoint shard and its header. It
+also works for models loaded from bytes, without requiring an artifact path to
+exist. The shard index's small JSON size is not used as the model's size.
+
+`FOCR_STREAM_VISION=1` opts conservative Unlimited-OCR v1/v2 models into the
+existing SAM/CLIP schedule that hydrates one block at a time and bounds SAM
+attention scratch. It applies to both ordinary pages and batched vision; tensor
+precision is unchanged. The default remains cached vision, and the automatic
+window estimator still uses conservative cached-vision scratch assumptions.
+
+For independent-image batches with the continuous-batch spine enabled,
+`FOCR_BATCH_SIZE` bounds each admitted group's image decoding, preprocessing,
+vision features, prefill KV and active decode streams. The next group is prepared
+after the previous group's buffers are released. Results and per-page metadata
+retain the caller's input order and accumulate until the call returns; their
+total size still depends on the corpus's output.
+
 ## Not promised
 
 - Identical output across model versions. The artifact is part of the input.

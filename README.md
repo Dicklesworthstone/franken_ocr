@@ -713,10 +713,15 @@ does the same for its SigLIP tower, modality projection, and text embeddings.
 The same statics are cached on the loaded model for ordinary sequential pages
 too, so a multi-page PDF or repeated in-process calls no longer re-widen those
 large tensors for each page.
-`FOCR_BATCH_SIZE` defaults to 128 active streams and clamps at 256;
-`FOCR_BATCH_PACK=1` groups similar prefill lengths before restoring output
-order. Without the experimental flag, attention and `lm_head` stay high
-precision by construction.
+`FOCR_BATCH_SIZE` defaults to 128 pages and clamps at 256. It bounds image
+decoding, preprocessing, vision features and prefill KV as well as active decode
+streams, for both the Unlimited-OCR and dense zoo batch paths. Each group finishes
+and releases those buffers before the next group starts. Completed text and
+per-page metadata still accumulate until the batch returns. Smaller groups can
+reduce throughput, but a large corpus no longer prepares every page before the
+first decode. `FOCR_BATCH_PACK=1` groups similar prefill lengths within each
+admitted group before restoring output order. Without the experimental flag,
+attention and `lm_head` stay high precision by construction.
 
 To watch a long batch, add `--progress-events PATH` (`-` for stderr). Each line
 is one JSON object: `batch_start` with the resolved thread budget, model and
@@ -1123,10 +1128,11 @@ The committed gauntlet bundle stays conservative: its surface lower bound is not
 | `FOCR_DECODE_F32` | Unlimited-OCR (v1 and v2): decode on an all-f32 cache (FFN/expert weights widened to f32 instead of int8), the cached path that reproduces the f32 reference's ids. Needs the raw checkpoint, not a quantized artifact, and excludes `FOCR_DECODE_STATELESS` and `FOCR_DECODE_INT8`. Slower than the default and far faster than stateless. |
 | `FOCR_QKV_FUSED` | Controls fused q/k/v projection inside the experimental all-int8 decoder. Default is on within that experiment; set `0`, `off`, `false`, or `no` for its older three-call comparison path. |
 | `FOCR_BATCH_SPINE` | Arm continuous batching. For Unlimited-OCR, the current R-SWA spine requires the explicitly gated all-int8 decoder; without it, pages use the conservative sequential path. The dense zoo spine covers GOT-OCR2, SmolVLM2, and OneChart. Set `1`, `on`, or `true` to arm it. |
-| `FOCR_BATCH_SIZE` | Maximum in-flight stream count for the continuous-batch spine. Defaults to 128 when the spine is armed; blank, invalid, or `0` also use that default, and larger values are capped at 256. |
-| `FOCR_BATCH_PACK` | When present, admit pending streams by similar prefill length inside the batch scheduler. Output order is restored before return, and each stream's tokens stay independent; unset preserves submission-order admission. |
+| `FOCR_BATCH_SIZE` | Maximum pages prepared and decoded per admitted group in either continuous-batch backend, including image/vision/prefill storage. Defaults to 128 when the spine is armed; blank, invalid, or `0` also use that default, and larger values are capped at 256. Completed outputs accumulate separately. |
+| `FOCR_BATCH_PACK` | When present, admit pending streams by similar prefill length inside each bounded group. Output order is restored before return, and each stream's tokens stay independent; unset preserves submission-order admission. |
 | `FOCR_BATCH_VISION` | Inside the batch spine, run the vision tower batched across pages (the default). `0`/`off`/`false`/`no` reverts to the per-page vision loop. Read only when the spine is armed. |
 | `FOCR_UNLIMITED_VISION_CACHE` | Cache Unlimited-OCR's immutable SAM weights and pretransposed bridge projector on the loaded model (default). `0`/`off`/`false`/`no` restores per-page hydration for diagnostics and memory comparisons. |
+| `FOCR_STREAM_VISION` | `1`/`on`/`true` streams Unlimited-OCR v1/v2 SAM and CLIP weights one block at a time and uses bounded SAM attention scratch. The same setting controls the existing GOT-OCR2, OneChart, and SmolVLM2 streamed towers. Unlimited's conservative artifacts keep cached vision unless explicitly enabled; wasm-int4 artifacts always stream. Batched Unlimited vision follows the streamed per-page schedule when enabled. Tensor precision is unchanged; automatic document memory estimates retain their conservative cache/scratch assumptions. |
 | `FOCR_THREADS` | Override the process-wide kernel thread budget. Default is the PHYSICAL core count (hyperthreads oversubscribe the int8 GEMMs), and on a Mac with two core tiers only the fastest tier (`hw.perflevel0.physicalcpu`): the slower tier sets the pace of every fork-join section (on a shared M5 Ultra, 12 Super + 24 Performance cores as macOS names them, all 36 took 2.4-2.6x the wall of 12 and about 6x the CPU). On iOS one core is left to the UI. Read once at startup; every pool-sizing consumer uses it. `--threads N` on `ocr` and `ocr-batch` outranks it for one run, and `focr ocr` then loads its own model, because a resident daemon keeps the budget it started with. |
 | `FOCR_TIMING` | Emit nested native-forward timing rows for performance work, including SAM hydrate/forward/block/attention/MLP splits and decode/output stages. Interactive progress is disabled while this line-oriented trace is active. `--timing` on `ocr` and `ocr-batch` does the same for one run; either way `focr ocr` loads its own model, so the rows reach your stderr. |
 | `FOCR_NO_PROGRESS` | Disable the interactive stderr progress bar shown during multi-page PDF and sequential `ocr-batch` runs (any value other than empty or `0`). The bar already auto-disables when stderr is not a TTY and in `--robot`/`--json` modes; this is the explicit opt-out for TTY sessions. |
