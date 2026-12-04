@@ -801,6 +801,51 @@ impl WindowedDocument {
         self.window_ids.push(record.ids);
         self.windows.push(record.stats);
     }
+
+    /// Read and encode the next window without publishing an incomplete
+    /// window. A cancellation while rasterizing, preprocessing or encoding
+    /// ends the document with its completed windows and leaves their resume
+    /// boundary intact. Only successfully encoded new pages count as vision
+    /// work; the carried lookahead was counted by its preceding window.
+    fn prepare_window<T>(
+        &mut self,
+        pages: &mut dyn Iterator<Item = FocrResult<T>>,
+        (index, lo, own): (usize, usize, usize),
+        carried: Option<Mat>,
+        mut encode: impl FnMut(&T, usize) -> FocrResult<Mat>,
+    ) -> FocrResult<Option<(WindowSpan, Vec<Mat>, usize)>> {
+        let mut blocks: Vec<Mat> = carried.into_iter().collect();
+        let held = blocks.len();
+        let span = stream_span(index, lo, own, held, &mut |page| {
+            crate::cancel_checkpoint()?;
+            match pages.next() {
+                Some(pre) => {
+                    blocks.push(encode(&pre?, page)?);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        });
+        let encoded = blocks.len() - held;
+        Ok(self
+            .prepared(span, encoded)?
+            .map(|span| (span, blocks, encoded)))
+    }
+
+    /// A cancelled preparation/prefill has no window record or checkpoint
+    /// to publish. Preserve the completed document and its last boundary;
+    /// every non-cancellation error keeps its original failure semantics.
+    fn prepared<T>(&mut self, result: FocrResult<T>, encoded: usize) -> FocrResult<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(FocrError::Cancelled) => {
+                self.finish_reason = FinishReason::Cancelled;
+                self.stats.vision_encodes += encoded;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// What one window added to its document, as it ends (U2-D4: one journal
@@ -1112,9 +1157,17 @@ impl OcrModel {
         // A document that fits one window has at most `own` pages.
         let mut head = Vec::with_capacity(own + 1);
         while head.len() <= own {
-            match pages.next() {
-                Some(pre) => head.push(pre?),
-                None => return Ok(Windowing::Fits(head)),
+            let next = crate::cancel_checkpoint().and_then(|()| pages.next().transpose());
+            match next {
+                Ok(Some(pre)) => head.push(pre),
+                Ok(None) => return Ok(Windowing::Fits(head)),
+                Err(FocrError::Cancelled) => {
+                    let mut doc = WindowedDocument::empty();
+                    doc.finish_reason = FinishReason::Cancelled;
+                    self.record_windowed(&doc, &self.document_params(own + 1));
+                    return Ok(Windowing::Windowed(Box::new(doc)));
+                }
+                Err(error) => return Err(error),
             }
         }
         // The head's pages first, then the rest of the stream.
@@ -1220,21 +1273,18 @@ impl OcrModel {
             let t0 = Instant::now();
             // Vision: the window's prompt pages as they are read, its first
             // carried over; each page's preprocess is dropped once encoded.
-            let mut blocks: Vec<Mat> = carried.take().into_iter().collect();
-            let held = blocks.len();
-            let span = stream_span(index, lo, own, held, &mut |page| match pages.next() {
-                Some(pre) => {
-                    blocks.push(self.page_block(&pre?, page)?);
-                    Ok(true)
-                }
-                None => Ok(false),
-            })?;
+            let Some((span, mut blocks, vision_encodes)) =
+                doc.prepare_window(pages, (index, lo, own), carried.take(), |pre, page| {
+                    self.page_block(pre, page)
+                })?
+            else {
+                break;
+            };
             if span.own() == 0 {
                 return Err(FocrError::Other(anyhow::anyhow!(
                     "window {index} has no page: the stream ended at page {lo}"
                 )));
             }
-            let vision_encodes = blocks.len() - held;
             let deadline = if opts.budget_spent_at == Some(span.index) {
                 Some(t0)
             } else {
@@ -1337,7 +1387,7 @@ impl OcrModel {
                 blocks: &blocks,
             };
             let mut next = None;
-            let decode = decode_with_retire_fallback(
+            let decoded = decode_with_retire_fallback(
                 srswa::retire_enabled(),
                 None,
                 |retire, budget_floor, ids, observer| {
@@ -1349,7 +1399,10 @@ impl OcrModel {
                     };
                     self.run_window(&run, pass, ids, observer, &mut next)
                 },
-            )?;
+            );
+            let Some(decode) = doc.prepared(decoded, vision_encodes)? else {
+                break;
+            };
             retained = next;
             if span.lookahead {
                 carried = blocks.pop();
@@ -1742,6 +1795,122 @@ mod tests {
             &[TEXT, TEXT + 1, TEXT + 2, TEXT + 3],
         )
         .0
+    }
+
+    fn completed_prefix() -> WindowedDocument {
+        let mut doc = WindowedDocument::empty();
+        doc.absorb(WindowRecord {
+            stats: WindowStats {
+                index: 0,
+                pages: 0..2,
+                lookahead: true,
+                reused: false,
+                fallback_reason: None,
+                straddle: false,
+                prefill_tokens: 10,
+                copied_rows: 0,
+                forced_tokens: 0,
+                generated_tokens: 4,
+                finish: FinishReason::Stop,
+                kv_bytes_peak: 100,
+                rss_bytes_peak: None,
+                retire_fallbacks: 0,
+                elapsed_ms: 1,
+            },
+            ids: vec![PAGE, TEXT, PAGE, TEXT + 1],
+            bodies: vec!["first page".into(), "second page".into()],
+            tokens: vec![1, 1],
+            finish: vec![PageFinish::Marker, PageFinish::Eos],
+            leading_text: false,
+            extra_markers: 0,
+            forced_steps: 0,
+            hf_all_neg_inf_steps: 0,
+            retired_blocks: 0,
+            vision_encodes: 3,
+        });
+        doc
+    }
+
+    #[test]
+    fn cancelled_window_preparation_preserves_completed_pages_and_stops_reading() {
+        // Both an interrupted raster/preprocess iterator and an interrupted
+        // vision encoder take the real window-fill path. The carried page
+        // was encoded by the preceding window and must not be counted twice.
+        for stop_in_vision in [false, true] {
+            let prefix = completed_prefix();
+            let mut doc = prefix.clone();
+            let mut source = [
+                Ok(3usize),
+                if stop_in_vision {
+                    Ok(4)
+                } else {
+                    Err(FocrError::Cancelled)
+                },
+                Ok(5),
+            ]
+            .into_iter();
+            let mut encoded = Vec::new();
+            let result = doc
+                .prepare_window(
+                    &mut source,
+                    (1, 2, 3),
+                    Some(Mat::zeros(1, 1)),
+                    |&input, page| {
+                        assert_eq!(input, page);
+                        if stop_in_vision && page == 4 {
+                            return Err(FocrError::Cancelled);
+                        }
+                        encoded.push(page);
+                        Ok(Mat::zeros(1, 1))
+                    },
+                )
+                .expect("a cancellation preserves a partial document");
+            assert!(result.is_none(), "no incomplete window to publish");
+            assert_eq!(encoded, [3]);
+            assert_eq!(
+                source.next().unwrap().unwrap(),
+                5,
+                "later input was not read"
+            );
+            let mut expected = prefix;
+            expected.finish_reason = FinishReason::Cancelled;
+            expected.stats.vision_encodes += 1;
+            assert_eq!(doc, expected, "completed records and token IDs stay intact");
+        }
+    }
+
+    #[test]
+    fn cancelled_prefill_preserves_the_boundary_and_other_errors_still_fail() {
+        let prefix = completed_prefix();
+        let mut doc = prefix.clone();
+        assert!(
+            doc.prepared::<()>(Err(FocrError::Cancelled), 2)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(doc.pages, prefix.pages);
+        assert_eq!(
+            doc.windows, prefix.windows,
+            "no cancelled window is committed"
+        );
+        assert_eq!(doc.window_ids, prefix.window_ids);
+        assert_eq!(doc.stats.vision_encodes, prefix.stats.vision_encodes + 2);
+        assert_eq!(doc.finish_reason, FinishReason::Cancelled);
+
+        let mut doc = prefix.clone();
+        let mut source = [
+            Err(FocrError::InputDecode("broken input".into())),
+            Ok(5usize),
+        ]
+        .into_iter();
+        let error = doc
+            .prepare_window(&mut source, (1, 2, 3), Some(Mat::zeros(1, 1)), |_, _| {
+                panic!("an invalid input never reaches vision")
+            })
+            .expect_err("a non-cancellation preparation error stays an error");
+        assert!(matches!(error, FocrError::InputDecode(_)));
+        assert_eq!(source.next().unwrap().unwrap(), 5);
+        assert_eq!(doc, prefix);
     }
 
     #[test]

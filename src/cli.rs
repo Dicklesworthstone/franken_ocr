@@ -3469,7 +3469,9 @@ fn recognize_document_multi_page(
                     Some(bar) => bar.start_item(status),
                     None => decode_bar.reading_item(format!("read {status}")),
                 }
-                if let Err(e) = &item.raster {
+                if let Err(e) = &item.raster
+                    && !crate::page_source::is_fatal_to_document(e)
+                {
                     failed += 1;
                     let bar = raster_bar.as_ref().unwrap_or(&decode_bar);
                     report_skipped_page(run, bar, noun, item.source_page, e);

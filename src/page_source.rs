@@ -201,8 +201,9 @@ pub struct PageItem {
     pub source_page: usize,
     /// The half of a split spread, or `None` for a whole page.
     pub half: Option<Half>,
-    /// The page's raster, or why it has none. Every raster failure is a
-    /// [`FocrError::InputDecode`].
+    /// The page's raster, or why it has none. Bad image data is an
+    /// [`FocrError::InputDecode`]; an interrupted rasterizer can also return
+    /// [`FocrError::Cancelled`], which ends the document rather than skipping it.
     pub raster: FocrResult<DynamicImage>,
     /// Where the walk stands past this page ([`PageSource::seek`]).
     pub walk: WalkCursor,
@@ -225,7 +226,7 @@ pub struct MappedPage {
     pub source_page: usize,
     /// The half of a split spread, or `None` for a whole page.
     pub half: Option<Half>,
-    /// The raster's `(width, height)`; `None` for a page that was skipped.
+    /// The raster's `(width, height)`; `None` when rasterization did not finish.
     pub size: Option<(u32, u32)>,
 }
 
@@ -980,6 +981,26 @@ pub(crate) mod tests {
     use crate::pdf::tests::{build_multi_page_pdf, jpeg_xobject};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    /// A rasterizer interrupted on its second page, used by the document
+    /// driver's cancellation regression without a process-global signal.
+    pub(crate) fn cancelled_raster_source() -> PageSource {
+        struct Interrupted;
+        impl Rasterize for Interrupted {
+            fn len(&self) -> usize {
+                5
+            }
+
+            fn render(&self, index: usize) -> FocrResult<DynamicImage> {
+                match index {
+                    0 => Ok(DynamicImage::new_rgb8(4, 4)),
+                    1 => Err(FocrError::Cancelled),
+                    _ => panic!("read a page after the rasterizer was cancelled"),
+                }
+            }
+        }
+        PageSource::new(Box::new(Interrupted))
+    }
 
     // ── page selection ─────────────────────────────────────────────────────
 

@@ -5870,6 +5870,12 @@ impl OcrModel {
         let mut pages = std::iter::from_fn(|| {
             for item in source.by_ref() {
                 on_item(&item);
+                // A caller can request shutdown from the page observer, or
+                // the rasterizer can stop at its own checkpoint. Neither is
+                // a damaged page to skip, and no later page should be read.
+                if let Err(error) = crate::cancel_checkpoint() {
+                    return Some(Err(error));
+                }
                 match item.raster {
                     Ok(img) => {
                         let origin = PageOrigin {
@@ -5886,6 +5892,9 @@ impl OcrModel {
                             });
                         }
                         return Some(pre);
+                    }
+                    Err(e) if crate::page_source::is_fatal_to_document(&e) => {
+                        return Some(Err(e));
                     }
                     Err(e) => {
                         let page = crate::page_source::SkippedPage {
@@ -5927,13 +5936,16 @@ impl OcrModel {
                 (self.parse_document(pres, &origins, on_event)?, Vec::new())
             }
             DocumentParse::Windowed(pages, windows) => {
-                // A stopped document left pages unread; it still expected them.
-                let unread = source.unread();
-                if unread > 0
-                    && let Ok(mut slot) = self.last_decode.lock()
+                // A stop can land between a raster and its vision encode.
+                // Count every source-map slot except actual skipped pages,
+                // plus the unread tail (including a held spread half), so
+                // those interrupted pages do not vanish from the report.
+                let expected =
+                    source.page_map().len().saturating_sub(skipped.len()) + source.unread();
+                if let Ok(mut slot) = self.last_decode.lock()
                     && let Some(bodies) = slot.as_mut().and_then(|r| r.pages.as_mut())
                 {
-                    bodies.expected += unread;
+                    bodies.expected = expected;
                 }
                 (pages, windows)
             }
@@ -11664,6 +11676,101 @@ mod tests {
                 }
                 other => panic!("implemented={implemented}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn cancelled_document_raster_stops_the_source_and_keeps_expected_pages() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<cancelled-raster-test>"),
+            SidecarBundle::default(),
+            model_arch::arch_by_id(model_arch::UNLIMITED_OCR_V2_ID).unwrap(),
+            Weights::default(),
+            None,
+        );
+        let mut source = crate::page_source::tests::cancelled_raster_source();
+        let mut observed = Vec::new();
+        let result = model
+            .recognize_document(
+                &mut source,
+                &DocumentOptions::default().page_window(PageWindow::Pages(3)),
+                &mut |item| observed.push(item.source_page),
+                Some(&mut |_| panic!("no window or page decoded")),
+            )
+            .expect("cancellation is a partial document result");
+        assert_eq!(observed, [1, 2]);
+        assert_eq!(source.unread(), 3);
+        assert_eq!(result.finish_reason, FinishReason::Cancelled);
+        assert!(result.pages.is_empty());
+        assert!(result.windows.is_empty());
+        assert!(result.skipped.is_empty(), "cancellation is not a bad page");
+        let report = model.take_last_decode().unwrap();
+        assert_eq!(report.run_finish_reason(), FinishReason::Cancelled);
+        assert_eq!(
+            report.pages,
+            Some(PageBodies {
+                expected: 5,
+                bodies: 0
+            })
+        );
+        assert_eq!(report.document.unwrap().vision_encodes, 0);
+    }
+
+    #[test]
+    fn cancelled_document_before_preprocessing_publishes_no_unstarted_pages() {
+        // A process-global shutdown must not interrupt other parallel tests.
+        const CHILD: &str = "FOCR_TEST_DOCUMENT_PREPROCESS_CANCEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native_engine::tests::cancelled_document_before_preprocessing_publishes_no_unstarted_pages",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .expect("isolated cancellation test");
+            assert!(status.success(), "isolated cancellation test: {status}");
+            return;
+        }
+        for before_raster in [false, true] {
+            crate::reset_shutdown();
+            let model = OcrModel::assemble(
+                PathBuf::from("<cancelled-preprocess-test>"),
+                SidecarBundle::default(),
+                model_arch::arch_by_id(model_arch::UNLIMITED_OCR_V2_ID).unwrap(),
+                Weights::default(),
+                None,
+            );
+            let mut source = crate::page_source::PageSource::rasters(vec![
+                image::DynamicImage::new_rgb8(4, 4);
+                5
+            ])
+            .unwrap();
+            if before_raster {
+                crate::request_shutdown();
+            }
+            let result = model.recognize_document(
+                &mut source,
+                &DocumentOptions::default().page_window(PageWindow::Pages(3)),
+                &mut |_| crate::request_shutdown(),
+                Some(&mut |_| panic!("no window or page decoded")),
+            );
+            crate::reset_shutdown();
+            let result = result.expect("cancelled before preprocessing");
+            assert_eq!(source.page_map().len(), usize::from(!before_raster));
+            assert_eq!(result.finish_reason, FinishReason::Cancelled);
+            assert!(result.pages.is_empty());
+            assert!(result.skipped.is_empty());
+            assert!(result.windows.is_empty());
+            let report = model.take_last_decode().unwrap();
+            assert_eq!(report.run_finish_reason(), FinishReason::Cancelled);
+            assert_eq!(
+                report.pages,
+                Some(PageBodies {
+                    expected: 5,
+                    bodies: 0
+                })
+            );
         }
     }
 

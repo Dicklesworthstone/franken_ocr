@@ -41,8 +41,8 @@ use franken_ocr::native_engine::window::WindowStats;
 use franken_ocr::native_engine::{DocumentResult, DocumentStats, FinishReason, OcrModel};
 use franken_ocr::page_source::PageSource;
 use franken_ocr::{
-    DocumentEvent, DocumentOptions, FocrError, PageFinish, PageWindow, ResumeKey, ResumePolicy,
-    RunFiles, request_shutdown, reset_shutdown,
+    DocumentEvent, DocumentOptions, FocrError, PageWindow, ResumeKey, ResumePolicy, RunFiles,
+    request_shutdown, reset_shutdown,
 };
 use parity_harness::Logger;
 
@@ -164,12 +164,11 @@ fn a_cancelled_document_resumes_byte_identical() {
         let options = windowed.clone().run(files.clone());
         let stopped = parse(&model, &pages, &options, Some(done)).expect("the stopped run");
         assert_eq!(stopped.document.finish_reason, FinishReason::Cancelled);
-        // The cancel lands in the next window, whose first page it interrupts.
-        assert_eq!(stopped.document.pages.len(), done + 1);
-        assert_eq!(
-            stopped.document.pages[done].finish,
-            Some(PageFinish::Cancelled)
-        );
+        // The signal lands at a completed-window boundary. No page of the
+        // next window starts, so only the completed pages are published.
+        assert_eq!(stopped.document.pages.len(), done);
+        assert_eq!(stopped.document.windows.len(), stop_windows);
+        assert!(stopped.document.skipped.is_empty());
         assert_eq!(stopped.document.resumed_from, None);
         assert!(files.journal.exists() && files.checkpoint.exists());
 
