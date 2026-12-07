@@ -88,6 +88,36 @@ pub fn igemm_s8s8(a: &[i8], b: &[i8], m: usize, k: usize, n: usize, out: &mut [i
     let _ = igemm_s8s8_with_route(a, b, m, k, n, out);
 }
 
+/// Group-scaled int4 expert projection. The public entrypoint validates the
+/// shapes. Respect a forced scalar tier even on AVX2-capable hosts.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn igemm_s4s8_packed(
+    a: &[i8],
+    packed: &[u8],
+    scales: &[f32],
+    group: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) {
+    if super::dispatch::detected_tier() != super::dispatch::IsaTier::Scalar
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: the runtime check covers both specializations. The caller
+        // has checked that group is 16 or 32 and divides k.
+        unsafe {
+            match group {
+                16 => x86_avx2::packed_int4::<16>(a, packed, scales, m, k, n, out),
+                32 => x86_avx2::packed_int4::<32>(a, packed, scales, m, k, n, out),
+                _ => unreachable!("validated packed int4 group size"),
+            }
+        }
+    } else {
+        super::int4::s4s8_packed_kernel_scalar(a, packed, scales, group, m, k, n, out);
+    }
+}
+
 /// [`igemm_s8s8`] plus the implementation branch that actually produced the
 /// result. The shared dispatch snapshot owns `FOCR_FORCE_ARCH`, so this helper
 /// also makes a forced x86 tier reach the named kernel rather than merely
@@ -329,6 +359,71 @@ mod x86_avx2 {
         let s = _mm_hadd_epi32(s, s); // 2 meaningful lanes
         let s = _mm_hadd_epi32(s, s); // lane 0 = total
         _mm_cvtsi128_si32(s)
+    }
+
+    /// Read each packed group directly from the artifact. VP(M)ADDUBSW takes
+    /// unsigned by signed bytes: move the activation sign onto its tiny int4
+    /// coefficient so even i8::MIN works (its unsigned magnitude is 128).
+    /// Each pair sum fits i16: 2 * 128 * 8 = 2048. Widen and reduce exactly
+    /// before multiplying by the group scale in the original f32 order.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn packed_int4<const G: usize>(
+        a: &[i8],
+        packed: &[u8],
+        scales: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        out: &mut [f32],
+    ) {
+        let groups = k / G;
+        let signed_nibbles = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1);
+        for mi in 0..m {
+            let a_row = &a[mi * k..(mi + 1) * k];
+            for ni in 0..n {
+                let weights = &packed[ni * (k / 2)..(ni + 1) * (k / 2)];
+                let row_scales = &scales[ni * groups..(ni + 1) * groups];
+                let mut sum = 0.0;
+                for ((acts, bytes), &scale) in a_row
+                    .chunks_exact(G)
+                    .zip(weights.chunks_exact(G / 2))
+                    .zip(row_scales)
+                {
+                    let dot = if G == 16 {
+                        // SAFETY: the chunks contain 16 activations and 8 packed bytes.
+                        let x = _mm_loadu_si128(acts.as_ptr().cast());
+                        let w = _mm_cvtepu8_epi16(_mm_loadl_epi64(bytes.as_ptr().cast()));
+                        // Each widened byte XY becomes two indices 0Y,0X in memory.
+                        let indices = _mm_and_si128(
+                            _mm_or_si128(w, _mm_slli_epi16::<4>(w)),
+                            _mm_set1_epi8(15),
+                        );
+                        let coeffs = _mm_shuffle_epi8(signed_nibbles, indices);
+                        let pairs = _mm_maddubs_epi16(_mm_abs_epi8(x), _mm_sign_epi8(coeffs, x));
+                        let sums = _mm_madd_epi16(pairs, _mm_set1_epi16(1));
+                        let h = _mm_hadd_epi32(sums, sums);
+                        _mm_cvtsi128_si32(_mm_hadd_epi32(h, h))
+                    } else {
+                        // SAFETY: this specialization has 32 activations and 16 packed bytes.
+                        let x = _mm256_loadu_si256(acts.as_ptr().cast());
+                        let w = _mm256_cvtepu8_epi16(_mm_loadu_si128(bytes.as_ptr().cast()));
+                        let indices = _mm256_and_si256(
+                            _mm256_or_si256(w, _mm256_slli_epi16::<4>(w)),
+                            _mm256_set1_epi8(15),
+                        );
+                        let coeffs = _mm256_shuffle_epi8(
+                            _mm256_broadcastsi128_si256(signed_nibbles),
+                            indices,
+                        );
+                        let pairs =
+                            _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(coeffs, x));
+                        hsum_i32_avx2(_mm256_madd_epi16(pairs, _mm256_set1_epi16(1)))
+                    };
+                    sum += scale * dot as f32;
+                }
+                out[mi * n + ni] = sum;
+            }
+        }
     }
 
     /// Sign-extend 16 i8 bytes at `p` to a `__m256i` of 16 i16.

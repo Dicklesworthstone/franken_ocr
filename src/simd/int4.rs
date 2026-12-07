@@ -423,10 +423,9 @@ pub fn igemm_s4s8_packed_scalar(
 }
 
 /// Native packed-int4 GEMM — the public, runtime-dispatched entrypoint
-/// (bd-1azu.22). Routes to the best ARM tier (`SDOT > SMMLA > scalar` per
-/// [`crate::simd::arm::detect_tier`] — SDOT on Apple Silicon) which consumes the
-/// packed nibbles **directly**, never building a dense int8 B; on every other
-/// target it runs [`s4s8_packed_kernel_scalar`]. Bit-identical to
+/// (bd-1azu.22). ARM SDOT/SMMLA, x86 AVX2 and wasm SIMD128 consume packed
+/// nibbles directly. The portable fallback uses [`s4s8_packed_kernel_scalar`].
+/// All implementations are bit-identical to
 /// [`igemm_s4s8_packed_scalar`] (hence to [`igemm_s4s8`]) on every backend.
 ///
 /// `out` is **overwritten** (`= C`), as in [`igemm_s4s8`].
@@ -460,14 +459,16 @@ pub fn igemm_s4s8_packed(
         // `kk & 1` nibble branch and emits byte-at-a-time scalar code.
         super::wasm128::igemm_s4s8_packed(a, b_packed, scales, group, m, k, n, out);
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::x86::igemm_s4s8_packed(a, b_packed, scales, group, m, k, n, out);
+    }
     #[cfg(not(any(
         target_arch = "aarch64",
+        target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
-        // x86 / other: no native int4 MAC kernel is implemented — the scalar
-        // reference is the path (the parity test skips-with-success on x86: the
-        // packed entrypoint simply equals the oracle, which is what it asserts).
         s4s8_packed_kernel_scalar(a, b_packed, scales, group, m, k, n, out);
     }
 }

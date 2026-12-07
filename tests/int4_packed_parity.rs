@@ -26,12 +26,9 @@
 //!      per-GROUP (≤ 32·8·127 = 32_512), so the bound is vastly looser than the
 //!      full-K int8 bound — but we assert it at K=6848 anyway.
 //!
-//! Tier coverage: the public `igemm_s4s8_packed` runs the host's selected tier.
-//! The whole binary is re-run under `FOCR_FORCE_ARCH=scalar|sdot|smmla` (the
-//! kill-switch — dispatch.rs / arm::detect_tier — cached in a OnceLock, swept by
-//! process re-exec) to exercise EVERY ARM tier the host can dispatch; on x86 the
-//! packed entrypoint has no native int4 kernel and runs the scalar reference, so
-//! the parity holds trivially (AVX2/VNNI skip-with-SUCCESS).
+//! Re-run the binary under `FOCR_FORCE_ARCH` to compare native packed SIMD
+//! with the scalar floor. x86 AVX2 and higher tiers share the packed AVX2
+//! kernel; ARM offers SDOT and SMMLA.
 //! [`forced_tier_takes_effect`] makes the sweep self-verifying.
 
 use franken_ocr::simd::int4::{igemm_s4s8, igemm_s4s8_packed, igemm_s4s8_packed_scalar};
@@ -159,7 +156,7 @@ fn check_all(
     n: usize,
     label: &str,
 ) {
-    // (host-dispatched packed kernel; SDOT/SMMLA/scalar per tier + FOCR_FORCE_ARCH)
+    // (host-dispatched packed kernel; native SIMD or scalar per FOCR_FORCE_ARCH)
     let mut got_dispatch = vec![0.0f32; m * n];
     igemm_s4s8_packed(a, b_packed, scales, group, m, k, n, &mut got_dispatch);
 
@@ -274,6 +271,32 @@ fn packed_worst_case_k6848_and_adversarial() {
     }
 }
 
+/// Moving the activation's sign onto an int4 coefficient must handle i8::MIN.
+/// Use mixed signs and every packed byte, including asymmetric nibble pairs.
+#[test]
+fn packed_respects_full_i8_range_and_unaligned_groups() {
+    for group in [16, 32] {
+        let (m, k, n) = (3, group * 3, 11);
+        let a = (0..=m * k)
+            .map(|i| [i8::MIN, -127, 0, 127][i % 4])
+            .collect::<Vec<_>>();
+        let bytes = (0..=n * (k / 2)).map(|i| i as u8).collect::<Vec<_>>();
+        let scales = (0..n * 3)
+            .map(|i| (i as f32 - 4.5) / 7.0)
+            .collect::<Vec<_>>();
+        check_all(
+            &a[1..],
+            &bytes[1..],
+            &scales,
+            group,
+            m,
+            k,
+            n,
+            "full signed range",
+        );
+    }
+}
+
 /// With `group == k` there is exactly one group per output row, so int4's
 /// per-group dequant collapses to a single per-output-channel scale — the
 /// packed kernel must then equal a plain unpack-and-scale int8 GEMV. Proves the
@@ -325,8 +348,7 @@ fn packed_overwrites_out_not_accumulates() {
 /// the host actually advertises, the dispatched tier MUST become it — otherwise
 /// the CI sweep would silently retest the same tier and the "all tiers" claim
 /// would be hollow. Unknown/absent forces are ignored by design. With no env var
-/// set, this just reports the natural tier. (The int4 packed path dispatches via
-/// `arm::detect_tier`, which honors the same env var as `detected_tier`.)
+/// set, this just reports the natural tier.
 #[test]
 fn forced_tier_takes_effect() {
     let tier = detected_tier();
