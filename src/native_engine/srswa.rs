@@ -40,6 +40,7 @@ use super::weights::Weights;
 use crate::error::{FocrError, FocrResult};
 use crate::tokenizer::special;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -676,18 +677,21 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn remote_score(iq: &[f32], key: &[f32]) -> f32 {
+    (dot(iq, key) * inv_sqrt_d()).clamp(-ACT_CLAMP, ACT_CLAMP)
+}
+
 /// Remote block scores of the query `iq` at KV position `q_pos` (MD:409-417):
 /// `clamp(iq·k̄_c × inv_sqrt_d, ±1e4)` for every valid block `c ≤ q_pos/32 −
 /// 4`, [`SCORE_NEG`] for the rest (the local window, the future, and invalid
 /// blocks). `q_pos` is window-local in windowed mode.
 #[must_use]
 pub fn scores(iq: &[f32], q_pos: usize, sums: &BlockSummaries) -> Vec<f32> {
-    let inv = inv_sqrt_d();
     let qb = q_pos / BLOCK_SIZE;
     (0..sums.nblk())
         .map(|c| {
             if c + LOCAL_BLOCKS <= qb && sums.valid[c] {
-                (dot(iq, sums.kbar(c)) * inv).clamp(-ACT_CLAMP, ACT_CLAMP)
+                remote_score(iq, sums.kbar(c))
             } else {
                 SCORE_NEG
             }
@@ -699,8 +703,8 @@ pub fn scores(iq: &[f32], q_pos: usize, sums: &BlockSummaries) -> Vec<f32> {
 /// ids (`PageCoords::img_page`: −1 for non-image rows).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockPages {
-    /// Distinct image pages per block, ascending.
-    pages: Vec<Vec<i32>>,
+    /// Block indices for each image page in ascending KV order.
+    by_page: BTreeMap<i32, Vec<usize>>,
     /// Lowest image page per block, −1 when it holds none (MU:510-511).
     pub bmin: Vec<i32>,
     /// Highest image page per block, −1 when it holds none (MU:509).
@@ -711,29 +715,30 @@ impl BlockPages {
     /// Group `img_page` into `ceil(len / 32)` blocks.
     #[must_use]
     pub fn build(img_page: &[i32]) -> Self {
-        let mut pages: Vec<Vec<i32>> = img_page
-            .chunks(BLOCK_SIZE)
-            .map(|blk| blk.iter().copied().filter(|&p| p >= 0).collect())
-            .collect();
-        for p in &mut pages {
-            p.sort_unstable();
-            p.dedup();
+        let mut by_page = BTreeMap::<i32, Vec<usize>>::new();
+        let mut bmin = Vec::new();
+        let mut bmax = Vec::new();
+        for (c, rows) in img_page.chunks(BLOCK_SIZE).enumerate() {
+            let mut pages: Vec<i32> = rows.iter().copied().filter(|&p| p >= 0).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            bmin.push(pages.first().copied().unwrap_or(-1));
+            bmax.push(pages.last().copied().unwrap_or(-1));
+            for page in pages {
+                by_page.entry(page).or_default().push(c);
+            }
         }
-        let bmin = pages
-            .iter()
-            .map(|p| p.first().copied().unwrap_or(-1))
-            .collect();
-        let bmax = pages
-            .iter()
-            .map(|p| p.last().copied().unwrap_or(-1))
-            .collect();
-        Self { pages, bmin, bmax }
+        Self {
+            by_page,
+            bmin,
+            bmax,
+        }
     }
 
     /// Number of blocks.
     #[must_use]
     pub fn nblk(&self) -> usize {
-        self.pages.len()
+        self.bmin.len()
     }
 }
 
@@ -743,16 +748,14 @@ impl BlockPages {
 /// may read every block (the per-query fallback).
 #[must_use]
 pub fn page_gate_prefill(blocks: &BlockPages, qp: i32) -> Vec<bool> {
-    let allow: Vec<bool> = blocks
-        .pages
-        .iter()
-        .map(|p| qp >= 0 && p.binary_search(&qp).is_ok())
-        .collect();
-    if allow.contains(&true) {
-        allow
-    } else {
-        vec![true; allow.len()]
+    let Some(indices) = blocks.by_page.get(&qp) else {
+        return vec![true; blocks.nblk()];
+    };
+    let mut allow = vec![false; blocks.nblk()];
+    for &c in indices {
+        allow[c] = true;
     }
+    allow
 }
 
 /// The decode Page Gate of a query on page `qp` (MU:514-528): block `c` of
@@ -922,7 +925,11 @@ fn slot_order(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
 /// The top-`window` entmax window of `x` and its prior (MD:351-354).
 #[must_use]
 pub fn entmax15_topm(x: &[f32], window: usize) -> TopM {
-    let mut all: Vec<(f32, u32)> = x.iter().zip(0u32..).map(|(&v, c)| (v, c)).collect();
+    let all: Vec<_> = x.iter().zip(0u32..).map(|(&v, c)| (v, c)).collect();
+    top_window(all, window)
+}
+
+fn top_window(mut all: Vec<(f32, u32)>, window: usize) -> TopM {
     let m = window.min(all.len());
     if m < all.len() && m > 0 {
         all.select_nth_unstable_by(m - 1, slot_order);
@@ -979,13 +986,17 @@ fn finish_route(mut picked: Vec<(u32, f32)>, support: usize, p: &RouterParams) -
 /// it are read, with bias `ln(floor) − μ`.
 #[must_use]
 pub fn entmax15_all(x: &[f32], cand: &[bool], p: &RouterParams) -> Route {
-    let mut slots: Vec<(f32, u32)> = x
+    let slots: Vec<(f32, u32)> = x
         .iter()
         .zip(cand)
         .zip(0u32..)
         .filter(|&((_, &c), _)| c)
         .map(|((&v, _), b)| (v, b))
         .collect();
+    all_candidate_slots(slots, p)
+}
+
+fn all_candidate_slots(mut slots: Vec<(f32, u32)>, p: &RouterParams) -> Route {
     slots.sort_unstable_by(slot_order);
     let xv: Vec<f32> = slots.iter().map(|&(v, _)| v).collect();
     let (prior, support) = entmax15(&xv);
@@ -1040,9 +1051,46 @@ pub fn route_topm_candidates(cands: &[(u32, f32)], nblk: usize, p: &RouterParams
             .map(|(b, _)| (ENTMAX_NEG, b))
             .take(m),
     );
-    slots.sort_unstable_by(slot_order);
-    slots.truncate(m);
-    select_bias(&window_prior(slots), &is_cand, p)
+    select_bias(&top_window(slots, m), &is_cand, p)
+}
+
+/// Score only the remote keys admitted by the page gate. No admitted score
+/// means the reference opens the row to every valid remote block, even when
+/// the page exists but its image blocks are still local or in the future.
+fn prefill_row_route(
+    iq: &[f32],
+    q_pos: usize,
+    sums: &BlockSummaries,
+    blocks: &BlockPages,
+    qp: i32,
+    p: &RouterParams,
+    domain: EntmaxDomain,
+) -> Route {
+    if let Some(indices) = blocks.by_page.get(&qp) {
+        let qb = q_pos / BLOCK_SIZE;
+        let inputs: Vec<_> = indices
+            .iter()
+            .copied()
+            .take_while(|&c| c + LOCAL_BLOCKS <= qb)
+            .filter(|&c| sums.valid[c])
+            .filter_map(|c| {
+                let score = remote_score(iq, sums.kbar(c));
+                (score > SCORE_NEG * 0.5).then(|| {
+                    let x = score * p.idx_scale;
+                    (c as u32, if x.is_finite() { x } else { ENTMAX_NEG })
+                })
+            })
+            .collect();
+        if !inputs.is_empty() {
+            return match domain {
+                EntmaxDomain::TopM => route_topm_candidates(&inputs, sums.nblk(), p),
+                EntmaxDomain::AllCandidates => {
+                    all_candidate_slots(inputs.into_iter().map(|(c, x)| (x, c)).collect(), p)
+                }
+            };
+        }
+    }
+    route(&scores(iq, q_pos, sums), None, p, domain)
 }
 
 /// Route every row of a prefill from an empty cache (MD:433-446): row `r` sits
@@ -1091,9 +1139,8 @@ fn prefill_rows_routes(
 ) -> Vec<Route> {
     (0..iq.rows)
         .map(|r| {
-            let sc = scores(iq.row(r), start + r, sums);
-            let allow = page_gate_prefill(blocks, coords.query_page[start + r]);
-            route(&sc, Some(&allow), p, domain)
+            let q = start + r;
+            prefill_row_route(iq.row(r), q, sums, blocks, coords.query_page[q], p, domain)
         })
         .collect()
 }
@@ -3215,6 +3262,61 @@ mod tests {
             assert!((r.bias[0] - (0.0 - mu)).abs() < 1e-5);
             for &b in &r.bias[1..] {
                 assert!((b - (floor - mu)).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn page_indexed_prefill_matches_full_scoring_bit_for_bit() {
+        let mut rng = Lcg(0x7341);
+        let nblk = 57;
+        let pages: Vec<i32> = (0..nblk * BLOCK_SIZE - 7)
+            .map(|row| {
+                if row % 67 == 0 {
+                    -1
+                } else {
+                    (row / 235) as i32
+                }
+            })
+            .collect();
+        let blocks = BlockPages::build(&pages);
+        let sums = BlockSummaries {
+            kbar: (0..nblk * HEAD_DIM)
+                .map(|_| (rng.below(31) as f32 - 15.0) * 0.0625)
+                .collect(),
+            valid: (0..nblk).map(|c| c % 13 != 3).collect(),
+        };
+        for i in 0..400 {
+            let pos = rng.below(pages.len() as u64) as usize;
+            let qp = match i % 8 {
+                0 => -1,  // the prompt instruction
+                1 => 100, // no block in the page
+                2 => 7,   // may have only future or local blocks
+                _ => pages[pos],
+            };
+            let iq: Vec<_> = (0..HEAD_DIM)
+                .map(|_| match i % 6 {
+                    0 => 0.0,      // tied slots
+                    1 => f32::NAN, // no admissible score
+                    2 => -1e6,     // some scaled scores rank below pads
+                    _ => rng.below(29) as f32 - 14.0,
+                })
+                .collect();
+            let scores = scores(&iq, pos, &sums);
+            let allow: Vec<_> = pages
+                .chunks(BLOCK_SIZE)
+                .map(|rows| qp >= 0 && rows.contains(&qp))
+                .collect();
+            let mut p = RouterParams::uocr2();
+            if i % 9 == 0 {
+                p.topm = 0;
+            }
+            for domain in [EntmaxDomain::TopM, EntmaxDomain::AllCandidates] {
+                let want = route(&scores, Some(&allow), &p, domain);
+                let got = prefill_row_route(&iq, pos, &sums, &blocks, qp, &p, domain);
+                assert_eq!(got.blocks, want.blocks);
+                assert_eq!(got.support, want.support);
+                assert_eq!(bits(&got.bias), bits(&want.bias));
             }
         }
     }
