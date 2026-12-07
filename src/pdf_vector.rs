@@ -326,6 +326,7 @@ struct TextState {
     font_name: Option<Vec<u8>>,
     font_size: f64,
     leading: f64,
+    layout: HorizontalTextLayout,
 }
 
 #[derive(Clone, Debug)]
@@ -333,6 +334,28 @@ struct PersistentTextState {
     font_name: Option<Vec<u8>>,
     font_size: f64,
     leading: f64,
+    layout: HorizontalTextLayout,
+}
+
+// Horizontal writing parameters in PDF text space. These persist across BT/ET
+// and participate in q/Q, while the text and line matrices do neither.
+#[derive(Clone, Copy, Debug)]
+struct HorizontalTextLayout {
+    char_spacing: f64,
+    word_spacing: f64,
+    scale: f64,
+    rise: f64,
+}
+
+impl Default for HorizontalTextLayout {
+    fn default() -> Self {
+        Self {
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            scale: 1.0,
+            rise: 0.0,
+        }
+    }
 }
 
 impl Default for TextState {
@@ -343,6 +366,7 @@ impl Default for TextState {
             font_name: None,
             font_size: 0.0,
             leading: 0.0,
+            layout: HorizontalTextLayout::default(),
         }
     }
 }
@@ -353,11 +377,30 @@ impl TextState {
         self.line_matrix = Matrix::IDENTITY;
     }
 
+    fn glyph_matrix(&self, ctm: Matrix) -> Matrix {
+        ctm.concat(self.matrix).concat(Matrix {
+            a: self.layout.scale,
+            f: self.layout.rise,
+            ..Matrix::IDENTITY
+        })
+    }
+
+    fn advance_glyph(&mut self, width: f64, single_byte_space: bool) -> Result<(), String> {
+        let word_spacing = if single_byte_space {
+            self.layout.word_spacing
+        } else {
+            0.0
+        };
+        let advance = width * self.font_size / 1000.0 + self.layout.char_spacing + word_spacing;
+        advance_text(self, advance)
+    }
+
     fn persistent(&self) -> PersistentTextState {
         PersistentTextState {
             font_name: self.font_name.clone(),
             font_size: self.font_size,
             leading: self.leading,
+            layout: self.layout,
         }
     }
 
@@ -365,6 +408,7 @@ impl TextState {
         self.font_name = saved.font_name;
         self.font_size = saved.font_size;
         self.leading = saved.leading;
+        self.layout = saved.layout;
     }
 }
 
@@ -1421,9 +1465,35 @@ pub(crate) fn render_mtdt_vector_page(
                     text.line_matrix = matrix;
                     Ok(())
                 }
-                "Td" => translate_text_matrix(&mut text, &operation.operands),
+                "Td" | "TD" => {
+                    let offset = point_operands(&operation.operands, &operation.operator)?;
+                    if operation.operator == "TD" {
+                        text.leading = -offset.y;
+                    }
+                    translate_text_matrix(&mut text, offset)
+                }
+                "T*" => {
+                    require_no_operands(&operation.operands, "T*")?;
+                    next_text_line(&mut text)
+                }
+                "Tc" => {
+                    text.layout.char_spacing = one_number(&operation.operands, "Tc")?;
+                    Ok(())
+                }
+                "Tw" => {
+                    text.layout.word_spacing = one_number(&operation.operands, "Tw")?;
+                    Ok(())
+                }
+                "Tz" => {
+                    text.layout.scale = one_number(&operation.operands, "Tz")? / 100.0;
+                    Ok(())
+                }
+                "Ts" => {
+                    text.layout.rise = one_number(&operation.operands, "Ts")?;
+                    Ok(())
+                }
                 "TL" => set_text_leading(&mut text, &operation.operands),
-                "TJ" | "Tj" | "'" => {
+                "TJ" | "Tj" | "'" | "\"" => {
                     raster.paint = graphics.fill;
                     let mut context = TextRenderContext {
                         graphics: &graphics,
@@ -1449,6 +1519,22 @@ pub(crate) fn render_mtdt_vector_page(
                             &mut fonts,
                             &mut context,
                         ),
+                        "\"" => {
+                            let [word, character, string] = operation.operands.as_slice() else {
+                                return Err("double quote expects word spacing, character spacing and a string".to_owned());
+                            };
+                            context.text.layout.word_spacing =
+                                one_number(std::slice::from_ref(word), "Tw")?;
+                            context.text.layout.char_spacing =
+                                one_number(std::slice::from_ref(character), "Tc")?;
+                            render_next_line_string(
+                                doc,
+                                page_id,
+                                std::slice::from_ref(string),
+                                &mut fonts,
+                                &mut context,
+                            )
+                        }
                         _ => unreachable!("outer match restricts text-show operators"),
                     }
                 }
@@ -1493,7 +1579,7 @@ pub(crate) fn render_mtdt_vector_page(
 fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String> {
     let text_body_operator = matches!(
         operator,
-        "Tf" | "Tm" | "Td" | "TL" | "TJ" | "Tj" | "'" | "BMC" | "BDC" | "EMC"
+        "Tm" | "Td" | "TD" | "T*" | "TJ" | "Tj" | "'" | "\"" | "BMC" | "BDC" | "EMC"
     );
     if operator == "BT" && in_text {
         return Err("nested BT in vector page".to_owned());
@@ -1505,7 +1591,8 @@ fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String
         return Err(format!("text operator {operator} appears outside BT/ET"));
     }
     let color = matches!(operator, "g" | "G" | "rg" | "RG" | "k" | "K");
-    if in_text && operator != "ET" && !text_body_operator && !color {
+    let text_parameter = matches!(operator, "Tf" | "TL" | "Tc" | "Tw" | "Tz" | "Ts");
+    if in_text && operator != "ET" && !text_body_operator && !text_parameter && !color {
         return Err(format!(
             "operator {operator} is not admitted inside a vector text object"
         ));
@@ -1682,9 +1769,8 @@ fn render_identity_h_true_type(
         };
         let scale = context.text.font_size / units_per_em;
         let glyph_to_page = context
-            .graphics
-            .ctm
-            .concat(context.text.matrix)
+            .text
+            .glyph_matrix(context.graphics.ctm)
             .concat(Matrix {
                 a: scale,
                 b: 0.0,
@@ -1710,10 +1796,9 @@ fn render_identity_h_true_type(
         if outlined {
             context.raster.fill(&glyph_path, FillRule::NonZero)?;
         }
-        advance_text(
-            context.text,
-            widths.get(cid) * context.text.font_size / 1000.0,
-        )?;
+        // Identity-H consumes exactly two bytes per code. PDF word spacing
+        // applies only to the single-byte string code 0x20.
+        context.text.advance_glyph(widths.get(cid), false)?;
     }
     Ok(())
 }
@@ -1759,9 +1844,8 @@ fn render_simple_type1c(
             format!("Type1 WinAnsi code {code} names missing CFF glyph /{glyph_name}")
         })?;
         let glyph_to_page = context
-            .graphics
-            .ctm
-            .concat(context.text.matrix)
+            .text
+            .glyph_matrix(context.graphics.ctm)
             .concat(glyph_to_text);
         let mut glyph_path = PaintPath::default();
         let mut builder = GlyphOutline {
@@ -1789,12 +1873,13 @@ fn render_simple_type1c(
             .get(index)
             .and_then(|width| *width)
             .ok_or_else(|| format!("Type1 WinAnsi code {code} has no declared PDF width"))?;
-        advance_text(context.text, width * context.text.font_size / 1000.0)?;
+        context.text.advance_glyph(width, *code == b' ')?;
     }
     Ok(())
 }
 
 fn advance_text(text: &mut TextState, amount: f64) -> Result<(), String> {
+    let amount = amount * text.layout.scale;
     text.matrix.e += text.matrix.a * amount;
     text.matrix.f += text.matrix.b * amount;
     if text.matrix.is_finite() {
@@ -2482,8 +2567,7 @@ fn set_text_font(text: &mut TextState, operands: &[Object]) -> Result<(), String
     Ok(())
 }
 
-fn translate_text_matrix(text: &mut TextState, operands: &[Object]) -> Result<(), String> {
-    let point = point_operands(operands, "Td")?;
+fn translate_text_matrix(text: &mut TextState, point: Point) -> Result<(), String> {
     text.line_matrix = text.line_matrix.concat(Matrix {
         a: 1.0,
         b: 0.0,
@@ -2496,7 +2580,7 @@ fn translate_text_matrix(text: &mut TextState, operands: &[Object]) -> Result<()
     if text.line_matrix.is_finite() {
         Ok(())
     } else {
-        Err("Td produced a non-finite text matrix".to_owned())
+        Err("line translation produced a non-finite text matrix".to_owned())
     }
 }
 
@@ -2506,20 +2590,11 @@ fn set_text_leading(text: &mut TextState, operands: &[Object]) -> Result<(), Str
 }
 
 fn next_text_line(text: &mut TextState) -> Result<(), String> {
-    text.line_matrix = text.line_matrix.concat(Matrix {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 1.0,
-        e: 0.0,
-        f: -text.leading,
-    });
-    text.matrix = text.line_matrix;
-    if text.line_matrix.is_finite() {
-        Ok(())
-    } else {
-        Err("text next-line operation produced a non-finite matrix".to_owned())
-    }
+    let offset = Point {
+        x: 0.0,
+        y: -text.leading,
+    };
+    translate_text_matrix(text, offset)
 }
 
 fn line_cap_operand(operands: &[Object]) -> Result<LineCap, String> {
@@ -2824,15 +2899,15 @@ mod tests {
         let encoding_id = doc.add_object(dictionary! {
             "Type" => "Encoding",
             "BaseEncoding" => "WinAnsiEncoding",
-            "Differences" => vec![0.into(), Object::Name(b"A".to_vec())],
+            "Differences" => vec![0.into(), Object::Name(b"A".to_vec()), 32.into(), Object::Name(b"A".to_vec())],
         });
         let font_id = doc.add_object(dictionary! {
             "Type" => "Font",
             "Subtype" => "Type1",
             "BaseFont" => "FixtureType1C",
             "FirstChar" => 0,
-            "LastChar" => 0,
-            "Widths" => vec![500.into()],
+            "LastChar" => 32,
+            "Widths" => vec![Object::Integer(500); 33],
             "Encoding" => encoding_id,
             "FontDescriptor" => descriptor_id,
         });
@@ -3457,6 +3532,61 @@ mod tests {
         assert_eq!(mapped.get_pixel(32, 27).0, [0]);
         assert_eq!(mapped.get_pixel(32, 15).0, [255]);
         assert_eq!(mapped.get_pixel(25, 26).0, [255]);
+    }
+
+    fn render_with_text_content(pdf: &[u8], content: &[u8]) -> GrayImage {
+        let mut doc = Document::load_mem(pdf).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let stream = doc.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", stream);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        PdfPages::from_bytes(&bytes)
+            .unwrap()
+            .render(0)
+            .unwrap()
+            .into_luma8()
+    }
+
+    #[test]
+    fn simple_font_text_layout_matches_explicit_glyph_positions() {
+        let pdf = type1c_pdf(false);
+        // Code 0x20 is mapped to visible /A so word spacing is independently
+        // observable. At 150% scaling the ordinary advance is 9, space is 12,
+        // and the -200 TJ adjustment adds 3.
+        let layout = br#"
+            150 Tz 4 Ts
+            BT /F1 10 Tf 1 0 0 1 6 80 Tm 0 -10 TD T*
+            2 1 <002000> " [-200 <00>] TJ ET
+            q 50 Tz -9 Ts 3 Tc 5 Tw Q
+            BT 1 0 0 1 6 20 Tm <2000> Tj ET
+        "#;
+        let positioned = b"
+            BT /F1 10 Tf
+            1.5 0 0 1 6 54 Tm <00> Tj
+            1.5 0 0 1 15 54 Tm <00> Tj
+            1.5 0 0 1 27 54 Tm <00> Tj
+            1.5 0 0 1 39 54 Tm <00> Tj
+            1.5 0 0 1 6 24 Tm <00> Tj
+            1.5 0 0 1 18 24 Tm <00> Tj ET";
+        let expected = render_with_text_content(&pdf, positioned);
+        assert!(expected.as_raw().contains(&0));
+        assert_eq!(render_with_text_content(&pdf, layout), expected);
+    }
+
+    #[test]
+    fn identity_h_two_byte_space_does_not_receive_word_spacing() {
+        let pdf = include_bytes!("../tests/fixtures/mapped_truetype.pdf");
+        let layout = b"BT /F 20 Tf 1 0 0 1 4 8 Tm 50 Tz 120 Tw 2 Tc 5 Ts <004100200042> Tj ET";
+        let positioned = b"BT /F 20 Tf
+            0.5 0 0 1 4 13 Tm <0041> Tj
+            0.5 0 0 1 15 13 Tm <0020> Tj
+            0.5 0 0 1 26 13 Tm <0042> Tj ET";
+        let expected = render_with_text_content(pdf, positioned);
+        assert!(expected.as_raw().contains(&0));
+        assert_eq!(render_with_text_content(pdf, layout), expected);
     }
 
     #[test]
