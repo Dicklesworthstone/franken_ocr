@@ -135,6 +135,7 @@ let recognizeProgress = null;
 let documentIndex = null;
 let documentTotal = 0;
 let documentDone = 0;
+let pagesVisited = 0;
 let cancelled = false;
 let workerCanInterrupt = false;
 let cancelWord = null; // shared with the worker for one Run, including all selected pages
@@ -210,14 +211,14 @@ function paintRecognizeProgress(detail) {
   // a hang. Capped at 99: only the returned result may show a full bar.
   const page = recognizeProgress?.done ?? 0;
   const overall =
-    documentIndex === null || documentTotal === 0 ? page : (documentIndex + page) / documentTotal;
+    documentIndex === null || documentTotal === 0 ? page : (pagesVisited + page) / documentTotal;
   const pct = Math.min(Math.round(overall * 100), 99);
   $("progress-wrap").hidden = false;
   $("progress-bar").style.width = `${pct}%`;
   const prefix =
     documentIndex === null
       ? ""
-      : `Page ${pageLedger[documentIndex]?.page ?? documentIndex + 1} of ${documentTotal} · ${documentDone} done · `;
+      : `Page ${pageLedger[documentIndex]?.page ?? documentIndex + 1} of ${currentPdf.pages} · ${documentDone} done · `;
   $("progress-text").textContent = `${prefix}${pct}% (estimated) · ${detail}`;
 }
 
@@ -268,6 +269,7 @@ function refreshModelUi() {
 
 $("model-select").addEventListener("change", (e) => {
   ++modelLoadVersion;
+  ++restoreVersion;
   modelId = e.target.value;
   model = MODELS[modelId];
   $("progress-wrap").hidden = true;
@@ -492,6 +494,109 @@ window.__focrSelectedPages = selectedPages;
 // must not throw away the other 299.
 let pageLedger = []; // [{page, state, chars, ms, reason, output}]
 
+let restoreVersion = 0;
+let documentRun = null; // bound to the open file, model, question and selected pages
+
+function documentQuestion() {
+  return modelId === "smolvlm2" ? $("question").value.trim() : "";
+}
+
+function canContinue() {
+  if (!documentRun || documentRun.pdf !== currentPdf || documentRun.model !== modelId ||
+      documentRun.question !== documentQuestion() || !pageLedger.some(row => row.state === "done") ||
+      !pageLedger.some(row => row.state !== "done")) return false;
+  try {
+    const pages = selectedPages();
+    return pages.length === pageLedger.length && pages.every((page, i) => page === pageLedger[i].page);
+  } catch {
+    return false;
+  }
+}
+
+async function pdfIdentity(pdf) {
+  if (!pdf.sha256) {
+    const result = await call("pdf-identity");
+    if (!/^[0-9a-f]{64}$/.test(result.sha256)) throw new Error("invalid PDF identity from worker");
+    pdf.sha256 = result.sha256;
+  }
+  return pdf.sha256;
+}
+
+const PROGRESS_FORMAT = "franken_ocr.browser-pdf-progress.v1";
+
+$("save-progress").addEventListener("click", async () => {
+  if (busy || !canContinue()) return;
+  const run = documentRun;
+  const pdf = currentPdf;
+  const selected = pageLedger.map(row => row.page);
+  const completed = pageLedger.filter(row => row.state === "done")
+    .map(({ page, output, ms }) => ({ page, output, ms }));
+  try {
+    const saved = {
+      format: PROGRESS_FORMAT, model: run.model, weights: model.weights.sha256,
+      decodeGuard: model.decodeGuard ?? 0, question: run.question, selected, completed,
+      elapsed: run.elapsed, pdf: await pdfIdentity(pdf),
+    };
+    saveBlob(new Blob([JSON.stringify(saved)], { type: "application/json" }),
+      pdf.name.replace(/\.pdf$/i, "") + ".focr-progress.json");
+  } catch (error) {
+    setStatus(`Could not save progress: ${error.message}`, "err");
+  }
+});
+
+$("restore-pdf").addEventListener("click", () => { if (!busy) $("progress-file").click(); });
+$("progress-file").addEventListener("change", async event => {
+  const picker = event.target;
+  const file = picker.files?.[0];
+  picker.value = "";
+  if (!file || busy || !currentPdf) return;
+  const version = ++restoreVersion;
+  const pdf = currentPdf;
+  const current = () => version === restoreVersion && pdf === currentPdf && !busy;
+  try {
+    const saved = JSON.parse(await file.text());
+    if (!current()) return;
+    if (saved?.format !== PROGRESS_FORMAT) throw new Error("unrecognized progress file");
+    if (saved.model !== modelId || saved.weights !== model.weights.sha256 ||
+        saved.decodeGuard !== (model.decodeGuard ?? 0)) {
+      throw new Error("model or decode settings differ from the saved run");
+    }
+    if (typeof saved.question !== "string" || saved.question.length > 200 ||
+        (modelId !== "smolvlm2" && saved.question !== "")) throw new Error("invalid saved question");
+    if (saved.pdf !== await pdfIdentity(pdf)) throw new Error("this progress belongs to a different PDF");
+    if (!current()) return;
+
+    const { selected, completed, elapsed } = saved;
+    if (!Number.isFinite(elapsed) || elapsed < 0 || !Array.isArray(selected) ||
+        !selected.length || selected.length > pdf.pages || selected.some((p, i) =>
+          !Number.isInteger(p) || p < 1 || p > pdf.pages || (i > 0 && p <= selected[i - 1]))) {
+      throw new Error("invalid saved page selection");
+    }
+    if (!Array.isArray(completed) || !completed.length || completed.length > selected.length) {
+      throw new Error("invalid completed pages");
+    }
+    const rows = new Map(selected.map(page => [page, { page, state: "queued" }]));
+    for (const item of completed) {
+      const row = rows.get(item?.page);
+      if (!row || row.state === "done" || typeof item.output !== "string" ||
+          !Number.isFinite(item.ms) || item.ms < 0) throw new Error("invalid completed page");
+      Object.assign(row, { state: "done", output: item.output, chars: item.output.length, ms: item.ms });
+    }
+    // Publish only after every record and the source identity are validated.
+    $("pdf-range").value = selected.length === pdf.pages ? "" : selected.join(",");
+    $("question").value = saved.question;
+    pageLedger = [...rows.values()];
+    documentRun = { pdf, model: modelId, question: saved.question, elapsed,
+      lastPageResult: { model_id: modelId, output: completed.at(-1).output } };
+    paintLedger();
+    presentDocument();
+    refreshRunButton();
+    setStatus(`Restored ${completed.length} of ${selected.length} pages from the progress file.`, "ok");
+  } catch (error) {
+    if (current()) setStatus(`Could not restore progress: ${error.message}`, "err");
+  }
+});
+
 function resetLedger(pages) {
   pageLedger = pages.map((page) => ({ page, state: "queued" }));
   paintLedger();
@@ -568,6 +673,7 @@ async function acceptFile(file) {
   const selection = { isPdf };
   input = selection;
   currentPdf = null;
+  documentRun = null;
   if (currentImage?.url) URL.revokeObjectURL(currentImage.url);
   currentImage = null;
   $("preview").removeAttribute("src");
@@ -625,12 +731,22 @@ function showPreview() {
 
 function refreshRunButton() {
   $("run").disabled = !(engineReady && (currentPdf || currentImage) && !busy);
+  $("continue-pdf").hidden = busy || !canContinue();
+  $("continue-pdf").disabled = !engineReady;
+  $("save-progress").hidden = $("continue-pdf").hidden;
+  $("restore-pdf").disabled = busy;
 }
 
 // ── recognition ─────────────────────────────────────────────────────────────
-$("run").addEventListener("click", async () => {
-  if (busy) return;
+$("run").addEventListener("click", () => startRecognition(false));
+$("continue-pdf").addEventListener("click", () => startRecognition(true));
+$("pdf-range").addEventListener("input", refreshRunButton);
+$("question").addEventListener("input", refreshRunButton);
+
+async function startRecognition(resume) {
+  if (busy || !engineReady || (resume && !canContinue())) return;
   busy = true;
+  ++restoreVersion;
   ++previewRequest;
   $("model-select").disabled = true;
   cancelled = false;
@@ -643,7 +759,7 @@ $("run").addEventListener("click", async () => {
   paintRecognizeProgress("Starting…");
   try {
     if (currentPdf) {
-      await runDocument();
+      await runDocument(resume);
     } else {
       await runSinglePage();
     }
@@ -658,7 +774,7 @@ $("run").addEventListener("click", async () => {
     $("cancel").hidden = true;
     refreshRunButton();
   }
-});
+}
 
 function recognize(bytes, question) {
   return call("recognize", { bytes, question, cancelBuffer: cancelWord?.buffer }, [bytes]);
@@ -688,7 +804,7 @@ async function runSinglePage() {
 /// concurrently would not be faster and would multiply peak linear memory by the
 /// number of pages in flight — which on the lane that already peaks near the
 /// wasm32 ceiling is how you lose the tab.
-async function runDocument() {
+async function runDocument(resume) {
   let pages;
   try {
     pages = selectedPages();
@@ -701,20 +817,26 @@ async function runDocument() {
     setStatus("That page selection matched no pages.", "warn");
     return;
   }
-  clearResult();
-  resetLedger(pages);
+  const question = documentQuestion();
+  if (resume) {
+    pageLedger = pageLedger.map(row => row.state === "done" ? row : { page: row.page, state: "queued" });
+    paintLedger();
+  } else {
+    clearResult();
+    resetLedger(pages);
+    documentRun = { pdf: currentPdf, model: modelId, question, lastPageResult: null, elapsed: 0 };
+  }
   documentTotal = pages.length;
-  documentDone = 0;
-
+  documentDone = pageLedger.filter(row => row.state === "done").length;
+  pagesVisited = documentDone;
   const started = performance.now();
-  const question = modelId === "smolvlm2" ? $("question").value.trim() : "";
 
-  let lastPageResult = null;
   let failure = null;
   for (let i = 0; i < pages.length; i++) {
     if (cancelled) break;
     const page = pages[i];
     const row = pageLedger[i];
+    if (row.state === "done") continue;
     row.state = "running";
     documentIndex = i;
     paintLedger();
@@ -728,6 +850,7 @@ async function runDocument() {
       if (cancelled) break;
       row.state = "skipped";
       row.reason = err.message;
+      pagesVisited++;
       paintLedger();
       continue;
     }
@@ -759,7 +882,7 @@ async function runDocument() {
       row.chars = result.output.length;
       row.ms = performance.now() - pageStarted;
       documentDone++;
-      lastPageResult = result;
+      documentRun.lastPageResult = result;
     } catch (err) {
       if (cancelled) break;
       // A document-level failure ends the run; a page-level one skips the page.
@@ -772,27 +895,18 @@ async function runDocument() {
       row.state = "skipped";
       row.reason = err.message;
     }
+    pagesVisited++;
     paintLedger();
   }
 
   documentIndex = null;
-  const seconds = (performance.now() - started) / 1000;
+  documentRun.elapsed += performance.now() - started;
+  const seconds = documentRun.elapsed / 1000;
   const skipped = pageLedger.filter((r) => r.state === "skipped").length;
   const interrupted = pageLedger.find((row) => row.state === "running");
   if (cancelled && interrupted) interrupted.state = "cancelled";
   paintLedger();
-  if (lastPageResult) {
-    const music = isMusic(lastPageResult.model_id) || Boolean(lastPageResult.music);
-    const bundled = music && pages.length > 1;
-    // A single score must start with its XML, not a text page separator.
-    lastResult = {
-      ...lastPageResult,
-      inputName: currentPdf.name,
-      bundled,
-      output: music && !bundled ? lastPageResult.output : ledgerDocument(music),
-    };
-    renderResult(lastResult, seconds * 1000);
-  }
+  presentDocument();
   if (failure) {
     setStatus(
       `Page ${failure.page} failed after ${documentDone} of ${pages.length} pages: ${failure.reason}`,
@@ -808,6 +922,18 @@ async function runDocument() {
     skipped || cancelled ? "warn" : "ok",
   );
 }
+function presentDocument() {
+  const { lastPageResult, elapsed } = documentRun;
+  if (!lastPageResult) return;
+  const music = isMusic(lastPageResult.model_id) || Boolean(lastPageResult.music);
+  const bundled = music && pageLedger.length > 1;
+  lastResult = {
+    ...lastPageResult, inputName: currentPdf.name, bundled,
+    output: music && !bundled ? lastPageResult.output : ledgerDocument(music),
+  };
+  renderResult(lastResult, elapsed);
+}
+
 $("cancel").addEventListener("click", () => {
   if (!busy || cancelled) return;
   cancelled = true;

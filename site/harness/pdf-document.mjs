@@ -9,6 +9,9 @@
 //
 // Usage: node site/harness/pdf-document.mjs [--headed] [path/to.pdf]
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { MODELS } from "../model-manifest.js";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const { createRequire } = await import("node:module");
@@ -37,7 +40,7 @@ const check = (name, ok, detail = "") => {
   if (!ok) failures++;
 };
 
-const browser = await chromium.launch({ headless: !headed });
+const browser = await chromium.launch({ headless: !headed, executablePath: process.env.FOCR_CHROMIUM });
 try {
   const page = await browser.newPage();
   const errors = [];
@@ -131,6 +134,30 @@ try {
       ranges.outOfRange,
     );
   }
+
+  // Import independently identified page results into the real page and worker.
+  const digest = createHash("sha256").update(await readFile(pdfPath)).digest("hex");
+  const model = await page.locator("#model-select").inputValue();
+  const progress = {
+    format: "franken_ocr.browser-pdf-progress.v1", pdf: digest, model,
+    weights: MODELS[model].weights.sha256, decodeGuard: MODELS[model].decodeGuard ?? 0,
+    question: "", selected: [1, 2], elapsed: 20,
+    completed: [{ page: 1, output: "Saved first page", ms: 10 }],
+  };
+  const importProgress = (value) => page.setInputFiles("#progress-file", {
+    name: "saved.focr-progress.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(value)),
+  });
+  await importProgress(progress);
+  await page.waitForFunction(() => /Restored 1 of 2/.test(document.getElementById("status").textContent));
+  check("saved text restored using the open PDF's byte identity", (await page.locator("#output").textContent()).includes("Saved first page"));
+  const download = page.waitForEvent("download");
+  await page.locator("#save-progress").click();
+  const downloaded = JSON.parse(await readFile(await (await download).path(), "utf8"));
+  check("export preserves PDF identity and completed pages", downloaded.pdf === digest &&
+    JSON.stringify(downloaded.completed) === JSON.stringify(progress.completed));
+  await importProgress({ ...progress, pdf: "0".repeat(64) });
+  await page.waitForFunction(() => /different PDF/.test(document.getElementById("status").textContent));
+  check("wrong PDF identity preserves the previous transcript", (await page.locator("#output").textContent()).includes("Saved first page"));
 
   check("no console errors", errors.length === 0, errors.join(" | "));
 } finally {

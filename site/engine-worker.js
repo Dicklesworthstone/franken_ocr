@@ -335,6 +335,11 @@ async function dispatch(data) {
       pdfBytes = candidate;
       return { info };
     }
+    case "pdf-identity": {
+      if (!pdfBytes) throw new Error("no PDF is open");
+      const { Sha256 } = await import("./sha256.js");
+      return { sha256: new Sha256().update(pdfBytes).hex() };
+    }
     case "pdf-close": {
       pdfBytes = null;
       return {};

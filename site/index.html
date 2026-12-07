@@ -164,10 +164,13 @@
               <span class="kv">Pages
                 <input id="pdf-range" type="text" placeholder="all"
                   style="width:7rem" aria-label="Pages to recognize, e.g. 3,5-9"></span>
+              <button id="restore-pdf" class="btn" title="Restore completed pages from a saved progress file">Open progress file</button>
+              <input id="progress-file" type="file" accept=".json,application/json" hidden>
               <span class="kv">Recognize reads the whole document. Leave Pages empty
                 for every page, or give a range like 3,5-9. Pages using
                 JPEG&nbsp;2000 or JBIG2 are skipped with a named reason rather
-                than returning a wrong result.</span>
+                than returning a wrong result. Save progress downloads the completed text so you can
+                reopen the PDF and continue on a later visit.</span>
             </div>
             <div id="question-wrap" hidden>
               <label class="label" for="question">Ask about the photo</label>
@@ -179,6 +182,8 @@
             </div>
             <div class="row">
               <button id="run" class="btn primary" disabled>Recognize</button>
+              <button id="save-progress" class="btn" title="Download completed text and page numbers to resume on a later visit" hidden>Save progress</button>
+              <button id="continue-pdf" class="btn" hidden>Retry unfinished pages</button>
               <button id="cancel" class="btn danger" hidden>Cancel</button>
               <button id="sample" class="btn subtle">Use a sample scan</button>
             </div>

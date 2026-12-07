@@ -1,6 +1,7 @@
 // Exercise the playground's document flow with controlled worker replies, without model weights.
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { createHash } from "node:crypto";
 
 async function verifyPdfWorkflow(source) {
   // The real app's picker, Run, Cancel and download handlers drive each case.
@@ -45,6 +46,7 @@ async function verifyPdfWorkflow(source) {
       constructor(parts, { type }) { this.parts = parts; this.type = type; }
       async arrayBuffer() { return this.parts[0].buffer; }
     }
+    let sourceDigest;
     class Worker {
       postMessage({ id, type, page, bytes, cancelBuffer }) {
         requests.push(type);
@@ -53,7 +55,11 @@ async function verifyPdfWorkflow(source) {
             let payload = {};
             if (type === "init") payload = { info: {}, sharedCancel };
             if (type === "load") payload.model_id = model;
-            if (type === "pdf-open") payload.info = { pages };
+            if (type === "pdf-open") {
+              sourceDigest = createHash("sha256").update(new Uint8Array(bytes)).digest("hex");
+              payload.info = { pages };
+            }
+            if (type === "pdf-identity") payload.sha256 = sourceDigest;
             if (type === "pdf-render-page") {
               render?.(page);
               payload.png = Uint8Array.of(page);
@@ -84,7 +90,7 @@ async function verifyPdfWorkflow(source) {
         revokeObjectURL(id) { urls.delete(id); },
       },
       performance: { now: () => ++seq },
-      MODELS: { [model]: { label: model } }, totalBytes: () => 0,
+      MODELS: { [model]: { label: model, weights: { sha256: "a".repeat(64) } } }, totalBytes: () => 0,
       setTimeout: () => 1, clearTimeout() {},
     };
     const code = source.replace(/^import .*model-manifest.*$/m, "").replace(/\bboot\(\);\s*$/, "return boot();");
@@ -160,6 +166,59 @@ async function verifyPdfWorkflow(source) {
   await cancel.run();
   check(String(cancel.reads) === "1,2" && /Cancelled after 1 of 3/.test(cancel.el("status").textContent), "cancellation changed page accounting");
   check(cancel.save().blob.parts[0] === "<!-- page 1 -->\n\nfirst", "cancellation lost the completed page");
+
+  // Retry only unfinished pages, even across a tab restart. Checkpoints
+  // belong to the PDF bytes and model, and survive a change of filename.
+  await cancel.el("save-progress").click();
+  const file = cancel.downloads.at(-1);
+  check(file.name === "stop.focr-progress.json", "missing downloadable checkpoint");
+  const progress = JSON.parse(file.blob.parts[0]);
+  check(progress.selected.join() === "1,2,3" && progress.completed.length === 1, "wrong checkpoint boundary");
+  const restore = async (app, contents) => {
+    const picker = app.el("progress-file");
+    picker.files = [{ text: async () => JSON.stringify(contents) }];
+    await picker.listeners.change({ target: picker });
+  };
+  const reopened = await playground({ pages: 3 });
+  await reopened.select("renamed.pdf");
+  await restore(reopened, progress);
+  check(!reopened.el("continue-pdf").hidden && /Restored 1 of 3/.test(reopened.el("status").textContent),
+    "a new tab could not resume saved work");
+  const before = reopened.save().blob.parts[0];
+  for (const bad of [
+    { ...progress, completed: [...progress.completed, ...progress.completed] },
+    { ...progress, model: "another-model" },
+    { ...progress, selected: [3, 1] },
+    { ...progress, weights: "wrong digest" },
+  ]) {
+    await restore(reopened, bad);
+    check(/Could not restore/.test(reopened.el("status").textContent) && reopened.save().blob.parts[0] === before,
+      "invalid checkpoint damaged prior results");
+  }
+  reopened.el("pdf-range").value = "2-3";
+  reopened.el("pdf-range").listeners.input();
+  check(reopened.el("continue-pdf").hidden, "changed selection reused incompatible results");
+  reopened.el("pdf-range").value = "1-3";
+  reopened.el("pdf-range").listeners.input();
+  await reopened.el("continue-pdf").click();
+  check(String(reopened.reads) === "2,3" && reopened.el("continue-pdf").hidden, "restored completed page was read twice");
+  check(reopened.save().blob.parts[0] === "<!-- page 1 -->\n\nfirst\n\n<!-- page 2 -->\n\ntranscript 2\n\n<!-- page 3 -->\n\ntranscript 3",
+    "resumed export lost page order or text");
+  await reopened.select("stop.pdf", async () => Uint8Array.of(42).buffer);
+  await restore(reopened, progress);
+  check(/different PDF/.test(reopened.el("status").textContent) && reopened.el("continue-pdf").hidden,
+    "same filename allowed a checkpoint for different PDF bytes");
+
+  let failedOnce = false;
+  const retry = await playground({ pages: 3, recognize(page) {
+    if (page === 2 && !failedOnce) { failedOnce = true; throw new Error("page timeout"); }
+    return `read ${page}`;
+  } });
+  await retry.select("skips.pdf");
+  await retry.run();
+  await retry.el("continue-pdf").click();
+  check(String(retry.reads) === "1,2,3,2" && !retry.save().blob.parts[0].includes("skipped"),
+    "retry did not keep later successful pages and replace the skipped page");
 
   let fallbackStatus;
   let fallbackBuffer;
