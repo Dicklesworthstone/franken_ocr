@@ -40,6 +40,7 @@ use super::tensor::Mat;
 use crate::error::{FocrError, FocrResult};
 use crate::quant::recipe::is_truthy;
 use rayon::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Query heads (== KV heads; plain MHA, `num_key_value_groups = 1`). [SPEC-090]
@@ -174,7 +175,8 @@ fn checked_head_major_layout(seq: usize, label: &str) -> FocrResult<(usize, usiz
 ///  * the **ring** — `[NUM_HEADS][RING_WINDOW * HEAD_DIM]`, the sliding tail.
 ///
 /// Both are pre-allocated for the worst case at [`RingCache::new`] so the decode
-/// hot loop never reallocates. A K/V row for head `h` at row `r` lives at
+/// hot loop never reallocates. Forks share the frozen reference until either
+/// cache records a new prefill; each fork owns its mutable decode ring. A K/V row for head `h` at row `r` lives at
 /// `region[h][r * HEAD_DIM .. (r + 1) * HEAD_DIM]`.
 #[derive(Debug)]
 pub struct RingCache {
@@ -184,9 +186,9 @@ pub struct RingCache {
     /// Worst-case reference rows this cache can hold (e.g. `32768 - 128`).
     ref_capacity: usize,
     /// Reference K, one `Vec` per head (each `ref_capacity * HEAD_DIM`).
-    ref_k: Vec<Vec<f32>>,
+    ref_k: Arc<[Vec<f32>]>,
     /// Reference V, one `Vec` per head.
-    ref_v: Vec<Vec<f32>>,
+    ref_v: Arc<[Vec<f32>]>,
     /// Ring K, one `Vec` per head (each `RING_WINDOW * HEAD_DIM`).
     ring_k: Vec<Vec<f32>>,
     /// Ring V, one `Vec` per head.
@@ -246,13 +248,13 @@ impl Clone for RingCache {
 #[derive(Debug, Clone)]
 struct Int8Kv {
     /// Reference K int8, one `Vec` per head (each `ref_capacity * HEAD_DIM`).
-    ref_k: Vec<Vec<i8>>,
+    ref_k: Arc<[Vec<i8>]>,
     /// Reference K per-row scales, one `Vec` per head (each `ref_capacity`).
-    ref_k_scale: Vec<Vec<f32>>,
+    ref_k_scale: Arc<[Vec<f32>]>,
     /// Reference V int8, one `Vec` per head.
-    ref_v: Vec<Vec<i8>>,
+    ref_v: Arc<[Vec<i8>]>,
     /// Reference V per-row scales, one `Vec` per head.
-    ref_v_scale: Vec<Vec<f32>>,
+    ref_v_scale: Arc<[Vec<f32>]>,
     /// Ring K int8, one `Vec` per head (each `RING_WINDOW * HEAD_DIM`).
     ring_k: Vec<Vec<i8>>,
     /// Ring K per-row scales, one `Vec` per head (each `RING_WINDOW`).
@@ -504,25 +506,31 @@ impl RingCache {
                 "rswa: checkpoint lineage epoch exhausted during record_prefill"
             ))
         })?;
+        let ref_k = Arc::make_mut(&mut self.ref_k);
+        let ref_v = Arc::make_mut(&mut self.ref_v);
         for h in 0..NUM_HEADS {
             let src = &k[h * stride..(h + 1) * stride];
-            self.ref_k[h][..stride].copy_from_slice(src);
+            ref_k[h][..stride].copy_from_slice(src);
             let src = &v[h * stride..(h + 1) * stride];
-            self.ref_v[h][..stride].copy_from_slice(src);
+            ref_v[h][..stride].copy_from_slice(src);
         }
         // Mirror the whole reference block into int8 once (amortized over the
         // entire decode) when the int8-KV lever is active.
         if let Some(i8kv) = self.int8.as_mut() {
+            let qk = Arc::make_mut(&mut i8kv.ref_k);
+            let qv = Arc::make_mut(&mut i8kv.ref_v);
+            let sk = Arc::make_mut(&mut i8kv.ref_k_scale);
+            let sv = Arc::make_mut(&mut i8kv.ref_v_scale);
             for h in 0..NUM_HEADS {
                 for r in 0..seq {
                     let off = r * HEAD_DIM;
-                    i8kv.ref_k_scale[h][r] = quantize_row_i8(
-                        &self.ref_k[h][off..off + HEAD_DIM],
-                        &mut i8kv.ref_k[h][off..off + HEAD_DIM],
+                    sk[h][r] = quantize_row_i8(
+                        &ref_k[h][off..off + HEAD_DIM],
+                        &mut qk[h][off..off + HEAD_DIM],
                     );
-                    i8kv.ref_v_scale[h][r] = quantize_row_i8(
-                        &self.ref_v[h][off..off + HEAD_DIM],
-                        &mut i8kv.ref_v[h][off..off + HEAD_DIM],
+                    sv[h][r] = quantize_row_i8(
+                        &ref_v[h][off..off + HEAD_DIM],
+                        &mut qv[h][off..off + HEAD_DIM],
                     );
                 }
             }
@@ -944,22 +952,22 @@ impl BatchedRingCache {
         self.streams[s][layer].rollback_to(cp)
     }
 
-    /// Total default-path (f32) KV working-set bytes across all streams/layers —
-    /// the auditable figure for the L3-residency budget. Sums the live K+V
-    /// reference + ring regions: `Σ_s Σ_layer 2 * NUM_HEADS * (ref_capacity_s +
-    /// RING_WINDOW) * HEAD_DIM * size_of::<f32>()`. The int8 mirror, when present,
-    /// is extra and intentionally not counted here (this is the f32 baseline).
+    /// Default-path (f32) KV storage across all streams and layers. Each
+    /// generated tail is private. A reference shared by forks is counted once.
+    /// The optional int8 mirrors are additional storage.
     #[must_use]
     pub fn kv_f32_bytes(&self) -> usize {
-        const F32: usize = core::mem::size_of::<f32>();
-        let mut bytes = 0usize;
-        for stream in &self.streams {
-            for cache in stream {
-                let rows = cache.ref_capacity() + RING_WINDOW;
-                bytes += 2 * NUM_HEADS * rows * HEAD_DIM * F32;
+        let mut references = std::collections::HashSet::new();
+        let mut rows = 0;
+        for cache in self.streams.iter().flatten() {
+            rows += 2 * RING_WINDOW;
+            for region in [&cache.ref_k, &cache.ref_v] {
+                if references.insert(region.as_ptr()) {
+                    rows += cache.ref_capacity();
+                }
             }
         }
-        bytes
+        rows * NUM_HEADS * HEAD_DIM * size_of::<f32>()
     }
 }
 
@@ -1635,6 +1643,48 @@ mod tests {
         // Row 3 of head 0 round-trips.
         assert_eq!(cache.ref_k_row(0, 3)[0], 3.0);
         assert_eq!(cache.ref_v_row(0, 3)[0], 6.0);
+    }
+
+    #[test]
+    fn forks_share_prefill_until_replaced_and_keep_independent_tails() {
+        for with_int8 in [false, true] {
+            let mut parent = RingCache::new_inner(8, with_int8);
+            let k = fill_head_major(5, |r, d| (r + d) as f32);
+            let v = fill_head_major(5, |r, d| (r * 2 + d) as f32);
+            parent.record_prefill(&k, &v, 5).unwrap();
+            let mut fork = parent.clone();
+            assert!(Arc::ptr_eq(&parent.ref_k, &fork.ref_k));
+            assert!(Arc::ptr_eq(&parent.ref_v, &fork.ref_v));
+            if let (Some(a), Some(b)) = (&parent.int8, &fork.int8) {
+                assert!(Arc::ptr_eq(&a.ref_k, &b.ref_k));
+                assert!(Arc::ptr_eq(&a.ref_v, &b.ref_v));
+                assert!(Arc::ptr_eq(&a.ref_k_scale, &b.ref_k_scale));
+                assert!(Arc::ptr_eq(&a.ref_v_scale, &b.ref_v_scale));
+            }
+            let step = one_token(|h, d| (h + d) as f32);
+            fork.write_decode_step(&step, &step).unwrap();
+            assert_eq!(parent.ring_len(), 0);
+            assert!(Arc::ptr_eq(&parent.ref_k, &fork.ref_k));
+            let original_context = decode_attention(&parent, &step).unwrap();
+            let mut batch = BatchedRingCache::from_streams(vec![vec![parent], vec![fork]]).unwrap();
+            let row_bytes = NUM_HEADS * HEAD_DIM * size_of::<f32>();
+            assert_eq!(batch.kv_f32_bytes(), (2 * 8 + 4 * RING_WINDOW) * row_bytes);
+            let replacement = fill_head_major(3, |_, _| -2.5);
+            batch
+                .layer_mut(1, 0)
+                .record_prefill(&replacement, &replacement, 3)
+                .unwrap();
+            assert_eq!(batch.kv_f32_bytes(), (4 * 8 + 4 * RING_WINDOW) * row_bytes);
+            assert_eq!(
+                decode_attention(batch.layer(0, 0), &step).unwrap(),
+                original_context
+            );
+            assert_eq!(batch.layer(0, 0).reference_k(0), &k[..5 * HEAD_DIM]);
+            assert_eq!(
+                batch.layer(1, 0).reference_v(0),
+                &replacement[..3 * HEAD_DIM]
+            );
+        }
     }
 
     #[test]
