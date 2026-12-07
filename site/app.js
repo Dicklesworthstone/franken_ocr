@@ -566,34 +566,89 @@ $("progress-file").addEventListener("change", async event => {
     if (saved.pdf !== await pdfIdentity(pdf)) throw new Error("this progress belongs to a different PDF");
     if (!current()) return;
 
-    const { selected, completed, elapsed } = saved;
-    if (!Number.isFinite(elapsed) || elapsed < 0 || !Array.isArray(selected) ||
-        !selected.length || selected.length > pdf.pages || selected.some((p, i) =>
-          !Number.isInteger(p) || p < 1 || p > pdf.pages || (i > 0 && p <= selected[i - 1]))) {
-      throw new Error("invalid saved page selection");
-    }
-    if (!Array.isArray(completed) || !completed.length || completed.length > selected.length) {
-      throw new Error("invalid completed pages");
-    }
-    const rows = new Map(selected.map(page => [page, { page, state: "queued" }]));
-    for (const item of completed) {
-      const row = rows.get(item?.page);
-      if (!row || row.state === "done" || typeof item.output !== "string" ||
-          !Number.isFinite(item.ms) || item.ms < 0) throw new Error("invalid completed page");
-      Object.assign(row, { state: "done", output: item.output, chars: item.output.length, ms: item.ms });
-    }
-    // Publish only after every record and the source identity are validated.
-    $("pdf-range").value = selected.length === pdf.pages ? "" : selected.join(",");
-    $("question").value = saved.question;
-    pageLedger = [...rows.values()];
-    documentRun = { pdf, model: modelId, question: saved.question, elapsed,
-      lastPageResult: { model_id: modelId, output: completed.at(-1).output } };
-    paintLedger();
-    presentDocument();
-    refreshRunButton();
-    setStatus(`Restored ${completed.length} of ${selected.length} pages from the progress file.`, "ok");
+    restorePageResults(pdf, saved);
+    setStatus(`Restored ${saved.completed.length} of ${saved.selected.length} pages from the progress file.`, "ok");
   } catch (error) {
     if (current()) setStatus(`Could not restore progress: ${error.message}`, "err");
+  }
+});
+
+function restorePageResults(pdf, saved) {
+  const { selected, completed, elapsed } = saved;
+  if (!Number.isFinite(elapsed) || elapsed < 0 || !Array.isArray(selected) ||
+      !selected.length || selected.length > pdf.pages || selected.some((p, i) =>
+        !Number.isInteger(p) || p < 1 || p > pdf.pages || (i > 0 && p <= selected[i - 1]))) {
+    throw new Error("invalid saved page selection");
+  }
+  if (!Array.isArray(completed) || !completed.length || completed.length > selected.length) {
+    throw new Error("invalid completed pages");
+  }
+  const rows = new Map(selected.map(page => [page, { page, state: "queued" }]));
+  for (const item of completed) {
+    const row = rows.get(item?.page);
+    if (!row || row.state === "done" || typeof item.output !== "string" ||
+        !Number.isFinite(item.ms) || item.ms < 0) throw new Error("invalid completed page");
+    Object.assign(row, { state: "done", output: item.output, chars: item.output.length, ms: item.ms });
+  }
+  // Publish only after every record and the source identity are validated.
+  $("pdf-range").value = selected.length === pdf.pages ? "" : selected.join(",");
+  $("question").value = saved.question;
+  pageLedger = [...rows.values()];
+  documentRun = { pdf, model: modelId, question: saved.question, elapsed,
+    lastPageResult: { model_id: modelId, output: completed.at(-1).output } };
+  paintLedger();
+  presentDocument();
+  refreshRunButton();
+}
+
+async function pageScope(pdf) {
+  const modelKey = modelId, weights = model.weights.sha256, guard = model.decodeGuard ?? 0;
+  const question = documentQuestion();
+  const variant = JSON.stringify(["@SITEV@".split("-")[0], ...(model.sidecars ?? []).map(s => s.sha256)]);
+  return { pdf: await pdfIdentity(pdf), model: modelKey, weights, variant, guard, question };
+}
+
+function pageStorage() {
+  return import("./page-storage.js?v=@SITEV@");
+}
+
+function storageNote(message) {
+  $("page-storage-note").textContent = message;
+}
+
+$("recover-local").addEventListener("click", async () => {
+  if (busy || !currentPdf) return;
+  const pdf = currentPdf;
+  const version = ++restoreVersion;
+  try {
+    const selected = selectedPages();
+    const scope = await pageScope(pdf);
+    const completed = await (await pageStorage()).readPages(scope, selected);
+    if (version !== restoreVersion || pdf !== currentPdf || busy ||
+        scope.question !== documentQuestion() || selected.join() !== selectedPages().join()) return;
+    if (!completed.length) {
+      storageNote("No saved pages for this PDF, model, question and selection.");
+      return;
+    }
+    restorePageResults(pdf, { selected, completed, question: scope.question,
+      elapsed: completed.reduce((sum, row) => sum + row.ms, 0) });
+    storageNote(`Restored ${completed.length} of ${selected.length} pages saved on this device.`);
+  } catch (error) {
+    if (version === restoreVersion && pdf === currentPdf) storageNote(`Could not restore local pages: ${error.message}`);
+  }
+});
+
+$("forget-local").addEventListener("click", async () => {
+  if (busy || !currentPdf) return;
+  const pdf = currentPdf;
+  ++restoreVersion;
+  try {
+    const hash = await pdfIdentity(pdf);
+    if (pdf !== currentPdf || busy) return;
+    await (await pageStorage()).forgetPages(hash);
+    if (pdf === currentPdf) storageNote("Removed this PDF’s saved pages from this device.");
+  } catch (error) {
+    if (pdf === currentPdf) storageNote(`Could not remove saved pages: ${error.message}`);
   }
 });
 
@@ -674,6 +729,7 @@ async function acceptFile(file) {
   input = selection;
   currentPdf = null;
   documentRun = null;
+  storageNote("");
   if (currentImage?.url) URL.revokeObjectURL(currentImage.url);
   currentImage = null;
   $("preview").removeAttribute("src");
@@ -735,6 +791,8 @@ function refreshRunButton() {
   $("continue-pdf").disabled = !engineReady;
   $("save-progress").hidden = $("continue-pdf").hidden;
   $("restore-pdf").disabled = busy;
+  $("local-page-controls").hidden = !currentPdf || typeof indexedDB === "undefined";
+  for (const id of ["keep-local", "recover-local", "forget-local"]) $(id).disabled = busy;
 }
 
 // ── recognition ─────────────────────────────────────────────────────────────
@@ -830,6 +888,20 @@ async function runDocument(resume) {
   documentDone = pageLedger.filter(row => row.state === "done").length;
   pagesVisited = documentDone;
   const started = performance.now();
+  let storePage;
+  if ($("keep-local").checked) {
+    try {
+      const scope = await pageScope(currentPdf);
+      const storage = await pageStorage();
+      storePage = row => storage.savePage(scope, row);
+      // A manual progress file can seed local recovery before OCR continues.
+      if (resume) for (const row of pageLedger) if (row.state === "done") await storePage(row);
+      storageNote("Saving each completed page on this device.");
+    } catch (error) {
+      storePage = null;
+      storageNote(`Local recovery unavailable: ${error.message}. OCR will continue.`);
+    }
+  }
 
   let failure = null;
   for (let i = 0; i < pages.length; i++) {
@@ -883,6 +955,13 @@ async function runDocument(resume) {
       row.ms = performance.now() - pageStarted;
       documentDone++;
       documentRun.lastPageResult = result;
+      if (storePage) {
+        try { await storePage(row); }
+        catch (error) {
+          storePage = null;
+          storageNote(`Local saving stopped: ${error.message}. Completed pages remain available in this tab.`);
+        }
+      }
     } catch (err) {
       if (cancelled) break;
       // A document-level failure ends the run; a page-level one skips the page.

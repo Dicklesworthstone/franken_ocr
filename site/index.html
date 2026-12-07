@@ -172,6 +172,12 @@
                 than returning a wrong result. Save progress downloads the completed text so you can
                 reopen the PDF and continue on a later visit.</span>
             </div>
+            <div id="local-page-controls" class="row" hidden>
+              <label class="kv"><input id="keep-local" type="checkbox"> Keep completed OCR pages on this device</label>
+              <button id="recover-local" class="btn">Restore local pages</button>
+              <button id="forget-local" class="btn" title="Remove all locally saved OCR pages for this PDF">Forget this PDF</button>
+              <span id="page-storage-note" class="kv" role="status"></span>
+            </div>
             <div id="question-wrap" hidden>
               <label class="label" for="question">Ask about the photo</label>
               <input id="question" class="text-input" type="text" maxlength="200"

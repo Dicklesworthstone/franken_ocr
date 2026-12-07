@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 async function verifyPdfWorkflow(source) {
   // The real app's picker, Run, Cancel and download handlers drive each case.
   // The worker returns page-number bytes so recognition can only see a rendered page.
-  async function playground({ pages, model = "unlimited-ocr", render, recognize, sharedCancel = false, isolated = true }) {
+  async function playground({ pageStore, pages, model = "unlimited-ocr", render, recognize, sharedCancel = false, isolated = true }) {
     const elements = new Map();
     const downloads = [];
     const reads = [];
@@ -81,6 +81,7 @@ async function verifyPdfWorkflow(source) {
       document, window: { crossOriginIsolated: isolated },
       SharedArrayBuffer: isolated ? SharedArrayBuffer : undefined, Atomics,
       localStorage: { getItem() {} }, Worker, Blob: TestBlob,
+      indexedDB: pageStore ? {} : undefined, testPageStore: pageStore,
       URL: {
         createObjectURL(blob) {
           const id = `blob:${++seq}`;
@@ -93,7 +94,7 @@ async function verifyPdfWorkflow(source) {
       MODELS: { [model]: { label: model, weights: { sha256: "a".repeat(64) } } }, totalBytes: () => 0,
       setTimeout: () => 1, clearTimeout() {},
     };
-    const code = source.replace(/^import .*model-manifest.*$/m, "").replace(/\bboot\(\);\s*$/, "return boot();");
+    const code = source.replace('import("./page-storage.js?v=@SITEV@")', "Promise.resolve(testPageStore)").replace(/^import .*model-manifest.*$/m, "").replace(/\bboot\(\);\s*$/, "return boot();");
     el("model-select").value = model;
     await new Function(...Object.keys(dependencies), code)(...Object.values(dependencies));
     await el("consent-yes").click();
@@ -111,6 +112,41 @@ async function verifyPdfWorkflow(source) {
   function check(ok, reason) {
     if (!ok) throw new Error(reason);
   }
+  // Simulate losing the whole tab after page 1 was saved. Only the page store is shared.
+  const records = new Map();
+  const key = (scope, page) => JSON.stringify([scope.pdf, scope.model, scope.weights, scope.variant, scope.guard, scope.question, page]);
+  const pageStore = {
+    async savePage(scope, { page, output, ms }) { records.set(key(scope, page), { page, output, ms }); },
+    async readPages(scope, pages) { return pages.map(n => records.get(key(scope, n))).filter(Boolean); },
+    async forgetPages(pdf) { for (const k of records.keys()) if (JSON.parse(k)[0] === pdf) records.delete(k); },
+  };
+  const lost = await playground({ pageStore, pages: 3, recognize(page, el) {
+    if (page === 2) { el("cancel").click(); throw new Error("cancelled"); }
+    return "retained " + page;
+  } });
+  await lost.select("original.pdf");
+  lost.el("keep-local").checked = true;
+  await lost.run();
+  check(records.size === 1, "finished page was not saved independently of the run");
+  const afterCrash = await playground({ pageStore, pages: 3 });
+  await afterCrash.select("renamed.pdf");
+  await afterCrash.el("recover-local").click();
+  check(afterCrash.el("page-storage-note").textContent.includes("Restored 1 of 3"), "could not recover a finished page after closing the tab");
+  await afterCrash.el("continue-pdf").click();
+  check(String(afterCrash.reads) === "2,3" && afterCrash.save().blob.parts[0].includes("retained 1"), "local recovery reran or lost a completed page");
+  await afterCrash.select("original.pdf", async () => Uint8Array.of(99).buffer);
+  await afterCrash.el("recover-local").click();
+  check(afterCrash.el("page-storage-note").textContent.includes("No saved pages"), "restored same-name PDF with different bytes");
+  await afterCrash.el("forget-local").click();
+  check(records.size === 1, "forget deleted another PDF's pages");
+  await afterCrash.select("original.pdf");
+  await afterCrash.el("forget-local").click();
+  check(!records.size, "forget left saved pages behind");
+  const full = await playground({ pages: 2, pageStore: { async savePage() { throw new Error("quota exceeded"); } } });
+  await full.select("quota.pdf"); full.el("keep-local").checked = true; await full.run();
+  check(full.el("page-storage-note").textContent.includes("quota exceeded") && full.save().blob.parts[0].includes("transcript 2"),
+    "local quota failure stopped recognition");
+
   const mixed = await playground({
     pages: 3,
     render(page) { if (page === 1) throw new Error("unsupported JPXDecode"); },

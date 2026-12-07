@@ -159,6 +159,28 @@ try {
   await page.waitForFunction(() => /different PDF/.test(document.getElementById("status").textContent));
   check("wrong PDF identity preserves the previous transcript", (await page.locator("#output").textContent()).includes("Saved first page"));
 
+  // Seed one completed page with the real IndexedDB writer. A reload drops
+  // all JS state; reopening the PDF must still recover the saved transcript.
+  const scope = { pdf: digest, model, weights: MODELS[model].weights.sha256,
+    variant: JSON.stringify(["dev", ...(MODELS[model].sidecars ?? []).map(s => s.sha256)]),
+    guard: MODELS[model].decodeGuard ?? 0, question: "" };
+  await page.evaluate(async scope => {
+    const { savePage } = await import("/page-storage.js?v=dev");
+    await savePage(scope, { page: 2, output: "Recovered across reload", ms: 12 });
+  }, scope);
+  await page.reload();
+  await page.waitForFunction(() => document.getElementById("route")?.textContent?.trim().length > 0);
+  await page.setInputFiles("#file-input", pdfPath);
+  await page.locator("#recover-local").waitFor({ state: "visible" });
+  await page.locator("#recover-local").click();
+  await page.waitForFunction(() => /Restored 1 of/.test(document.getElementById("page-storage-note").textContent));
+  check("IndexedDB recovers page text after reload", (await page.locator("#output").textContent()).includes("Recovered across reload"));
+  await page.locator("#forget-local").click();
+  await page.waitForFunction(() => /Removed/.test(document.getElementById("page-storage-note").textContent));
+  await page.locator("#recover-local").click();
+  await page.waitForFunction(() => /No saved pages/.test(document.getElementById("page-storage-note").textContent));
+  check("local page deletion keeps the on-screen transcript", (await page.locator("#output").textContent()).includes("Recovered across reload"));
+
   check("no console errors", errors.length === 0, errors.join(" | "));
 } finally {
   await browser.close();
