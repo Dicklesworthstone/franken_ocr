@@ -124,14 +124,11 @@ pub(super) fn decode(
     if opacity.is_empty() {
         return Ok(raster);
     }
-    let mut rgb = raster.into_rgb8();
-    for (pixel, opacity) in rgb.pixels_mut().zip(opacity) {
-        let a = u16::from(opacity);
-        for c in &mut pixel.0 {
-            *c = ((u16::from(*c) * a + 255 * (255 - a) + 127) / 255) as u8;
-        }
+    let mut rgba = raster.into_rgba8();
+    for (pixel, alpha) in rgba.pixels_mut().zip(opacity) {
+        pixel[3] = alpha;
     }
-    Ok(DynamicImage::ImageRgb8(rgb))
+    Ok(DynamicImage::ImageRgba8(rgba))
 }
 
 // Inspect SIZ before the decoder allocates tile and component storage. Declared
@@ -286,6 +283,25 @@ mod tests {
             error.contains("PDF page 4") && error.contains("dimensions disagree"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn embedded_opacity_composites_over_the_painted_page() {
+        let bytes = include_bytes!("../tests/fixtures/scan_jpx.pdf");
+        let mut doc = Document::load_mem(bytes).unwrap();
+        let page = doc.get_pages()[&7];
+        let paint = b"1 1 0 rg 0 0 4 2 re f q 4 0 0 2 0 0 cm /I Do Q";
+        let contents = doc.add_object(lopdf::Stream::new(Dictionary::new(), paint.to_vec()));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Contents", contents);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let pages = super::super::PdfPages::from_bytes(&bytes).unwrap();
+        let raster = pages.render(6).unwrap().into_rgb8();
+        assert_eq!(raster.get_pixel(0, 0).0, [255, 255, 0]);
+        assert_eq!(raster.get_pixel(1, 0).0, [0, 255, 0]);
+        assert_eq!(raster.get_pixel(2, 0).0, [127, 127, 128]);
     }
 
     #[test]

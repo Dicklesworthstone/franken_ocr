@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 #[path = "pdf_forms.rs"]
 mod forms;
+#[path = "pdf_image_paint.rs"]
+mod image_paint;
 
 use image::{DynamicImage, GrayImage, RgbImage};
 use lopdf::content::{Content, Operation};
@@ -1284,10 +1286,11 @@ pub(crate) fn render_mtdt_vector_page(
         .unwrap_or(&content.operations);
     // Keep monochrome documents at one byte per supersample. Neutral CMYK
     // inks (C=M=Y) and neutral RGB also render identically in one channel.
-    let color = operations.iter().any(|op| {
-        matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K")
-            && device_color(&op.operator, &op.operands).is_ok_and(|[r, g, b]| r != g || g != b)
-    });
+    let color = !expanded.images.is_empty()
+        || operations.iter().any(|op| {
+            matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K")
+                && device_color(&op.operator, &op.operands).is_ok_and(|[r, g, b]| r != g || g != b)
+        });
     let mut raster = SupersampledRaster::new(bounds, color)?;
     let mut graphics = GraphicsState::default();
     let mut stack = Vec::<(GraphicsState, PersistentTextState)>::new();
@@ -1298,6 +1301,7 @@ pub(crate) fn render_mtdt_vector_page(
     let mut marked_content_depth = 0usize;
     let mut fonts = BTreeMap::<Vec<u8>, EmbeddedFont>::new();
     let mut budget = RenderBudget::default();
+    let mut image_budget = image_paint::ImageBudget::default();
 
     for (operation_index, operation) in operations.iter().enumerate() {
         if pending_clip.is_some()
@@ -1595,6 +1599,16 @@ pub(crate) fn render_mtdt_vector_page(
                         }
                         _ => unreachable!("outer match restricts text-show operators"),
                     }
+                }
+                "Do" => {
+                    let [Object::Integer(index)] = operation.operands.as_slice() else {
+                        return Err("unresolved image XObject".to_owned());
+                    };
+                    let source = expanded
+                        .images
+                        .get(*index as usize)
+                        .ok_or("invalid image binding")?;
+                    image_budget.paint(&mut raster, graphics.ctm, doc, *source)
                 }
                 "gs" => match operation.operands.as_slice() {
                     [Object::Name(name)] if expanded.states.contains_key(name) => {

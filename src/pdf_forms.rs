@@ -8,6 +8,7 @@ use lopdf::content::Operation;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use super::super::digital::{ContentBudget, MAX_FORMS_DEEP};
+use super::super::scan::PaintImage;
 
 const MAX_FORM_INVOCATIONS: usize = 4096;
 const MAX_RESOURCE_BINDINGS: usize = 1024;
@@ -17,6 +18,7 @@ pub(super) struct Expanded<'a> {
     pub operations: Option<Vec<Operation>>,
     pub fonts: BTreeMap<Vec<u8>, &'a Dictionary>,
     pub states: BTreeMap<Vec<u8>, &'a Dictionary>,
+    pub images: Vec<PaintImage<'a>>,
 }
 
 pub(super) fn expand<'a>(
@@ -71,7 +73,7 @@ impl<'a> Expander<'a> {
                     let [Object::Name(name)] = op.operands.as_slice() else {
                         anyhow::bail!("Do expects one XObject name");
                     };
-                    self.form(name, resources)
+                    self.xobject(name, resources)
                         .with_context(|| format!("XObject /{}", String::from_utf8_lossy(name)))?;
                     continue;
                 }
@@ -134,7 +136,35 @@ impl<'a> Expander<'a> {
         Ok(())
     }
 
-    fn form(&mut self, name: &[u8], resources: Option<&'a Dictionary>) -> Result<()> {
+    fn xobject(&mut self, name: &[u8], resources: Option<&'a Dictionary>) -> Result<()> {
+        let objects = resources
+            .context("missing XObject resources")?
+            .get_deref(b"XObject", self.doc)?
+            .as_dict()?;
+        let (id, object) = self.doc.dereference(objects.get(name)?)?;
+        let id = id.context("expected an indirect XObject")?;
+        let stream = object.as_stream()?;
+        let dict = &stream.dict;
+        if dict.get_deref(b"Subtype", self.doc)?.as_name()? == b"Image" {
+            let index = self.bindings.images.len();
+            ensure!(
+                index < MAX_FORM_INVOCATIONS,
+                "image invocation limit exceeded"
+            );
+            self.bindings.images.push(PaintImage {
+                id,
+                stream,
+                resources,
+            });
+            self.ops
+                .push(Operation::new("Do", vec![Object::Integer(index as i64)]));
+            return Ok(());
+        }
+        ensure!(
+            dict.get_deref(b"Subtype", self.doc)?.as_name()? == b"Form",
+            "unsupported XObject subtype"
+        );
+        ensure!(!self.stack.contains(&id), "recursive Form XObject");
         self.invocations += 1;
         ensure!(
             self.invocations <= MAX_FORM_INVOCATIONS,
@@ -143,19 +173,6 @@ impl<'a> Expander<'a> {
         ensure!(
             self.stack.len() < MAX_FORMS_DEEP,
             "Form nesting limit exceeded"
-        );
-        let objects = resources
-            .context("missing XObject resources")?
-            .get_deref(b"XObject", self.doc)?
-            .as_dict()?;
-        let (id, object) = self.doc.dereference(objects.get(name)?)?;
-        let id = id.context("expected an indirect XObject")?;
-        ensure!(!self.stack.contains(&id), "recursive Form XObject");
-        let stream = object.as_stream()?;
-        let dict = &stream.dict;
-        ensure!(
-            dict.get_deref(b"Subtype", self.doc)?.as_name()? == b"Form",
-            "expected a vector Form XObject"
         );
         if dict.has(b"FormType") {
             ensure!(

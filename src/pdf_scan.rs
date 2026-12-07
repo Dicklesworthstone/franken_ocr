@@ -49,23 +49,18 @@ pub(super) fn render(
         budget: ContentBudget::default(),
         forms: Vec::new(),
         best: None,
+        visible_images: 0,
+        needs_page_paint: false,
         tiles: Some(Vec::new()),
     };
+    let mut program = None;
     if let Ok(contents) = page.get(b"Contents") {
         let resources = super::inherited(doc, page_id, b"Resources")
             .map(|r| doc.dereference(r)?.1.as_dict())
             .transpose()?;
         let bytes = finder.budget.page(doc, contents)?;
         let content = finder.walk(&bytes, resources, Matrix::IDENTITY)?;
-        if allow_vector && finder.best.is_none()
-            && content.operations.iter().any(|op| !matches!(op.operator.as_str(), "q" | "Q" | "BT" | "ET"))
-        {
-            let bounds = visible_box(doc, page_id).context("invalid visible vector page bounds")?;
-            super::vector::check_page(doc, page)?;
-            let image = super::vector::render_mtdt_vector_page(doc, page_id, &content, bounds)
-                .map_err(anyhow::Error::msg)?;
-            return Ok(Some(super::apply_rotation(image, super::page_rotation(doc, page_id))));
-        }
+        program = Some(content);
     } else {
         // Preserve the resource-only single-scan input accepted by older
         // callers. Never guess among resources or borrow an inherited scan.
@@ -91,13 +86,104 @@ pub(super) fn render(
     }
     let rotation = super::page_rotation(doc, page_id);
     if let Some(candidates) = finder.tiles
+        && (!allow_vector || !finder.needs_page_paint)
         && candidates.len() > 1
         && let Some(bounds) = viewport
         && let Some(layout) = TileLayout::new(&candidates, bounds)
     {
         return Ok(Some(super::apply_rotation(layout.render(doc)?, rotation)));
     }
+    if allow_vector && let Some(content) = program {
+        let drawable = content
+            .operations
+            .iter()
+            .any(|op| !matches!(op.operator.as_str(), "q" | "Q" | "BT" | "ET"));
+        if drawable
+            && (finder.best.is_none() || finder.visible_images > 1 || finder.needs_page_paint)
+        {
+            let bounds = viewport.context("invalid visible vector page bounds")?;
+            super::vector::check_page(doc, page)?;
+            let image = super::vector::render_mtdt_vector_page(doc, page_id, &content, bounds)
+                .map_err(anyhow::Error::msg)?;
+            return Ok(Some(super::apply_rotation(image, rotation)));
+        }
+    }
     finder.best.map(|best| best.visible_image(doc, viewport, rotation)).transpose()
+}
+
+/// An image and the resource dictionary in effect at its Do instruction.
+#[derive(Clone, Copy)]
+pub(super) struct PaintImage<'a> {
+    pub id: ObjectId,
+    pub stream: &'a Stream,
+    pub resources: Option<&'a Dictionary>,
+}
+
+impl<'a> PaintImage<'a> {
+    pub(super) fn decode(
+        self,
+        doc: &'a Document,
+        pixels_left: &mut u64,
+    ) -> Result<(image::RgbaImage, bool)> {
+        let dict = &self.stream.dict;
+        ensure!(
+            !dict.has(b"OC") && !dict.has(b"Alternates") && !dict.has(b"OPI"),
+            "unsupported conditional or alternate image"
+        );
+        let boolean = |key: &[u8]| -> Result<bool> {
+            Ok(dict
+                .get(key)
+                .ok()
+                .map(|v| doc.dereference(v)?.1.as_bool())
+                .transpose()?
+                .unwrap_or(false))
+        };
+        ensure!(
+            !boolean(b"ImageMask")?,
+            "stencil ImageMask painting is unsupported"
+        );
+        let has_soft_mask = dict.has(b"SMask") && !dict.get_deref(b"SMask", doc)?.is_null();
+        ensure!(
+            !dict.has(b"Mask") || has_soft_mask,
+            "explicit image Mask painting is unsupported"
+        );
+        let width = dict.get_deref(b"Width", doc)?.as_i64()?;
+        let height = dict.get_deref(b"Height", doc)?.as_i64()?;
+        let mut charge = |w: i64, h: i64| -> Result<()> {
+            let n = u64::try_from(w)?
+                .checked_mul(u64::try_from(h)?)
+                .context("image dimensions overflow")?;
+            ensure!(
+                n > 0 && n <= *pixels_left,
+                "composited image source pixel budget exceeded"
+            );
+            *pixels_left -= n;
+            Ok(())
+        };
+        charge(width, height)?;
+        if has_soft_mask {
+            let mask = &dict.get_deref(b"SMask", doc)?.as_stream()?.dict;
+            charge(
+                mask.get_deref(b"Width", doc)?.as_i64()?,
+                mask.get_deref(b"Height", doc)?.as_i64()?,
+            )?;
+        }
+        let candidate = Candidate {
+            id: self.id,
+            stream: self.stream,
+            resources: self.resources,
+            width,
+            height,
+            area: 0.0,
+            ctm: Matrix::IDENTITY,
+        };
+        let image = candidate.source(doc)?;
+        ensure!(
+            image.dimensions() == (width as u32, height as u32),
+            "decoded image dimensions disagree with the PDF"
+        );
+        Ok((image.into_rgba8(), boolean(b"Interpolate")?))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -112,15 +198,32 @@ struct Candidate<'a> {
 }
 impl<'a> Candidate<'a> {
     fn decode(self, doc: &'a Document, rotation: i64) -> Result<DynamicImage> {
-        let image = match self.stream.dict.get(b"SMask").ok() {
-            Some(mask) => match doc.dereference(mask)? {
-                (_, Object::Null) => self.samples(doc)?,
-                (Some(id), Object::Stream(stream)) => self.on_white(doc, id, stream)?,
-                _ => anyhow::bail!("expected an image stream for SMask"),
-            },
-            None => self.samples(doc)?,
+        let image = match self.source(doc)? {
+            DynamicImage::ImageRgba8(image) => {
+                let rgb =
+                    RgbImage::from_fn(image.width(), image.height(), |x, y| {
+                        let [r, g, b, a] = image.get_pixel(x, y).0;
+                        let alpha = u16::from(a);
+                        image::Rgb([r, g, b].map(|c| {
+                            ((u16::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+                        }))
+                    });
+                DynamicImage::ImageRgb8(rgb)
+            }
+            opaque => opaque,
         };
         Ok(Placement(self.ctm).orient(image, rotation))
+    }
+
+    fn source(self, doc: &'a Document) -> Result<DynamicImage> {
+        match self.stream.dict.get(b"SMask").ok() {
+            Some(mask) => match doc.dereference(mask)? {
+                (_, Object::Null) => self.samples(doc),
+                (Some(id), Object::Stream(stream)) => self.with_alpha(doc, id, stream),
+                _ => anyhow::bail!("expected an image stream for SMask"),
+            },
+            None => self.samples(doc),
+        }
     }
 
     fn samples(self, doc: &'a Document) -> Result<DynamicImage> {
@@ -129,9 +232,13 @@ impl<'a> Candidate<'a> {
         super::decode_image_xobject(doc, &image, space).map_err(anyhow::Error::msg)
     }
 
-    // Principal-image extraction has a white backdrop. Composite in source
-    // orientation so reflections, page rotation and cropping also move opacity.
-    fn on_white(self, doc: &'a Document, id: ObjectId, stream: &'a Stream) -> Result<DynamicImage> {
+    // Keep opacity in source orientation until the destination is known.
+    fn with_alpha(
+        self,
+        doc: &'a Document,
+        id: ObjectId,
+        stream: &'a Stream,
+    ) -> Result<DynamicImage> {
         let dict = &stream.dict;
         if let Ok(kind) = dict.get(b"Type") {
             ensure!(
@@ -203,19 +310,15 @@ impl<'a> Candidate<'a> {
             .map(|v| doc.dereference(v)?.1.as_bool())
             .transpose()?
             .unwrap_or(false);
-        let mut rgb = source.into_rgb8();
-        for (x, y, pixel) in rgb.enumerate_pixels_mut() {
-            let opacity = if dims == alpha.dimensions() {
+        let mut rgba = source.into_rgba8();
+        for (x, y, pixel) in rgba.enumerate_pixels_mut() {
+            pixel[3] = if dims == alpha.dimensions() {
                 alpha.get_pixel(x, y)[0]
             } else {
                 mask_sample(alpha, dims, x, y, interpolate)
             };
-            let a = u16::from(opacity);
-            for c in &mut pixel.0 {
-                *c = ((u16::from(*c) * a + 255 * (255 - a) + 127) / 255) as u8;
-            }
         }
-        Ok(DynamicImage::ImageRgb8(rgb))
+        Ok(DynamicImage::ImageRgba8(rgba))
     }
 
     fn visible_image(
@@ -556,20 +659,28 @@ struct Finder<'a> {
     budget: ContentBudget,
     forms: Vec<ObjectId>,
     best: Option<Candidate<'a>>,
+    visible_images: usize,
+    needs_page_paint: bool,
     // A page with clipping, transparency or other graphics keeps the principal-image path.
     tiles: Option<Vec<Candidate<'a>>>,
 }
 
 impl<'a> Finder<'a> {
-    fn image(&mut self, id: ObjectId, stream: &'a Stream, ctm: Matrix, resources: Option<&'a Dictionary>) -> Result<()> {
+    fn image(
+        &mut self,
+        id: ObjectId,
+        stream: &'a Stream,
+        ctm: Matrix,
+        resources: Option<&'a Dictionary>,
+    ) -> Result<()> {
         let [a, b, c, d, _, _] = ctm.0;
         let area = (a * d - b * c).abs();
         ensure!(area.is_finite(), "nonfinite image placement");
         if area == 0.0 {
             return Ok(());
         }
-        let width = stream.dict.get(b"Width")?.as_i64()?;
-        let height = stream.dict.get(b"Height")?.as_i64()?;
+        let width = stream.dict.get_deref(b"Width", self.doc)?.as_i64()?;
+        let height = stream.dict.get_deref(b"Height", self.doc)?.as_i64()?;
         ensure!(width > 0 && height > 0, "invalid scan dimensions");
         // A PDF image paints the transformed unit square regardless of its
         // native pixel size. Break equal-area ties by source resolution.
@@ -583,6 +694,22 @@ impl<'a> Finder<'a> {
             }
             candidate.area = (bounds[2].min(page[2]) - bounds[0].max(page[0]))
                 * (bounds[3].min(page[3]) - bounds[1].max(page[1]));
+        }
+        self.visible_images += 1;
+        if tile_geometry(&candidate).is_none()
+            || stream.dict.has(b"OC")
+            || stream.dict.has(b"Alternates")
+            || stream.dict.has(b"OPI")
+            || stream
+                .dict
+                .get(b"ImageMask")
+                .ok()
+                .map(|v| self.doc.dereference(v)?.1.as_bool())
+                .transpose()?
+                .unwrap_or(false)
+            || (stream.dict.has(b"Mask") && !stream.dict.has(b"SMask"))
+        {
+            self.needs_page_paint = true;
         }
         if let Some(tiles) = &mut self.tiles {
             if tiles.len() < 1024
@@ -646,13 +773,16 @@ impl<'a> Finder<'a> {
                         b"Form" => {
                             self.form(id, stream, resources, ctm)?;
                         }
-                        _ => self.tiles = None,
+                        _ => {
+                            self.tiles = None;
+                            self.needs_page_paint = true;
+                        }
                     }
                 }
                 "BT" => in_text = true,
                 "ET" => in_text = false,
                 "Tr" => invisible = matches!(op.operands.as_slice(), [Object::Integer(3)]),
-                "Tf" if self.tiles.is_some() => {
+                "Tf" => {
                     // Type 3 glyphs can run their own painting program. Only
                     // conventional outline fonts obey the invisible-text shortcut.
                     ordinary_font = match op.operands.as_slice() {
@@ -666,13 +796,19 @@ impl<'a> Finder<'a> {
                 }
                 "Tj" | "TJ" | "'" | "\"" if in_text && invisible && ordinary_font => {}
                 "TL" | "Tm" | "Td" | "TD" | "T*" | "Ts" | "Tz" | "Tw" | "Tc" => {}
+                // These parameters affect later path or glyph paint, not the
+                // color of an ordinary sampled image.
+                "g" | "G" | "rg" | "RG" | "k" | "K" | "w" | "J" | "j" | "d" => {}
                 // OCR layers often wrap the words in tagged-PDF spans. An /OC
                 // group, in contrast, controls the visibility of its contents.
                 "BMC" | "BDC" if matches!(op.operands.first(), Some(Object::Name(tag)) if tag == b"Span" || tag == b"Artifact") => {}
                 "EMC" => {}
                 // Visible or clipping text, optional content and other
                 // painting programs cannot be composed as a plain scan grid.
-                _ => self.tiles = None,
+                _ => {
+                    self.tiles = None;
+                    self.needs_page_paint = true;
+                }
             }
         }
         Ok(content)
@@ -698,6 +834,7 @@ impl<'a> Finder<'a> {
             Err(_) => resources,
         };
         let bytes = self.budget.read_stream(stream)?;
+        let first_image = self.visible_images;
         let first_tile = self.tiles.as_ref().map_or(0, Vec::len);
         self.forms.push(id);
         self.walk(&bytes, resources, ctm)?;
@@ -706,17 +843,30 @@ impl<'a> Finder<'a> {
         // A Form can wrap an entire scan or a single strip. Keep its tiles
         // only when none of their pixels can be clipped by this Form. Every
         // enclosing Form repeats the check, so nested clips still apply.
-        if let Some(tiles) = &self.tiles
-            && !plain_form_bounds(self.doc, stream, ctm).is_some_and(|clip| {
-                tiles[first_tile..].iter().all(|tile| {
-                    tile_geometry(tile).is_some_and(|(bounds, _, _)| {
-                        bounds[0] >= clip[0] && bounds[1] >= clip[1]
-                            && bounds[2] <= clip[2] && bounds[3] <= clip[3]
-                    })
+        let form_bounds = plain_form_bounds(self.doc, stream, ctm);
+        let contains = |tile: &Candidate<'_>| {
+            form_bounds.is_some_and(|clip| {
+                tile_geometry(tile).is_some_and(|(bounds, _, _)| {
+                    bounds[0] >= clip[0]
+                        && bounds[1] >= clip[1]
+                        && bounds[2] <= clip[2]
+                        && bounds[3] <= clip[3]
                 })
             })
+        };
+        // A soft-masked single image is not eligible for the tile list, but
+        // must still obey a clipping or conditional enclosing Form.
+        if self.visible_images > first_image
+            && self.visible_images == 1
+            && self.best.as_ref().is_some_and(|image| !contains(image))
+        {
+            self.needs_page_paint = true;
+        }
+        if let Some(tiles) = &self.tiles
+            && !tiles[first_tile..].iter().all(contains)
         {
             self.tiles = None;
+            self.needs_page_paint = true;
         }
         Ok(())
     }
@@ -800,10 +950,15 @@ mod tests {
             .dict;
         dict.set("SMask", alpha);
         dict.set("Mask", vec![0.into(), 255.into()]); // SMask takes precedence.
-        let content = page_stream(&mut doc, b"q -20 0 0 20 20 0 cm /Scan Do Q");
+        // A searchable scan retains the native pixel grid even when soft
+        // masking precludes stitching and the hidden font has no outlines.
+        let content = page_stream(&mut doc, b"q -20 0 0 20 20 0 cm /Scan Do Q BT /F 9 Tf 3 Tr (hidden OCR) Tj ET");
         let pdf = pages(
             doc,
-            dictionary! { "XObject" => dictionary! { "Scan" => image } },
+            dictionary! {
+                "XObject" => dictionary! { "Scan" => image },
+                "Font" => dictionary! { "F" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" } },
+            },
             vec![content.into()],
         );
         // Inverted alpha expands to [255,255,128,128,0,0] before reflection.
@@ -878,7 +1033,13 @@ mod tests {
             resources,
             vec![p1.into(), p2.into(), empty.into(), Object::Null],
         );
-        assert_eq!(pdf.render(0).unwrap().into_luma8().as_raw(), &[1, 2, 3, 4]);
+        assert_eq!(
+            pdf.render_scan(0).unwrap().unwrap().into_luma8().as_raw(),
+            &[1, 2, 3, 4]
+        );
+        let painted = pdf.render(0).unwrap().into_luma8();
+        assert_eq!(painted.dimensions(), (20, 20));
+        assert_eq!([painted[(0, 0)][0], painted[(19, 19)][0]], [1, 4]);
         assert_eq!(
             pdf.render(1).unwrap().into_luma8().as_raw(),
             &[41, 42, 43, 44, 45, 46]
@@ -967,8 +1128,18 @@ mod tests {
         assert_eq!(complete.into_raw(), [1, 2, 3, 4]);
         for page in [1, 2] {
             // Preserve the existing principal-image result on complex Forms.
-            assert_eq!(pdf.render(page).unwrap().dimensions(), (2, 1));
+            assert_eq!(pdf.render_scan(page).unwrap().unwrap().dimensions(), (2, 1));
         }
+        let clipped = pdf.render(1).unwrap().into_luma8();
+        assert_eq!(
+            [
+                clipped[(5, 5)][0],
+                clipped[(5, 15)][0],
+                clipped[(15, 15)][0]
+            ],
+            [255, 3, 4]
+        );
+        assert!(pdf.render(2).unwrap_err().to_string().contains("Group"));
     }
 
     #[test]
@@ -1030,7 +1201,16 @@ mod tests {
         let full = pdf.render(0).unwrap().into_luma8();
         assert_eq!(full.dimensions(), (2, 2));
         assert_eq!(full.into_raw(), [1, 2, 3, 4]);
-        let principal = pdf.render(1).unwrap().into_luma8();
+        let composite = pdf.render(1).unwrap().into_luma8();
+        assert_eq!(
+            [
+                composite[(5, 5)][0],
+                composite[(15, 5)][0],
+                composite[(15, 15)][0]
+            ],
+            [1, 255, 4]
+        );
+        let principal = pdf.render_scan(1).unwrap().unwrap().into_luma8();
         assert_eq!(principal.dimensions(), (1, 2));
         assert_eq!(principal.into_raw(), [1, 3]);
     }
@@ -1048,8 +1228,15 @@ mod tests {
         let pdf = pages(doc, resources, vec![full.into(), overlap.into(), gap.into(), clipped.into()]);
         assert_eq!(pdf.render(0).unwrap().into_luma8().into_raw(), vec![1, 2, 2, 1]);
         for idx in 1..pdf.len() {
-            assert_eq!(pdf.render(idx).unwrap().into_luma8().into_raw(), vec![1]);
+            assert_eq!(pdf.render_scan(idx).unwrap().unwrap().into_luma8().into_raw(), vec![1]);
         }
+        let samples = |idx| {
+            let page = pdf.render(idx).unwrap().into_luma8();
+            [(2, 2), (10, 2), (17, 2), (2, 17)].map(|point| page[point][0])
+        };
+        assert_eq!(samples(1), [2, 255, 255, 2]);
+        assert_eq!(samples(2), [1, 255, 2, 1]);
+        assert_eq!(samples(3), [255, 255, 255, 1]);
     }
 
     #[test]

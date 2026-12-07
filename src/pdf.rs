@@ -261,9 +261,10 @@ impl PdfPages {
     /// `/Rotate`.
     ///
     /// Joins a grid of adjoining scan images when their native pixels cover
-    /// the visible page exactly. On other layouts it decodes the image painted
-    /// over the greatest area, including images in Forms. Image-free pages with
-    /// supported vector paths or embedded glyph outlines are rasterized in page space.
+    /// the visible page exactly. Isolated scans retain their source resolution.
+    /// Mixed pages paint images, paths and embedded glyphs in page order on a
+    /// page-space canvas at one output pixel per PDF point, honoring the crop,
+    /// placement matrices, Form bounds and supported clipping paths.
     ///
     /// # Errors
     /// [`FocrError::InputDecode`] for an unsupported codec, color space, vector
@@ -278,7 +279,8 @@ impl PdfPages {
         })
     }
 
-    /// Render a painted scan, returning `None` for a page with no scan.
+    /// Extract a native-resolution scan, returning `None` for a page without one.
+    /// Complex layouts return the image with the greatest visible painted area.
     ///
     /// # Errors
     /// As [`Self::render`] for invalid page indices and undecodable scans.
