@@ -131,6 +131,8 @@ pub fn schema() -> Value {
         "warnings",
         "model_id",
         "source_sha256",
+        "checkpoint",
+        "resumed_from",
     ]);
     json!({
         "schema_version": BATCH_EVENTS_SCHEMA_VERSION,
@@ -507,6 +509,12 @@ impl BatchEvents {
             fields.insert("warnings".into(), partial.warnings.clone().into());
             fields.insert("model_id".into(), partial.model_id.into());
             fields.insert("source_sha256".into(), partial.source_sha256.clone().into());
+            if let Some(path) = &partial.checkpoint {
+                fields.insert("checkpoint".into(), path.clone().into());
+            }
+            if let Some(page) = partial.resumed_from {
+                fields.insert("resumed_from".into(), page.into());
+            }
         }
         stream.tally.counts(&mut fields, now);
         fields.insert(

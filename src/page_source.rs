@@ -874,6 +874,7 @@ pub fn input_sha256(input: &Path) -> FocrResult<String> {
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
         let mut buffer = vec![0u8; 1 << 20];
         loop {
+            crate::cancel_checkpoint()?;
             let read = file.read(&mut buffer).map_err(unreadable)?;
             if read == 0 {
                 break;

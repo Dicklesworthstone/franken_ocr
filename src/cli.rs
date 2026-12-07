@@ -301,6 +301,19 @@ pub struct OcrBatchArgs {
     /// memory budget, or `off` to read the selected pages in one pass.
     #[arg(long, requires = "multi_page", value_name = "N|auto|off")]
     pub page_window: Option<native_engine::PageWindow>,
+    /// Save window boundaries for this image list and continue them on a rerun.
+    /// Use --resume=recompute to rebuild the next window from journaled pages.
+    /// Requires a windowed Unlimited-OCR-2 document.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        requires = "multi_page",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "matching"
+    )]
+    pub resume: Option<ResumeMode>,
     /// Write one JSON object per line to PATH (`-` for stderr) as the run
     /// goes: the resolved threads, model and backend, then each image or page
     /// as it ends with the measured pages per hour and an estimate of the time
@@ -3336,6 +3349,89 @@ fn document_run_files(
     Ok(Some(files.with_command(resume_command())))
 }
 
+/// Identify the selected pages by their bytes and original positions. Include
+/// every absolute path in list order, including duplicates, and distinguish
+/// a missing selected input from an empty file. Leave unselected files unopened.
+fn batch_resume_key(
+    images: &[PathBuf],
+    pages: Option<&str>,
+) -> FocrResult<native_engine::checkpoint::ResumeKey> {
+    use native_engine::checkpoint::{INPUT_FIELD, ResumeKey, SELECTION_FIELD};
+    use sha2::{Digest, Sha256};
+
+    let selected = crate::page_source::select_pages(pages, images.len())?;
+    let mut selected = selected.into_iter().peekable();
+    let mut digest = Sha256::new();
+    digest.update(b"focr-batch-image-list-v1\0");
+    for (idx, path) in images.iter().enumerate() {
+        crate::cancel_checkpoint()?;
+        let absolute = std::path::absolute(path).map_err(|e| {
+            FocrError::InputDecode(format!("resolve list input {}: {e}", path.display()))
+        })?;
+        let name = absolute.as_os_str().as_encoded_bytes();
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name);
+        if selected.next_if_eq(&idx).is_none() {
+            digest.update([0]);
+            continue;
+        }
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                digest.update([1]);
+                digest.update(crate::page_source::input_sha256(path)?.as_bytes());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => digest.update([2]),
+            Ok(_) => {
+                return Err(FocrError::InputDecode(format!(
+                    "resume needs regular page image files: {}",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(FocrError::InputDecode(format!(
+                    "stat {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(ResumeKey::new()
+        .with(INPUT_FIELD, format!("{:x}", digest.finalize()))
+        .with(SELECTION_FIELD, "batch-image-list-v1"))
+}
+
+/// Keep one writer for the journal through publication of the final output.
+/// The lock inode stays in the cache, so contenders always lock the same file.
+fn open_batch_resume(
+    root: &Path,
+    images: &[PathBuf],
+    pages: Option<&str>,
+) -> FocrResult<(native_engine::checkpoint::RunFiles, std::fs::File)> {
+    let files = native_engine::checkpoint::RunFiles::keyed(root, batch_resume_key(images, pages)?)
+        .with_command(resume_command());
+    let dir = files.journal.parent().expect("keyed directory");
+    let path = dir.join(".batch.lock");
+    std::fs::create_dir_all(dir)
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("create {}: {e}", dir.display())))?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("open {}: {e}", path.display())))?;
+    crate::dist::try_lock_settled(&lock).map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => FocrError::Usage(format!(
+            "another batch is using the checkpoint in {}",
+            dir.display()
+        )),
+        std::fs::TryLockError::Error(e) => {
+            FocrError::Other(anyhow::anyhow!("lock {}: {e}", path.display()))
+        }
+    })?;
+    Ok((files, lock))
+}
+
 /// This process's command line, quoted for a POSIX shell, for `focr doctor`
 /// to report: re-running it continues the document.
 fn resume_command() -> String {
@@ -4182,6 +4278,29 @@ fn run_batch_images(
         let mut options = native_engine::DocumentOptions::default()
             .reread_capped(native_engine::reread_capped_requested());
         options.page_window = args.page_window;
+        let resume = if let Some(mode) = args.resume {
+            let paged = native_engine::model_id_at(&model_path)
+                .and_then(native_engine::model_arch::arch_by_id)
+                .is_some_and(|arch| arch.decode_contract().pages.is_some());
+            if !paged || args.page_window == Some(native_engine::PageWindow::Off) {
+                return Err(FocrError::Usage(
+                    "--resume requires a windowed Unlimited-OCR-2 document".into(),
+                ));
+            }
+            let root = crate::dist::cache_root().ok_or_else(|| {
+                FocrError::Usage("--resume needs an OCR cache directory for the document journal".into())
+            })?;
+            let (files, lock) =
+                open_batch_resume(&root.join("document-runs"), images, args.pages.as_deref())?;
+            options = options.run(files.clone()).resume(match mode {
+                ResumeMode::Matching => native_engine::ResumePolicy::IfMatching,
+                ResumeMode::Recompute => native_engine::ResumePolicy::Recompute,
+            });
+            Some((files, lock))
+        } else {
+            None
+        };
+        let files = resume.as_ref().map(|(files, _lock)| files);
         let document = engine.recognize_document(
             &model_path,
             source,
@@ -4213,13 +4332,20 @@ fn run_batch_images(
         // warnings (re-read, resume and checkpoint), so none are lost by
         // reconstructing only the last decode's warnings here.
         run_warnings.extend(document.warnings.iter().cloned());
-        let partial = report.as_ref().and_then(|report| {
-            native_engine::partial_output(report, &run_warnings, &document.model)
-        });
+        let partial = report
+            .as_ref()
+            .and_then(|report| native_engine::partial_output(report, &run_warnings, &document.model))
+            .map(|stopped| with_resume_fields(stopped, files, document.resumed_from));
         print_run_warnings(&run_warnings);
         if args.json {
             let mut value =
                 batch_document_json(images, &document, elapsed, decode_mode, &run_warnings);
+            if let Some(page) = document.resumed_from {
+                value["resumed_from"] = page.into();
+            }
+            if let Some(files) = files.filter(|files| partial.is_some() && files.has_checkpoint()) {
+                value["checkpoint"] = files.checkpoint.display().to_string().into();
+            }
             if args.pages.is_some() {
                 value["pages_selected"] = count.into();
             }
@@ -4242,6 +4368,12 @@ fn run_batch_images(
                 ),
             };
             eprintln!("[focr] multi-page: {read} of {count} pages in {parse}, {elapsed:.2}s");
+        }
+        if partial.is_none()
+            && let Some(files) = files
+            && let Err(e) = files.remove(false)
+        {
+            eprintln!("[focr] warning: {e}");
         }
         // The pages are out; a v2 document that stopped early fails with
         // exit 5 (U2-B6).
@@ -5936,6 +6068,62 @@ mod tests {
         for bad in ["0", "many", "-3", "1.5", ""] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn batch_resume_is_opt_in_and_preserves_image_list_identity() {
+        let parse = |flags: &[&str]| {
+            let mut argv = vec!["focr", "ocr-batch", "page.png"];
+            argv.extend_from_slice(flags);
+            Cli::try_parse_from(argv).map(|cli| match cli.command {
+                Command::OcrBatch(args) => args.resume,
+                _ => unreachable!(),
+            })
+        };
+        assert!(parse(&["--resume"]).is_err());
+        assert_eq!(parse(&["--multi-page"]).unwrap(), None);
+        assert_eq!(
+            parse(&["--multi-page", "--resume"]).unwrap(),
+            Some(ResumeMode::Matching)
+        );
+        assert_eq!(
+            parse(&["--multi-page", "--resume=recompute"]).unwrap(),
+            Some(ResumeMode::Recompute)
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("focr-batch-resume-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("page1");
+        let b = dir.join("page2");
+        let absent = dir.join("absent");
+        let _ = std::fs::remove_file(&absent);
+        std::fs::write(&a, b"same").unwrap();
+        std::fs::write(&b, b"same").unwrap();
+        let list = [a.clone(), b.clone(), absent.clone()];
+        let key = |paths: &[PathBuf], pages| batch_resume_key(paths, pages).unwrap();
+        let before = key(&list, None);
+        assert_ne!(before, key(&[b.clone(), a.clone(), absent.clone()], None));
+        assert_ne!(before, key(&[a.clone(), b.clone(), b.clone()], None));
+        assert_ne!(
+            before,
+            key(&[a.clone(), b.clone(), absent.clone(), a.clone()], None)
+        );
+        let selected = key(&list, Some("1,3"));
+        std::fs::write(&b, b"edit").unwrap();
+        assert_ne!(before, key(&list, None));
+        assert_eq!(selected, key(&list, Some("1,3")));
+        std::fs::write(&absent, []).unwrap();
+        assert_ne!(selected, key(&list, Some("1,3")));
+        let root = dir.join("runs");
+        let (first, guard) = open_batch_resume(&root, &list, None).unwrap();
+        assert!(matches!(
+            open_batch_resume(&root, &list, None),
+            Err(FocrError::Usage(_))
+        ));
+        drop(guard);
+        assert_eq!(first, open_batch_resume(&root, &list, None).unwrap().0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

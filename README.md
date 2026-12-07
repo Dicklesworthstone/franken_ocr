@@ -775,6 +775,13 @@ command line (`-` reads stdin). `--output-dir DIR` writes each image's markdown
 to `DIR/<stem>.md` as it ends, so a stopped batch keeps what it finished; two
 inputs that would write one file are refused before any work.
 
+For a long image list, use `focr ocr-batch --multi-page --model unlimited-ocr-2
+--inputs-from pages.txt --resume` from the first run. If interrupted, rerun the
+same command to continue from the last completed window. The journal records
+the ordered paths, selected positions and a digest of each selected file. A change to
+any of these starts a new run. Use `--resume=recompute` to retain completed
+pages when decode settings change.
+
 An image that fails does not stop the batch: the run goes on, and fails with the
 first failure's exit code only if no image was read. `--fail-fast` stops at the
 first failure instead. Ctrl+C stops at the image it interrupted, and the run

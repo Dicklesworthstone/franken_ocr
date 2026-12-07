@@ -39,7 +39,9 @@
           "pages_out",
           "warnings",
           "model_id",
-          "source_sha256"
+          "source_sha256",
+          "checkpoint",
+          "resumed_from"
         ],
         "required": [
           "schema_version",
