@@ -1062,6 +1062,35 @@ mod tests {
     }
 
     #[test]
+    fn positioned_standard_font_runs_use_the_painted_character_widths() {
+        let mut doc = Document::new();
+        // The visual W is 944 units wide and i is 222. ToUnicode is
+        // deliberately unrelated to the glyphs that determine advances.
+        let cmap = doc.add_object(Stream::new(Dictionary::new(), br"
+            1 begincodespacerange <00> <FF> endcodespacerange
+            2 beginbfchar <21> <0061> <22> <0062> endbfchar".to_vec()));
+        let encoded = dictionary! {
+            "Subtype" => "Type1", "BaseFont" => "Helvetica", "ToUnicode" => cmap,
+            "Encoding" => dictionary! { "Differences" => vec![33.into(), Object::Name(b"W".to_vec()), Object::Name(b"i".to_vec())] }
+        };
+        let declared = dictionary! {
+            "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "FirstChar" => 87, "LastChar" => 87, "Widths" => vec![250.into()]
+        };
+        let content = doc.add_object(Stream::new(Dictionary::new(), br"
+            BT /F 12 Tf 1 0 0 1 10 70 Tm (WW) Tj 1 0 0 1 32.656 70 Tm (W) Tj
+            1 0 0 1 10 40 Tm (iii) Tj 1 0 0 1 21.992 40 Tm (X) Tj
+            /Mapped 12 Tf 1 0 0 1 10 25 Tm <2121> Tj 1 0 0 1 32.656 25 Tm <22> Tj
+            /Declared 12 Tf 1 0 0 1 10 10 Tm (WW) Tj 1 0 0 1 20 10 Tm (W) Tj ET".to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Contents" => content, "Resources" => dictionary! {
+                "Font" => dictionary! { "F" => font("WinAnsiEncoding"), "Mapped" => encoded, "Declared" => declared }
+            }
+        });
+        assert_eq!(extract(&doc, page).unwrap(), "WWW\niii X\naab\nWW W");
+    }
+
+    #[test]
     fn actual_text_replaces_nested_runs_and_vector_paths_once() {
         let mut doc = Document::new();
         let body = doc.add_object(Stream::new(

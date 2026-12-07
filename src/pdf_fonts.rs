@@ -169,6 +169,7 @@ impl<'a> TextFont<'a> {
 }
 
 enum FontWidths<'a> {
+    Standard(Vec<Option<f64>>),
     Simple {
         first: usize,
         widths: &'a [Object],
@@ -235,6 +236,14 @@ impl<'a> FontWidths<'a> {
             return Some(Self::Identity { default, ranges });
         }
 
+        if !font.has(b"Widths")
+            && font
+                .get_deref(b"Subtype", doc)
+                .and_then(Object::as_name)
+                .ok() == Some(b"Type1")
+        {
+            return super::vector::standard_font_widths(doc, font).map(Self::Standard);
+        }
         let widths = font
             .get_deref(b"Widths", doc)
             .ok()?
@@ -268,6 +277,17 @@ impl<'a> FontWidths<'a> {
 
     fn advance(&self, bytes: &[u8]) -> Option<(f64, usize, usize)> {
         match self {
+            Self::Standard(widths) => {
+                let units: f64 = bytes
+                    .iter()
+                    .map(|&code| widths[usize::from(code)])
+                    .sum::<Option<_>>()?;
+                Some((
+                    units / 1000.,
+                    bytes.len(),
+                    bytes.iter().filter(|&&b| b == 32).count(),
+                ))
+            }
             Self::Simple {
                 first,
                 widths,

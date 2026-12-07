@@ -2071,6 +2071,15 @@ pub(super) fn page_font_dictionary<'a>(
     dereference_dict(doc, font, "page font")
 }
 
+/// Nominal widths for text layout when a standard Type 1 font omits /Widths.
+/// Use the same glyph-name encoding and metrics as the visual renderer.
+pub(super) fn standard_font_widths(doc: &Document, font: &Dictionary) -> Option<Vec<Option<f64>>> {
+    match base_fonts::load(doc, font) {
+        Ok(Some(EmbeddedFont::SimpleType1C { widths, .. })) => Some(widths),
+        _ => None,
+    }
+}
+
 fn load_font_dictionary(doc: &Document, font: &Dictionary) -> Result<EmbeddedFont, String> {
     let subtype = font
         .get(b"Subtype")

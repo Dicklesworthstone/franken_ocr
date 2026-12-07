@@ -4,31 +4,95 @@ use super::{
     win_ansi_glyph_name,
 };
 use lopdf::{Dictionary, Document, Object};
-use std::borrow::Cow;
-use ttf_parser::cff;
+use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
+use ttf_parser::{GlyphId, cff};
 
 #[path = "pdf_base_fonts/encodings.rs"]
 mod encodings;
 
-fn program(name: &[u8]) -> Option<&'static [u8]> {
-    Some(match name {
-        b"Courier" => include_bytes!("pdf_base_fonts/FoxitFixed.cff"),
-        b"Courier-Bold" => include_bytes!("pdf_base_fonts/FoxitFixedBold.cff"),
-        b"Courier-Oblique" => include_bytes!("pdf_base_fonts/FoxitFixedItalic.cff"),
-        b"Courier-BoldOblique" => include_bytes!("pdf_base_fonts/FoxitFixedBoldItalic.cff"),
-        b"Helvetica" => include_bytes!("pdf_base_fonts/FoxitSans.cff"),
-        b"Helvetica-Bold" => include_bytes!("pdf_base_fonts/FoxitSansBold.cff"),
-        b"Helvetica-Oblique" => include_bytes!("pdf_base_fonts/FoxitSansItalic.cff"),
-        b"Helvetica-BoldOblique" => include_bytes!("pdf_base_fonts/FoxitSansBoldItalic.cff"),
-        b"Times-Roman" => include_bytes!("pdf_base_fonts/FoxitSerif.cff"),
-        b"Times-Bold" => include_bytes!("pdf_base_fonts/FoxitSerifBold.cff"),
-        b"Times-Italic" => include_bytes!("pdf_base_fonts/FoxitSerifItalic.cff"),
-        b"Times-BoldItalic" => include_bytes!("pdf_base_fonts/FoxitSerifBoldItalic.cff"),
-        b"Symbol" => include_bytes!("pdf_base_fonts/FoxitSymbol.cff"),
-        b"ZapfDingbats" => include_bytes!("pdf_base_fonts/FoxitDingbats.cff"),
-        _ => return None,
-    })
+// Intrinsic advances depend only on these fourteen immutable programs. A
+// multi-page digital document commonly reuses the same face on every page.
+struct Face {
+    name: &'static [u8],
+    bytes: &'static [u8],
+    advances: OnceLock<Option<BTreeMap<&'static str, u16>>>,
 }
+
+impl Face {
+    const fn new(name: &'static [u8], bytes: &'static [u8]) -> Self {
+        Self {
+            name,
+            bytes,
+            advances: OnceLock::new(),
+        }
+    }
+
+    fn advances(&self) -> Option<&BTreeMap<&'static str, u16>> {
+        self.advances
+            .get_or_init(|| {
+                let table = cff::Table::parse(self.bytes)?;
+                Some(
+                    (0..table.number_of_glyphs())
+                        .filter_map(|id| {
+                            let glyph = GlyphId(id);
+                            Some((table.glyph_name(glyph)?, table.glyph_width(glyph)?))
+                        })
+                        .collect(),
+                )
+            })
+            .as_ref()
+    }
+}
+
+static FACES: [Face; 14] = [
+    Face::new(b"Courier", include_bytes!("pdf_base_fonts/FoxitFixed.cff")),
+    Face::new(
+        b"Courier-Bold",
+        include_bytes!("pdf_base_fonts/FoxitFixedBold.cff"),
+    ),
+    Face::new(
+        b"Courier-Oblique",
+        include_bytes!("pdf_base_fonts/FoxitFixedItalic.cff"),
+    ),
+    Face::new(
+        b"Courier-BoldOblique",
+        include_bytes!("pdf_base_fonts/FoxitFixedBoldItalic.cff"),
+    ),
+    Face::new(b"Helvetica", include_bytes!("pdf_base_fonts/FoxitSans.cff")),
+    Face::new(
+        b"Helvetica-Bold",
+        include_bytes!("pdf_base_fonts/FoxitSansBold.cff"),
+    ),
+    Face::new(
+        b"Helvetica-Oblique",
+        include_bytes!("pdf_base_fonts/FoxitSansItalic.cff"),
+    ),
+    Face::new(
+        b"Helvetica-BoldOblique",
+        include_bytes!("pdf_base_fonts/FoxitSansBoldItalic.cff"),
+    ),
+    Face::new(
+        b"Times-Roman",
+        include_bytes!("pdf_base_fonts/FoxitSerif.cff"),
+    ),
+    Face::new(
+        b"Times-Bold",
+        include_bytes!("pdf_base_fonts/FoxitSerifBold.cff"),
+    ),
+    Face::new(
+        b"Times-Italic",
+        include_bytes!("pdf_base_fonts/FoxitSerifItalic.cff"),
+    ),
+    Face::new(
+        b"Times-BoldItalic",
+        include_bytes!("pdf_base_fonts/FoxitSerifBoldItalic.cff"),
+    ),
+    Face::new(b"Symbol", include_bytes!("pdf_base_fonts/FoxitSymbol.cff")),
+    Face::new(
+        b"ZapfDingbats",
+        include_bytes!("pdf_base_fonts/FoxitDingbats.cff"),
+    ),
+];
 
 fn glyph_names(
     doc: &Document,
@@ -100,7 +164,7 @@ fn glyph_names(
 
 // The substitutes follow the Adobe standard font metrics except for these
 // advances. Use the standard metric when the PDF supplies no width of its own.
-fn width(font: &[u8], glyph: &str, cff: &cff::Table<'_>) -> Option<f64> {
+fn width(font: &[u8], glyph: &str, advances: &BTreeMap<&str, u16>) -> Option<f64> {
     let units = match (font, glyph) {
         (
             b"Helvetica" | b"Helvetica-Bold" | b"Helvetica-Oblique" | b"Helvetica-BoldOblique",
@@ -113,7 +177,7 @@ fn width(font: &[u8], glyph: &str, cff: &cff::Table<'_>) -> Option<f64> {
         (b"Helvetica-Oblique", "at") => 1015,
         (b"Helvetica-BoldOblique", "five") => 556,
         (b"Helvetica-BoldOblique", "oslash") => 611,
-        _ => cff.glyph_width(cff.glyph_index_by_name(glyph)?)?,
+        _ => *advances.get(glyph)?,
     };
     Some(f64::from(units))
 }
@@ -122,7 +186,7 @@ pub(super) fn load(doc: &Document, font: &Dictionary) -> Result<Option<EmbeddedF
     let Ok(name) = font.get_deref(b"BaseFont", doc).and_then(Object::as_name) else {
         return Ok(None);
     };
-    let Some(bytes) = program(name) else {
+    let Some(face) = FACES.iter().find(|face| face.name == name) else {
         return Ok(None);
     };
     if font.has(b"FontDescriptor") {
@@ -141,14 +205,14 @@ pub(super) fn load(doc: &Document, font: &Dictionary) -> Result<Option<EmbeddedF
     let widths = if font.has(b"Widths") || font.has(b"FirstChar") || font.has(b"LastChar") {
         parse_simple_widths(doc, font)?
     } else {
-        let cff = cff::Table::parse(bytes).ok_or("invalid bundled standard font")?;
+        let advances = face.advances().ok_or("invalid bundled standard font")?;
         glyph_names
             .iter()
-            .map(|glyph| glyph.as_deref().and_then(|g| width(name, g, &cff)))
+            .map(|glyph| glyph.as_deref().and_then(|g| width(name, g, advances)))
             .collect()
     };
     Ok(Some(EmbeddedFont::SimpleType1C {
-        bytes: Cow::Borrowed(bytes),
+        bytes: Cow::Borrowed(face.bytes),
         glyph_names,
         widths,
     }))
