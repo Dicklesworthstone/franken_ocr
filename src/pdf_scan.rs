@@ -34,7 +34,7 @@ impl Placement {
 pub(super) fn render(
     doc: &Document,
     page_id: ObjectId,
-    allow_vector: bool,
+    resolution: Option<super::vector::Resolution>,
 ) -> Result<Option<DynamicImage>> {
     let page = doc.get_dictionary(page_id)?;
     // Resource-only legacy pages have no placement matrix.
@@ -87,14 +87,14 @@ pub(super) fn render(
     }
     let rotation = super::page_rotation(doc, page_id);
     if let Some(candidates) = finder.tiles
-        && (!allow_vector || !finder.needs_page_paint)
+        && (resolution.is_none() || !finder.needs_page_paint)
         && candidates.len() > 1
         && let Some(bounds) = viewport
         && let Some(layout) = TileLayout::new(&candidates, bounds)
     {
         return Ok(Some(super::apply_rotation(layout.render(doc)?, rotation)));
     }
-    if allow_vector && let Some(content) = program {
+    if let (Some(resolution), Some(content)) = (resolution, program) {
         let drawable = content
             .operations
             .iter()
@@ -104,7 +104,7 @@ pub(super) fn render(
         {
             let bounds = viewport.context("invalid visible vector page bounds")?;
             super::vector::check_page(doc, page)?;
-            let image = super::vector::render_mtdt_vector_page(doc, page_id, &content, bounds)
+            let image = super::vector::render_page(doc, page_id, &content, bounds, resolution)
                 .map_err(anyhow::Error::msg)?;
             return Ok(Some(super::apply_rotation(image, rotation)));
         }

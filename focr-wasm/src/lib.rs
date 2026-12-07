@@ -256,17 +256,12 @@ pub fn pdf_info(bytes: &[u8]) -> Result<String, JsValue> {
 /// Rasterize one PDF page (1-based, matching the CLI's `--pages` convention)
 /// to PNG bytes.
 ///
-/// The raster rides the exact native pipeline — largest image XObject, codec
-/// dispatch, page `/Rotate` + content-matrix rotation normalization — so the
-/// PNG this returns is pixel-identical to what `focr ocr file.pdf` would feed
-/// the model for that page. JS previews it in an `<img>` and passes it back
-/// through the existing [`WasmEngine::recognize`] path unchanged.
+/// Scans retain their native pixels. Mixed and vector pages use the same bounded
+/// high-resolution raster as the CLI document path. The PNG can be previewed
+/// or passed to [`WasmEngine::recognize`].
 ///
 /// # Errors
-/// Parse failures, an out-of-range page, and unsupported codecs — a
-/// `JPXDecode`/`JBIG2Decode` page surfaces the library's precise existing
-/// error text (…"no pure-Rust decoder; rasterize this PDF out of band and
-/// retry"), never a panic.
+/// Returns the page-specific parse, range, or rendering error.
 #[wasm_bindgen]
 pub fn pdf_render_page(bytes: &[u8], page: u32) -> Result<Vec<u8>, JsValue> {
     if page == 0 {
@@ -275,7 +270,7 @@ pub fn pdf_render_page(bytes: &[u8], page: u32) -> Result<Vec<u8>, JsValue> {
     let pages =
         franken_ocr::pdf::PdfPages::from_bytes(bytes).map_err(|e| js_err("pdf.parse", e))?;
     let img = pages
-        .render(page as usize - 1)
+        .render_for_ocr(page as usize - 1)
         .map_err(|e| js_err("pdf.render", e))?;
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)

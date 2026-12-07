@@ -544,8 +544,9 @@ For pages painted as adjoining opaque image strips or a complete rectangular
 grid, the renderer joins the tiles at their source resolution before OCR.
 The grid must cover the visible page with no gaps, overlaps or resampling.
 For mixed layouts, visual OCR paints supported images, text and vector paths in PDF
-drawing order at one pixel per PDF point. It honors clipping, image transforms and
-supported soft masks, so captions and images remain in place. The library’s
+drawing order at up to 300 DPI, reducing resolution for large pages to stay within
+the raster budget. This preserves fine strokes and small type. It honors clipping,
+image transforms and supported soft masks, so captions and images remain in place. The library’s
 `render_scan` method still extracts the principal scan at native resolution.
 Image-free pages can also render embedded glyph outlines, including LilyPond scores. The renderer honors PDF glyph advances and CID-to-glyph maps in
 embedded TrueType fonts, including compressed font programs. It handles

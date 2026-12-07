@@ -5,7 +5,7 @@ use image::RgbaImage;
 use lopdf::Document;
 
 use super::super::scan::PaintImage;
-use super::{Matrix, Point, SUPERSAMPLE, SupersampledRaster};
+use super::{Matrix, Point, SupersampledRaster};
 
 pub(super) struct ImageBudget {
     source_pixels: u64,
@@ -73,7 +73,7 @@ impl ImageBudget {
             .ok_or("composited image sampling budget exceeded")?;
         // A completely clipped resource needs neither a decoder nor a buffer.
         let mut decoded = None;
-        let scale = f64::from(SUPERSAMPLE);
+        let scale = raster.samples_per_point;
         for y in top..bottom {
             let page_y = raster.bounds[3] - (f64::from(y) + 0.5) / scale - matrix.f;
             for x in left..right {

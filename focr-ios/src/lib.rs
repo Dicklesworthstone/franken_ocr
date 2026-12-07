@@ -966,7 +966,7 @@ pub extern "C" fn focr_reset_cancel() {
 /// render borrows it. A stateless render-by-bytes API re-parses per page, which
 /// turns a 300-page document into 300 full parses.
 pub struct FocrPdf {
-    pages: franken_ocr::pdf::PdfPages,
+    pages: Arc<franken_ocr::pdf::PdfPages>,
 }
 
 /// See `focr_ios.h`.
@@ -987,7 +987,9 @@ pub unsafe extern "C" fn focr_pdf_open(pdf_bytes: *const u8, pdf_len: usize) -> 
             return std::ptr::null_mut();
         };
         match franken_ocr::pdf::PdfPages::from_bytes(bytes) {
-            Ok(pages) => Box::into_raw(Box::new(FocrPdf { pages })),
+            Ok(pages) => Box::into_raw(Box::new(FocrPdf {
+                pages: Arc::new(pages),
+            })),
             Err(err) => {
                 fail("focr_pdf_open", &err);
                 std::ptr::null_mut()
@@ -1124,7 +1126,7 @@ pub unsafe extern "C" fn focr_pdf_render_page(
 /// Rasterize one page and re-encode it as PNG for the Swift side.
 ///
 /// `page` is 1-based at this boundary (it is what a person sees in a page
-/// picker); `PdfPages::render` is 0-based. Converting here rather than in Swift
+/// picker); `PdfPages::render_for_ocr` is 0-based. Converting here rather than in Swift
 /// keeps the off-by-one in one place, next to the range check that produces the
 /// error message naming the real page count.
 fn render_pdf_page_png(pages: &franken_ocr::pdf::PdfPages, page: u32) -> FocrResult<Vec<u8>> {
@@ -1134,7 +1136,7 @@ fn render_pdf_page_png(pages: &franken_ocr::pdf::PdfPages, page: u32) -> FocrRes
             pages.len()
         )));
     }
-    let image = pages.render(page as usize - 1)?;
+    let image = pages.render_for_ocr(page as usize - 1)?;
     let mut png = Vec::new();
     image
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -1143,11 +1145,9 @@ fn render_pdf_page_png(pages: &franken_ocr::pdf::PdfPages, page: u32) -> FocrRes
 }
 
 /// Cross-page recognition has a deliberately tighter app limit than the
-/// engine's 32K token ceiling. The boundary temporarily owns every rendered
-/// page before the core squashes them to Base-640; bounding that collection is
-/// what keeps an unusually high-resolution scan from turning an otherwise valid
-/// context into iOS memory pressure. Longer books remain available in explicit
-/// page ranges, or through the independent per-page workflow.
+/// engine's 32K token ceiling. The core reads selected pages lazily, but their
+/// encoded features still share a single inference context. Longer books remain
+/// available in explicit page ranges or through the independent per-page workflow.
 const MAX_APPLE_CROSS_PAGE_PAGES: usize = 32;
 
 fn validate_cross_page_selection(selected: &[u32], page_count: usize) -> FocrResult<()> {
@@ -1207,23 +1207,26 @@ fn recognize_pdf_cross_page_envelope(
     selected: &[u32],
 ) -> FocrResult<String> {
     validate_cross_page_selection(selected, pdf.pages.len())?;
-    let mut images = Vec::with_capacity(selected.len());
-    for &page in selected {
-        franken_ocr::cancel_checkpoint()?;
-        images.push(pdf.pages.render(page as usize - 1)?);
-    }
     franken_ocr::cancel_checkpoint()?;
-
-    let mut source = franken_ocr::page_source::PageSource::rasters(images)?;
-    let output = engine
-        .model
-        .recognize_document(
-            &mut source,
-            &franken_ocr::DocumentOptions::default(),
-            &mut |_| {},
-            None,
-        )?
-        .markdown;
+    let selection = selected
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut source = franken_ocr::page_source::PageSource::from_open_pdf(Arc::clone(&pdf.pages))
+        .select(Some(&selection))?;
+    let document = engine.model.recognize_document(
+        &mut source,
+        &franken_ocr::DocumentOptions::default(),
+        &mut |_| {},
+        None,
+    )?;
+    if let Some(skipped) = document.skipped.first() {
+        return Err(FocrError::InputDecode(format!(
+            "PDF page {}: {}", skipped.page, skipped.reason
+        )));
+    }
+    let output = document.markdown;
     let page_bodies = split_cross_page_output(&output, selected.len())?;
     let pages = selected
         .iter()

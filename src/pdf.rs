@@ -161,6 +161,12 @@ impl PdfPages {
         })
     }
 
+    /// SHA-256 of the source file bytes used to open this document.
+    #[must_use]
+    pub fn source_sha256(&self) -> &[u8; 32] {
+        &self.source_sha256
+    }
+
     /// Number of pages.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -272,7 +278,22 @@ impl PdfPages {
     /// [`FocrError::InputDecode`] for an unsupported codec, color space, vector
     /// operator or font, or for a page without renderable content.
     pub fn render(&self, idx: usize) -> FocrResult<DynamicImage> {
-        self.raster(idx, true)?.ok_or_else(|| {
+        self.render_page(idx, vector::Resolution::PagePoints)
+    }
+
+    /// Render an OCR input page. Isolated scans and exact scan grids keep their
+    /// native pixels. Vector and mixed content is painted at up to 300 DPI,
+    /// reducing the resolution of large sheets to fit the page pixel budget.
+    /// Pixel coordinates in recognition results refer to this returned raster.
+    ///
+    /// # Errors
+    /// As [`Self::render`] for invalid page indices and unsupported page content.
+    pub fn render_for_ocr(&self, idx: usize) -> FocrResult<DynamicImage> {
+        self.render_page(idx, vector::Resolution::Ocr)
+    }
+
+    fn render_page(&self, idx: usize, resolution: vector::Resolution) -> FocrResult<DynamicImage> {
+        self.raster(idx, Some(resolution))?.ok_or_else(|| {
             FocrError::InputDecode(format!(
                 "PDF page {} has no image XObject painted on it; use focr pdf-text for embedded text, or \
                  rasterize with pdftoppm and pass the page images for visual OCR",
@@ -287,10 +308,10 @@ impl PdfPages {
     /// # Errors
     /// As [`Self::render`] for invalid page indices and undecodable scans.
     pub fn render_scan(&self, idx: usize) -> FocrResult<Option<DynamicImage>> {
-        self.raster(idx, false)
+        self.raster(idx, None)
     }
 
-    fn raster(&self, idx: usize, allow_vector: bool) -> FocrResult<Option<DynamicImage>> {
+    fn raster(&self, idx: usize, resolution: Option<vector::Resolution>) -> FocrResult<Option<DynamicImage>> {
         let page_id = *self.pages.get(idx).ok_or_else(|| {
             FocrError::InputDecode(format!(
                 "PDF page index {idx} out of range ({})",
@@ -298,7 +319,7 @@ impl PdfPages {
             ))
         })?;
 
-        scan::render(&self.doc, page_id, allow_vector)
+        scan::render(&self.doc, page_id, resolution)
             .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e:#}", idx + 1)))
     }
 }

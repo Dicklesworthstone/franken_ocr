@@ -22,7 +22,29 @@ use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use ttf_parser::{Face, GlyphId, OutlineBuilder, cff};
 
-const SUPERSAMPLE: u32 = 4;
+#[derive(Clone, Copy)]
+pub(super) enum Resolution {
+    PagePoints,
+    Ocr,
+}
+
+impl Resolution {
+    // Keep the sampling grid at roughly four samples per point in each
+    // direction. The legacy preview averages these into point-sized pixels.
+    // At OCR resolution most of this detail can go directly to the model.
+    fn sampling(self, width: f64, height: f64) -> (f64, u32) {
+        if let Self::Ocr = self {
+            for dpi in [300.0, 240.0, 216.0, 144.0, 108.0] {
+                let scale = dpi / 72.0;
+                let pixels = (width * scale).ceil() * (height * scale).ceil();
+                if pixels <= MAX_VECTOR_OUTPUT_PIXELS as f64 {
+                    return (scale, if scale >= 3.0 { 1 } else { 2 });
+                }
+            }
+        }
+        (1.0, 4)
+    }
+}
 const MAX_VECTOR_OUTPUT_PIXELS: u64 = 1 << 24;
 const MAX_VECTOR_WORKING_BYTES: u64 = 1 << 28;
 const MAX_VECTOR_PATH_SEGMENTS: usize = 2_000_000;
@@ -531,6 +553,8 @@ struct SupersampledRaster {
     high_width: u32,
     high_height: u32,
     bounds: [f64; 4],
+    samples_per_point: f64,
+    samples_per_pixel: u32,
     channels: usize,
     paint: [u8; 3],
     ink: Vec<u8>,
@@ -538,15 +562,18 @@ struct SupersampledRaster {
 }
 
 impl SupersampledRaster {
-    fn new(bounds: [f64; 4], color: bool) -> Result<Self, String> {
+    fn new(bounds: [f64; 4], color: bool, resolution: Resolution) -> Result<Self, String> {
         if !bounds.into_iter().all(f64::is_finite)
             || bounds[2] <= bounds[0]
             || bounds[3] <= bounds[1]
         {
             return Err(format!("invalid vector page bounds {bounds:?}"));
         }
-        let width = ceil_dimension(bounds[2] - bounds[0], "width")?;
-        let height = ceil_dimension(bounds[3] - bounds[1], "height")?;
+        let point_width = bounds[2] - bounds[0];
+        let point_height = bounds[3] - bounds[1];
+        let (scale, samples_per_pixel) = resolution.sampling(point_width, point_height);
+        let width = ceil_dimension(point_width * scale, "width")?;
+        let height = ceil_dimension(point_height * scale, "height")?;
         let output_pixels = u64::from(width)
             .checked_mul(u64::from(height))
             .ok_or_else(|| "vector output pixel count overflow".to_owned())?;
@@ -556,10 +583,10 @@ impl SupersampledRaster {
             ));
         }
         let high_width = width
-            .checked_mul(SUPERSAMPLE)
+            .checked_mul(samples_per_pixel)
             .ok_or_else(|| "vector supersample width overflow".to_owned())?;
         let high_height = height
-            .checked_mul(SUPERSAMPLE)
+            .checked_mul(samples_per_pixel)
             .ok_or_else(|| "vector supersample height overflow".to_owned())?;
         let working_pixels = u64::from(high_width)
             .checked_mul(u64::from(high_height))
@@ -579,6 +606,8 @@ impl SupersampledRaster {
             high_width,
             high_height,
             bounds,
+            samples_per_point: scale * f64::from(samples_per_pixel),
+            samples_per_pixel,
             channels: channels as usize,
             paint: [0; 3],
             ink: vec![0; allocation],
@@ -588,8 +617,8 @@ impl SupersampledRaster {
 
     fn device_point(&self, point: Point) -> Point {
         Point {
-            x: (point.x - self.bounds[0]) * f64::from(SUPERSAMPLE),
-            y: (self.bounds[3] - point.y) * f64::from(SUPERSAMPLE),
+            x: (point.x - self.bounds[0]) * self.samples_per_point,
+            y: (self.bounds[3] - point.y) * self.samples_per_point,
         }
     }
 
@@ -753,9 +782,9 @@ impl SupersampledRaster {
         // sample centers and disappear; the half-sample floor is the bounded
         // coverage analogue of PDF hairline painting.
         let radius = if width == 0.0 {
-            f64::from(SUPERSAMPLE) * 0.5
+            f64::from(self.samples_per_pixel) * 0.5
         } else {
-            (width * f64::from(SUPERSAMPLE) * 0.5).max(0.5)
+            (width * self.samples_per_point * 0.5).max(0.5)
         };
         let segment_dx = end.x - start.x;
         let segment_dy = end.y - start.y;
@@ -883,7 +912,7 @@ impl SupersampledRaster {
 
     fn draw_page_disk(&mut self, center: Point, radius: f64) -> Result<(), String> {
         let center = self.device_point(center);
-        let radius = (radius * f64::from(SUPERSAMPLE)).max(0.5);
+        let radius = (radius * self.samples_per_point).max(0.5);
         let min_x = ((center.x - radius).floor() as i64).max(0);
         let max_x =
             ((center.x + radius).ceil() as i64).min(i64::from(self.high_width).saturating_sub(1));
@@ -951,29 +980,39 @@ impl SupersampledRaster {
         Ok(())
     }
 
-    fn finish(self) -> Result<DynamicImage, String> {
+    fn finish(mut self) -> Result<DynamicImage, String> {
         let channels = self.channels;
-        let samples = SUPERSAMPLE * SUPERSAMPLE;
-        let mut output = Vec::with_capacity(self.width as usize * self.height as usize * channels);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let mut ink = [0_u32; 3];
-                for sy in 0..SUPERSAMPLE {
-                    // Dimensions and byte count were checked before allocation.
-                    let row = (y * SUPERSAMPLE + sy) as usize * self.high_width as usize;
-                    let start = (row + (x * SUPERSAMPLE) as usize) * channels;
-                    let end = start + SUPERSAMPLE as usize * channels;
-                    for pixel in self.ink[start..end].chunks_exact(channels) {
-                        for (sum, &value) in ink.iter_mut().zip(pixel) {
-                            *sum += u32::from(value);
+        let factor = self.samples_per_pixel;
+        let output = if factor == 1 {
+            for byte in &mut self.ink {
+                *byte = 255 - *byte;
+            }
+            self.ink
+        } else {
+            let samples = factor * factor;
+            let mut output =
+                Vec::with_capacity(self.width as usize * self.height as usize * channels);
+            for y in 0..self.height {
+                for x in 0..self.width {
+                    let mut ink = [0_u32; 3];
+                    for sy in 0..factor {
+                        // Dimensions and byte count were checked before allocation.
+                        let row = (y * factor + sy) as usize * self.high_width as usize;
+                        let start = (row + (x * factor) as usize) * channels;
+                        let end = start + factor as usize * channels;
+                        for pixel in self.ink[start..end].chunks_exact(channels) {
+                            for (sum, &value) in ink.iter_mut().zip(pixel) {
+                                *sum += u32::from(value);
+                            }
                         }
                     }
-                }
-                for sum in &ink[..channels] {
-                    output.push((255 - (sum + samples / 2) / samples) as u8);
+                    for sum in &ink[..channels] {
+                        output.push((255 - (sum + samples / 2) / samples) as u8);
+                    }
                 }
             }
-        }
+            output
+        };
         if channels == 1 {
             GrayImage::from_raw(self.width, self.height, output).map(DynamicImage::ImageLuma8)
         } else {
@@ -1273,11 +1312,12 @@ pub(super) fn check_page(doc: &Document, page: &Dictionary) -> anyhow::Result<()
 
 /// Render the exact vector/text content dialect emitted by MTDT's score-PDF
 /// writer. The caller owns bounded content decoding and page rotation.
-pub(crate) fn render_mtdt_vector_page(
+pub(super) fn render_page(
     doc: &Document,
     page_id: ObjectId,
     content: &Content<Vec<Operation>>,
     bounds: [f64; 4],
+    resolution: Resolution,
 ) -> Result<DynamicImage, String> {
     let expanded = forms::expand(doc, page_id, &content.operations)?;
     let operations = expanded
@@ -1291,7 +1331,7 @@ pub(crate) fn render_mtdt_vector_page(
             matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K")
                 && device_color(&op.operator, &op.operands).is_ok_and(|[r, g, b]| r != g || g != b)
         });
-    let mut raster = SupersampledRaster::new(bounds, color)?;
+    let mut raster = SupersampledRaster::new(bounds, color, resolution)?;
     let mut graphics = GraphicsState::default();
     let mut stack = Vec::<(GraphicsState, PersistentTextState)>::new();
     let mut path = PaintPath::default();
@@ -3049,6 +3089,15 @@ mod tests {
     use super::*;
     use crate::pdf::PdfPages;
 
+    fn render_mtdt_vector_page(
+        doc: &Document,
+        page_id: ObjectId,
+        content: &Content<Vec<Operation>>,
+        bounds: [f64; 4],
+    ) -> Result<DynamicImage, String> {
+        render_page(doc, page_id, content, bounds, Resolution::PagePoints)
+    }
+
     fn operation(operator: &str, operands: Vec<Object>) -> Operation {
         Operation::new(operator, operands)
     }
@@ -3446,10 +3495,26 @@ mod tests {
     }
 
     #[test]
+    fn ocr_resolution_respects_the_output_budget_on_large_sheets() {
+        let (letter, _) = Resolution::Ocr.sampling(612., 792.);
+        assert_eq!(letter * 72., 300.);
+        for (width, height) in [(1400., 1400.), (4000., 4000.), (12000., 200.)] {
+            let (scale, _) = Resolution::Ocr.sampling(width, height);
+            assert!(scale >= 1.);
+            let pixels = (width * scale).ceil() * (height * scale).ceil();
+            assert!(pixels <= MAX_VECTOR_OUTPUT_PIXELS as f64);
+        }
+    }
+
+    #[test]
     fn page_pixel_budget_fails_before_allocation() {
-        let error = SupersampledRaster::new([0.0, 0.0, 10_000.0, 10_000.0], false)
-            .err()
-            .expect("oversized page must refuse");
+        let error = SupersampledRaster::new(
+            [0.0, 0.0, 10_000.0, 10_000.0],
+            false,
+            Resolution::PagePoints,
+        )
+        .err()
+        .expect("oversized page must refuse");
         assert!(error.contains("output pixels"), "{error}");
     }
 

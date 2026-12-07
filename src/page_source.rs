@@ -340,13 +340,13 @@ trait Rasterize: Send {
 }
 
 #[cfg(feature = "pdf")]
-impl Rasterize for PdfPages {
+impl Rasterize for std::sync::Arc<PdfPages> {
     fn len(&self) -> usize {
         PdfPages::len(self)
     }
 
     fn render(&self, idx: usize) -> FocrResult<DynamicImage> {
-        PdfPages::render(self, idx)
+        PdfPages::render_for_ocr(self, idx)
     }
 }
 
@@ -452,7 +452,16 @@ impl PageSource {
     /// As [`PdfPages::open`].
     #[cfg(feature = "pdf")]
     pub fn pdf(path: &Path) -> FocrResult<Self> {
-        Ok(Self::new(Box::new(PdfPages::open(path)?)))
+        Ok(Self::from_open_pdf(std::sync::Arc::new(PdfPages::open(
+            path,
+        )?)))
+    }
+
+    /// Walk a parsed PDF lazily, sharing its document data with its owner.
+    #[cfg(feature = "pdf")]
+    #[must_use]
+    pub fn from_open_pdf(pdf: std::sync::Arc<PdfPages>) -> Self {
+        Self::new(Box::new(pdf))
     }
 
     /// The pages of a classic TIFF or BigTIFF at `path`, decoded lazily.
