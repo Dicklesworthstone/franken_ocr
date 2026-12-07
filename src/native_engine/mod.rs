@@ -6764,18 +6764,16 @@ impl OcrModel {
                 self.decoder_cache()?
             };
             let coords = srswa::PageCoords::build(prompt_ids)?;
-            let (hidden, mut state) = decoder::prefill_with_cache_srswa(
+            let (hidden, mut state) = decoder::prefill_srswa(
                 wc,
                 inputs_embeds,
                 &coords,
                 params.entmax_domain,
+                None,
+                decoder::PrefillOutput::Last,
             )?;
             state.set_retire(pass.retire && guard.enabled());
-            DocumentDecoder::Cached {
-                wc,
-                state,
-                hidden: Self::last_hidden_row(&hidden)?,
-            }
+            DocumentDecoder::Cached { wc, state, hidden }
         };
         let logits = self.document_logits(&decoder_state)?;
         progress::emit("prefill", prompt_len as u64, prompt_len as u64);
@@ -9476,7 +9474,9 @@ mod tests {
         let mut interrupted = capped.clone();
         interrupted.finish_reason = FinishReason::Cancelled;
         let error = partial_output(&interrupted, &warnings, &model).expect("cancelled reread");
-        assert!(matches!(error, FocrError::Partial(partial) if partial.cancelled() && partial.pages_out == 5));
+        assert!(
+            matches!(error, FocrError::Partial(partial) if partial.cancelled() && partial.pages_out == 5)
+        );
 
         let two = decode_warnings(&report(vec![PageCap, Marker, Marker, PageCap, Eos]));
         assert_eq!(two.len(), 1);

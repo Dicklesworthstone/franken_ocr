@@ -1579,14 +1579,20 @@ impl OcrModel {
                 let embeds = self.window_embeds(full_ids, 0, &pages)?;
                 let mut state = srswa::SrSwaState::new(router, &coords, page_base(span.lo)?)?;
                 state.domain = params.entmax_domain;
-                let hidden = decoder::extend_with_cache_srswa(wc, &mut state, &embeds, &coords)?;
+                let hidden = decoder::extend_srswa(
+                    wc,
+                    &mut state,
+                    &embeds,
+                    &coords,
+                    decoder::PrefillOutput::Last,
+                )?;
                 timing_log(&format!(
                     "window.recompute {} rows at page base {} {:.2}s",
                     full_ids.len(),
                     span.lo,
                     tp.elapsed().as_secs_f64()
                 ));
-                (full_ids.to_vec(), state, Self::last_hidden_row(&hidden)?, 0)
+                (full_ids.to_vec(), state, hidden, 0)
             }
             WindowStart::Reuse(splice) => {
                 let rewritten = &splice.plan.new_ids;
@@ -1608,7 +1614,13 @@ impl OcrModel {
                 let embeds = self.window_embeds(rewritten, copy_len, &pages)?;
                 // The extend's sampled token is discarded: decode starts from
                 // the forced `<PAGE>` (DR:1069-1077).
-                decoder::extend_with_cache_srswa(wc, &mut state, &embeds, &coords)?;
+                decoder::extend_srswa(
+                    wc,
+                    &mut state,
+                    &embeds,
+                    &coords,
+                    decoder::PrefillOutput::CacheOnly,
+                )?;
                 let text_pages = vec![-1; splice.text.len()];
                 for (cache, rows) in state.layers.iter_mut().zip(&splice.text_rows) {
                     cache.append(&rows.k, &rows.v, &rows.ik, &text_pages)?;

@@ -1158,6 +1158,7 @@ The committed gauntlet bundle stays conservative: its surface lower bound is not
 | `FOCR_DECODE_INT8` | Request the experimental all-int8 Unlimited-OCR decoder. Truthy values require both `FOCR_INT8_ATTN=1` and `FOCR_INT8_LMHEAD=1`; otherwise the command fails with a usage error. The default is the conservative recipe path. |
 | `FOCR_INT8_ATTN` | Independent accuracy gate for int8 attention q/k/v/o weights. Default off. It does not select the all-int8 decoder by itself. |
 | `FOCR_INT8_LMHEAD` | Independent accuracy gate for int8 `lm_head`. Default off. It does not select the all-int8 decoder by itself. |
+| `FOCR_PREFILL_CHUNK` | Limit prefill to this many new prompt tokens per pass. For Unlimited-OCR-2, the limit applies to both fresh prompts and extensions of cached document windows. Unset uses one pass. An empty, zero or invalid value selects 256 tokens. |
 | `FOCR_DECODE_STATELESS` | Force the stateless re-prefill decoder, kept as a parity oracle for the cached decode path. |
 | `FOCR_DECODE_F32` | Unlimited-OCR (v1 and v2): decode on an all-f32 cache (FFN/expert weights widened to f32 instead of int8), the cached path that reproduces the f32 reference's ids. Needs the raw checkpoint, not a quantized artifact, and excludes `FOCR_DECODE_STATELESS` and `FOCR_DECODE_INT8`. Slower than the default and far faster than stateless. |
 | `FOCR_QKV_FUSED` | Controls fused q/k/v projection inside the experimental all-int8 decoder. Default is on within that experiment; set `0`, `off`, `false`, or `no` for its older three-call comparison path. |

@@ -1681,11 +1681,17 @@ pub fn prefill_with_cache_chunked(
 
     // Intercept (k, v) to seed the ring cache's reference block before the
     // prefill SDPA.
-    let x = prefill_layers(wc, inputs_embeds.clone(), &rope, |layer, _, q, k, v| {
-        let (kh, vh) = token_major_to_head_major(k, v, seq, num_heads, head_dim)?;
-        caches[layer].record_prefill(&kh, &vh, seq)?;
-        prefill_attention(q, k, v, num_heads, head_dim)
-    })?;
+    let x = prefill_layers(
+        wc,
+        inputs_embeds.clone(),
+        &rope,
+        PrefillOutput::All,
+        |layer, _, q, k, v| {
+            let (kh, vh) = token_major_to_head_major(k, v, seq, num_heads, head_dim)?;
+            caches[layer].record_prefill(&kh, &vh, seq)?;
+            prefill_attention(q, k, v, num_heads, head_dim)
+        },
+    )?;
     Ok((x, caches))
 }
 
@@ -1709,7 +1715,7 @@ pub fn prefill_with_cache_srswa(
     coords: &srswa::PageCoords,
     domain: srswa::EntmaxDomain,
 ) -> FocrResult<(Mat, srswa::SrSwaState)> {
-    prefill_srswa(wc, inputs_embeds, coords, domain, None)
+    prefill_srswa(wc, inputs_embeds, coords, domain, None, PrefillOutput::All)
 }
 
 /// [`prefill_with_cache_srswa`] with the state's routing trace
@@ -1725,15 +1731,23 @@ pub fn prefill_with_cache_srswa_traced(
     domain: srswa::EntmaxDomain,
 ) -> FocrResult<(Mat, srswa::SrSwaState)> {
     let trace = srswa::SrSwaTrace::new(config::NUM_HIDDEN_LAYERS);
-    prefill_srswa(wc, inputs_embeds, coords, domain, Some(trace))
+    prefill_srswa(
+        wc,
+        inputs_embeds,
+        coords,
+        domain,
+        Some(trace),
+        PrefillOutput::All,
+    )
 }
 
-fn prefill_srswa(
+pub(super) fn prefill_srswa(
     wc: &DecoderWeightCache,
     inputs_embeds: &Mat,
     coords: &srswa::PageCoords,
     domain: srswa::EntmaxDomain,
     trace: Option<srswa::SrSwaTrace>,
+    output: PrefillOutput,
 ) -> FocrResult<(Mat, srswa::SrSwaState)> {
     check_coords("decoder::prefill_with_cache_srswa", inputs_embeds, coords)?;
     // Every input check before any weight is read.
@@ -1741,7 +1755,7 @@ fn prefill_srswa(
     let mut state = srswa::SrSwaState::new(wc.router()?, coords, 0)?;
     state.domain = domain;
     state.trace = trace;
-    let x = extend_with_cache_srswa(wc, &mut state, inputs_embeds, coords)?;
+    let x = extend_srswa(wc, &mut state, inputs_embeds, coords, output)?;
     Ok((x, state))
 }
 
@@ -1761,7 +1775,44 @@ pub fn extend_with_cache_srswa(
     inputs_embeds: &Mat,
     coords: &srswa::PageCoords,
 ) -> FocrResult<Mat> {
-    extend_with_cache_srswa_chunked(wc, state, inputs_embeds, coords, prefill_chunk_size())
+    extend_srswa(wc, state, inputs_embeds, coords, PrefillOutput::All)
+}
+
+/// Hidden rows the caller will consume. A reused window starts from a forced
+/// page marker and needs only the KV and index keys of its prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefillOutput {
+    All,
+    Last,
+    CacheOnly,
+}
+
+impl PrefillOutput {
+    fn select(self, rows: Mat) -> FocrResult<Mat> {
+        match self {
+            Self::All => Ok(rows),
+            Self::Last if rows.rows == 1 => Ok(rows),
+            Self::Last => super::OcrModel::last_hidden_row(&rows),
+            Self::CacheOnly => Ok(Mat::zeros(0, rows.cols)),
+        }
+    }
+}
+
+pub(super) fn extend_srswa(
+    wc: &DecoderWeightCache,
+    state: &mut srswa::SrSwaState,
+    inputs_embeds: &Mat,
+    coords: &srswa::PageCoords,
+    output: PrefillOutput,
+) -> FocrResult<Mat> {
+    extend_with_cache_srswa_chunked(
+        wc,
+        state,
+        inputs_embeds,
+        coords,
+        prefill_chunk_size(),
+        output,
+    )
 }
 
 /// Cached SR-SWA prefill with the row budget supplied explicitly. Each chunk
@@ -1773,6 +1824,7 @@ fn extend_with_cache_srswa_chunked(
     inputs_embeds: &Mat,
     coords: &srswa::PageCoords,
     chunk: Option<usize>,
+    output: PrefillOutput,
 ) -> FocrResult<Mat> {
     check_embeds("decoder::extend_with_cache_srswa", inputs_embeds)?;
     let router = wc.router()?;
@@ -1803,28 +1855,36 @@ fn extend_with_cache_srswa_chunked(
     }
     let rope_pages = coords.rope_pages(state.page.page_base());
     let prompt = srswa::PrefillPrompt::new(coords, start);
-    let mut run = |x: Mat, offset: usize| {
+    let mut run = |x: Mat, offset: usize, wanted: PrefillOutput| {
         let span = start + offset..start + offset + x.rows;
         let rope = srswa::page2d_rope_table(&coords.tok_pos[span.clone()], &rope_pages[span]);
-        prefill_layers(wc, x, &rope, |layer, normed, q, k, v| {
+        prefill_layers(wc, x, &rope, wanted, |layer, normed, q, k, v| {
             let rows = srswa::LayerRows { normed, q, k, v };
             state.prefill_chunk(layer, &router[layer], rows, &rope, &prompt)
         })
     };
     let Some(chunk) = chunk.filter(|&size| size.max(1) < inputs_embeds.rows) else {
-        return run(inputs_embeds.clone(), 0);
+        return run(inputs_embeds.clone(), 0, output);
     };
     let cols = inputs_embeds.cols;
-    let mut hidden = Vec::with_capacity(inputs_embeds.data.len());
+    let mut hidden = Vec::new();
+    if output == PrefillOutput::All {
+        hidden.reserve_exact(inputs_embeds.data.len());
+    }
     for (lo, hi) in prefill_chunk_bounds(inputs_embeds.rows, chunk) {
         let rows = Mat::from_vec(
             hi - lo,
             cols,
             inputs_embeds.data[lo * cols..hi * cols].to_vec(),
         );
-        hidden.append(&mut run(rows, lo)?.data);
+        let wanted = if output == PrefillOutput::Last && hi < inputs_embeds.rows {
+            PrefillOutput::CacheOnly
+        } else {
+            output
+        };
+        hidden.append(&mut run(rows, lo, wanted)?.data);
     }
-    Ok(Mat::from_vec(inputs_embeds.rows, cols, hidden))
+    Ok(Mat::from_vec(hidden.len() / cols, cols, hidden))
 }
 
 /// The 12 cached decoder layers over a prompt or chunk of hidden rows `x`
@@ -1834,6 +1894,7 @@ fn prefill_layers<A>(
     wc: &DecoderWeightCache,
     mut x: Mat,
     rope: &RopeTable,
+    output: PrefillOutput,
     mut attend: A,
 ) -> FocrResult<Mat>
 where
@@ -1847,29 +1908,61 @@ where
         "num_heads*head_dim",
     )?;
     let eps = config::RMS_NORM_EPS;
+    let calibrating = calib::enabled();
     for layer in 0..config::NUM_HIDDEN_LAYERS {
         let cl = &wc.layers[layer];
         let lw = cached_layer_weights(cl);
 
         // Attention sub-block — mirrors `layer_forward`.
         let normed = nn::rms_norm(&x, Some(lw.input_ln), eps)?;
-        if calib::enabled() {
+        if calibrating {
             calib::record_rows(&quant_calib::attn_in_key(layer), &normed.data, normed.cols);
         }
         let (q, k, v) = qkv_with_rope(&normed, &lw, rope, hidden, qkv_dim)?;
         let context = attend(layer, &normed, &q, &k, &v)?;
-        if calib::enabled() {
+        if calibrating {
             calib::record_rows(&quant_calib::o_in_key(layer), &context.data, context.cols);
         }
-        let attn_out = attn_output_proj(&context, lw.o_proj, hidden, qkv_dim)?;
-        let h = add_residual(&x, &attn_out)?;
-
-        // MLP / MoE sub-block (dense layer 0, MoE 1..11) off the cached weights.
-        let normed2 = nn::rms_norm(&h, Some(lw.post_attn_ln), eps)?;
-        let mlp_out = cached_mlp(&cl.mlp, &normed2, calib::enabled().then_some(layer))?;
-        x = add_residual(&h, &mlp_out)?;
+        let wanted = if layer + 1 == config::NUM_HIDDEN_LAYERS {
+            output
+        } else {
+            PrefillOutput::All
+        };
+        x = prefill_layer_output(cl, x, context, wanted, calibrating.then_some(layer))?;
     }
     Ok(x)
+}
+
+/// K/V and router index keys have already been populated when this runs.
+/// The output projection, residual and FFN are independent across token
+/// rows. Calibration still visits every activation before releasing them.
+fn prefill_layer_output(
+    cl: &CachedLayer,
+    x: Mat,
+    context: Mat,
+    output: PrefillOutput,
+    calib_layer: Option<usize>,
+) -> FocrResult<Mat> {
+    let required = if calib_layer.is_some() {
+        PrefillOutput::All
+    } else {
+        output
+    };
+    if required == PrefillOutput::CacheOnly {
+        return Ok(Mat::zeros(0, config::HIDDEN_SIZE));
+    }
+    let x = required.select(x)?;
+    let context = required.select(context)?;
+    let projected = attn_output_proj(
+        &context,
+        &cl.o_proj,
+        config::HIDDEN_SIZE,
+        config::NUM_ATTENTION_HEADS * config::HEAD_DIM,
+    )?;
+    let h = add_residual(&x, &projected)?;
+    let normed = nn::rms_norm(&h, Some(&cl.post_attn_ln), config::RMS_NORM_EPS)?;
+    let ffn = cached_mlp(&cl.mlp, &normed, calib_layer)?;
+    output.select(add_residual(&h, &ffn)?)
 }
 
 /// One incremental decode step over the per-layer [`RingCache`]s
@@ -5328,6 +5421,53 @@ mod tests {
 
     // ── Chunked prefill kill-switch + tiling (FOCR_PREFILL_CHUNK, bd-1azu.9) ──────
 
+    #[test]
+    fn terminal_prefill_outputs_equal_the_all_row_projection_and_ffn() {
+        let width = config::HIDDEN_SIZE;
+        let values = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| ((i * 17 + seed) % 127) as f32 / 1024.0 - 0.0625)
+                .collect()
+        };
+        let linear =
+            |rows, cols, seed| QLinear::F32(Mat::from_vec(rows, cols, values(rows * cols, seed)));
+        let expert = |seed| {
+            [
+                linear(width, 3, seed),
+                linear(width, 3, seed + 1),
+                linear(3, width, seed + 2),
+            ]
+        };
+        let layer = CachedLayer {
+            input_ln: vec![],
+            post_attn_ln: vec![1.; width],
+            q_proj: vec![],
+            k_proj: vec![],
+            v_proj: vec![],
+            o_proj: values(width * width, 3),
+            mlp: CachedMlpI8::Moe {
+                gate: values(moe::config::N_ROUTED_EXPERTS * width, 7),
+                experts: (0..moe::config::N_ROUTED_EXPERTS).map(expert).collect(),
+                shared: expert(99),
+            },
+        };
+        for rows in [1, 7, 32] {
+            let x = Mat::from_vec(rows, width, values(rows * width, 17));
+            let context = Mat::from_vec(rows, width, values(rows * width, 53));
+            let run = |out, calib| {
+                prefill_layer_output(&layer, x.clone(), context.clone(), out, calib).unwrap()
+            };
+            let all = run(PrefillOutput::All, None);
+            let bits = |row: &[f32]| row.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            for calib in [None, Some(0)] {
+                let last = run(PrefillOutput::Last, calib);
+                assert_eq!(last.shape(), (1, width));
+                assert_eq!(bits(last.row(0)), bits(all.row(rows - 1)));
+                assert_eq!(run(PrefillOutput::CacheOnly, calib).shape(), (0, width));
+            }
+        }
+    }
+
     /// On the committed S1/S2/S3 inputs, compare every prefill hidden bit,
     /// the full first-step logits and the serialized K/V/index keys in each
     /// layer. Matching the cache and logits seeds the same incremental decode.
@@ -5369,13 +5509,17 @@ mod tests {
         for (case, n) in [("S1-page_0009", 1), ("S2-p9_p14_p19", 3), ("S3-p9_p14", 2)] {
             let (embeds, ids) = model.document_inputs(&pages[..n]).unwrap();
             let coords = srswa::PageCoords::build(&ids).unwrap();
-            let run = |chunk| {
+            let run = |chunk, output| {
                 let mut state = srswa::SrSwaState::new(wc.router().unwrap(), &coords, 0).unwrap();
-                let hidden =
-                    extend_with_cache_srswa_chunked(wc, &mut state, &embeds, &coords, chunk)
-                        .unwrap();
-                let logits =
-                    lm_head_cached(wc, &OcrModel::last_hidden_row(&hidden).unwrap()).unwrap();
+                let hidden = extend_with_cache_srswa_chunked(
+                    wc, &mut state, &embeds, &coords, chunk, output,
+                )
+                .unwrap();
+                let logits = if hidden.rows == 0 {
+                    Mat::zeros(0, 0)
+                } else {
+                    lm_head_cached(wc, &OcrModel::last_hidden_row(&hidden).unwrap()).unwrap()
+                };
                 let layers: Vec<_> = state
                     .layers
                     .iter()
@@ -5387,11 +5531,23 @@ mod tests {
                 let bits = |m: Mat| m.data.into_iter().map(f32::to_bits).collect::<Vec<_>>();
                 (bits(hidden), bits(logits), layers)
             };
-            let expected = run(None);
-            let chunked = run(Some(127));
+            let expected = run(None, PrefillOutput::All);
+            let chunked = run(Some(127), PrefillOutput::All);
             assert!(chunked.0 == expected.0, "{case}: prefill hidden");
             assert!(chunked.1 == expected.1, "{case}: vocabulary logits");
             assert_eq!(chunked.2, expected.2, "{case}: K/V and index keys");
+            for chunk in [None, Some(127)] {
+                let last = run(chunk, PrefillOutput::Last);
+                assert!(
+                    last.0 == expected.0[expected.0.len() - config::HIDDEN_SIZE..],
+                    "{case}: final hidden row"
+                );
+                assert!(last.1 == expected.1, "{case}: final-row logits");
+                assert_eq!(last.2, expected.2, "{case}: final-row cache");
+                let only_cache = run(chunk, PrefillOutput::CacheOnly);
+                assert!(only_cache.0.is_empty() && only_cache.1.is_empty());
+                assert_eq!(only_cache.2, expected.2, "{case}: unsampled prompt cache");
+            }
         }
     }
 
