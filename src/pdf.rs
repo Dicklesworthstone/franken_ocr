@@ -28,7 +28,7 @@
 //!
 //! JPEG 2000 scans are decoded in-process using a pure-Rust codec. The decoder
 //! checks the codestream's dimensions, tile count, and component sample budget.
-//! JBIG2 scans still require external rasterization.
+//! Embedded JBIG2 pages can reference a shared symbol dictionary through /JBIG2Globals.
 //!
 //! Pages without a painted scan can instead use the bounded vector renderer
 //! for paths and embedded Type1C or Identity-H TrueType glyphs. Unsupported
@@ -52,6 +52,8 @@ mod fax_scan;
 mod fonts;
 #[path = "pdf_icc.rs"]
 mod icc;
+#[path = "pdf_jbig2.rs"]
+mod jbig2;
 #[path = "pdf_jpeg.rs"]
 mod jpeg;
 #[path = "pdf_jpx.rs"]
@@ -340,13 +342,30 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage, space: Option<&Object>) 
     }
     let ranges = samples::ranges(doc, img.origin_dict)?;
 
-    match terminal {
+    let samples = match terminal {
         "DCTDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
-            jpeg::decode(&bytes, doc, space, color_space, &ranges, width, height)
+            return jpeg::decode(&bytes, doc, space, color_space, &ranges, width, height);
         }
-        "JBIG2Decode" => Err("unsupported JBIG2Decode scan; rasterize this PDF out of band and retry".into()),
-
+        "JBIG2Decode" => {
+            if bpc != 1 {
+                return Err("JBIG2Decode requires BitsPerComponent 1".into());
+            }
+            let single_component = match color_space {
+                "DeviceGray" | "CalGray" | "Indexed" | "I" => true,
+                "ICCBased" => {
+                    let profile = icc::profile(doc, space)?.ok_or("missing ICCBased profile")?;
+                    icc::components(doc, profile)? == 1
+                }
+                _ => false,
+            };
+            if !single_component {
+                return Err(format!("JBIG2Decode requires a single sample per pixel, got {color_space}"));
+            }
+            let bytes = codec_payload(doc, img, &filters)?;
+            let params = filter_params(doc, img.origin_dict, filters.len() - 1)?;
+            jbig2::decode(doc, &bytes, params, width, height)?
+        }
         "CCITTFaxDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
             let params = filter_params(doc, img.origin_dict, filters.len() - 1)?;
@@ -356,29 +375,25 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage, space: Option<&Object>) 
             } else {
                 decode_ccitt_g4(&bytes, params, width, height)?
             };
-            samples::map_decoded_image(image, color_space, &ranges)
+            return samples::map_decoded_image(image, color_space, &ranges);
         }
-
         "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "ASCII85Decode" | "A85"
         | "ASCIIHexDecode" | "AHx" | "RunLengthDecode" | "RL" | "" => {
             let cap = expected_sample_cap(width, height, bpc, color_space);
             let sized = expected_sample_bytes(width, height, bpc, color_space);
-            let samples = sample_stream(doc, img, &filters, cap, sized)?;
-            // /Indexed samples are palette indices, not color components: expand
-            // them through the base and palette in the resolved color-space array.
-            if color_space == "Indexed" || color_space == "I" {
-                let space = space.ok_or("missing Indexed color space")?;
-                return indexed_to_image(doc, space, &samples, width, height, bpc, &ranges);
-            }
-            if color_space == "ICCBased" {
-                let profile = icc::profile(doc, space)?
-                    .ok_or("ICCBased image without a profile stream")?;
-                return icc::render(doc, profile, samples, (width, height), bpc, &ranges);
-            }
-            raw_samples_to_image(samples, width, height, bpc, color_space, &ranges)
+            sample_stream(doc, img, &filters, cap, sized)?
         }
-        other => Err(format!("unsupported image filter {other}")),
+        other => return Err(format!("unsupported image filter {other}")),
+    };
+    if color_space == "Indexed" || color_space == "I" {
+        let space = space.ok_or("missing Indexed color space")?;
+        return indexed_to_image(doc, space, &samples, width, height, bpc, &ranges);
     }
+    if color_space == "ICCBased" {
+        let profile = icc::profile(doc, space)?.ok_or("ICCBased image without a profile stream")?;
+        return icc::render(doc, profile, samples, (width, height), bpc, &ranges);
+    }
+    raw_samples_to_image(samples, width, height, bpc, color_space, &ranges)
 }
 
 /// A PDF stream applies filters left to right. For a JPEG or fax codec,

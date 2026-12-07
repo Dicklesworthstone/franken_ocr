@@ -88,6 +88,7 @@ image = { version = "0.25", default-features = false, features = [
 # (pure Rust, no FFI); we write the image-codec dispatch ourselves. default-features
 # are off to drop the date/serde/tokio surface (chrono/jiff/time/rayon) the
 # scanned-image path never touches; the mandatory parser+crypto core stays.
+hayro-jbig2 = { version = "0.4.0", default-features = false, features = ["std"], optional = true }
 hayro-jpeg2000 = { version = "0.5.0", default-features = false, features = ["std"], optional = true }
 lopdf = { version = "0.43", default-features = false, optional = true }
 # The image crate uses this same JPEG decoder. PDF CMYK Decode arrays sometimes
@@ -216,7 +217,7 @@ mmap = ["dep:memmap2"]
 # wasm32-unknown-unknown via the target-gated `wasm_js`-featured getrandom dep
 # above, so `--no-default-features --features pdf` is a valid wasm core build
 # (focr-wasm enables it for the playground's scanned-PDF path).
-pdf = ["dep:hayro-jpeg2000", "dep:zune-jpeg", "dep:lopdf", "dep:ttf-parser", "dep:fax", "dep:flate2", "dep:getrandom"]
+pdf = ["dep:hayro-jbig2", "dep:hayro-jpeg2000", "dep:zune-jpeg", "dep:lopdf", "dep:ttf-parser", "dep:fax", "dep:flate2", "dep:getrandom"]
 # Multipage TIFF page sources reuse image's pure-Rust decoder. Keep this
 # separate so the browser's png/jpeg core does not inherit TIFF codecs.
 tiff = ["image/tiff"]
