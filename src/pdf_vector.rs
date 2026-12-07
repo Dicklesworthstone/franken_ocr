@@ -282,6 +282,7 @@ struct GraphicsState {
     clip: Option<Arc<ClipMask>>,
     fill: [u8; 3],
     stroke: [u8; 3],
+    text_paint: TextPaint,
     line_width: f64,
     dash: Vec<f64>,
     dash_phase: f64,
@@ -296,6 +297,7 @@ impl Default for GraphicsState {
             clip: None,
             fill: [0; 3],
             stroke: [0; 3],
+            text_paint: TextPaint::Fill,
             line_width: 1.0,
             dash: Vec::new(),
             dash_phase: 0.0,
@@ -452,6 +454,33 @@ struct TextRenderContext<'a> {
     text: &'a mut TextState,
     raster: &'a mut SupersampledRaster,
     budget: &'a mut RenderBudget,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TextPaint {
+    Fill,
+    Stroke,
+    FillStroke,
+    Invisible,
+}
+
+impl TextRenderContext<'_> {
+    fn paint_glyph(&mut self, path: &PaintPath) -> Result<(), String> {
+        if matches!(
+            self.graphics.text_paint,
+            TextPaint::Fill | TextPaint::FillStroke
+        ) {
+            self.raster.paint = self.graphics.fill;
+            self.raster.fill(path, FillRule::NonZero)?;
+        }
+        if matches!(
+            self.graphics.text_paint,
+            TextPaint::Stroke | TextPaint::FillStroke
+        ) {
+            stroke_current_path(self.raster, path, self.graphics)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1492,9 +1521,23 @@ pub(crate) fn render_mtdt_vector_page(
                     text.layout.rise = one_number(&operation.operands, "Ts")?;
                     Ok(())
                 }
+                "Tr" => {
+                    graphics.text_paint = match operation.operands.as_slice() {
+                        [Object::Integer(0)] => TextPaint::Fill,
+                        [Object::Integer(1)] => TextPaint::Stroke,
+                        [Object::Integer(2)] => TextPaint::FillStroke,
+                        [Object::Integer(3)] => TextPaint::Invisible,
+                        [Object::Integer(4..=7)] => {
+                            return Err("text clipping modes are unsupported".to_owned());
+                        }
+                        _ => {
+                            return Err("Tr expects one integer rendering mode in 0..=7".to_owned());
+                        }
+                    };
+                    Ok(())
+                }
                 "TL" => set_text_leading(&mut text, &operation.operands),
                 "TJ" | "Tj" | "'" | "\"" => {
-                    raster.paint = graphics.fill;
                     let mut context = TextRenderContext {
                         graphics: &graphics,
                         text: &mut text,
@@ -1591,7 +1634,7 @@ fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String
         return Err(format!("text operator {operator} appears outside BT/ET"));
     }
     let color = matches!(operator, "g" | "G" | "rg" | "RG" | "k" | "K");
-    let text_parameter = matches!(operator, "Tf" | "TL" | "Tc" | "Tw" | "Tz" | "Ts");
+    let text_parameter = matches!(operator, "Tf" | "TL" | "Tc" | "Tw" | "Tz" | "Ts" | "Tr");
     if in_text && operator != "ET" && !text_body_operator && !text_parameter && !color {
         return Err(format!(
             "operator {operator} is not admitted inside a vector text object"
@@ -1794,7 +1837,7 @@ fn render_identity_h_true_type(
         }
         context.budget.charge_complete_path(&glyph_path)?;
         if outlined {
-            context.raster.fill(&glyph_path, FillRule::NonZero)?;
+            context.paint_glyph(&glyph_path)?;
         }
         // Identity-H consumes exactly two bytes per code. PDF word spacing
         // applies only to the single-byte string code 0x20.
@@ -1861,7 +1904,7 @@ fn render_simple_type1c(
         }
         context.budget.charge_complete_path(&glyph_path)?;
         match outline {
-            Ok(_) => context.raster.fill(&glyph_path, FillRule::NonZero)?,
+            Ok(_) => context.paint_glyph(&glyph_path)?,
             Err(ttf_parser::CFFError::ZeroBBox) => {}
             Err(error) => {
                 return Err(format!(
@@ -3587,6 +3630,49 @@ mod tests {
         let expected = render_with_text_content(pdf, positioned);
         assert!(expected.as_raw().contains(&0));
         assert_eq!(render_with_text_content(pdf, layout), expected);
+    }
+
+    #[test]
+    fn text_render_modes_use_graphics_state_and_keep_invisible_advances() {
+        let pdf = type1c_pdf(false);
+        let layout = b"
+            2 w 0.5 g 0 G BT /F1 20 Tf 8 70 Td
+            1 Tr <00> Tj 2 Tr <00> Tj 3 Tr <00> Tj 0 Tr <00> Tj ET
+            1 Tr q 3 Tr Q BT 12 30 Td <00> Tj ET";
+        // The fixture's glyph is a 500x700 design-unit rectangle. The
+        // invisible glyph must advance by 10 points while leaving no ink.
+        let paths = b"
+            2 w 0.5 g 0 G
+            8 70 10 14 re S 18 70 10 14 re B 38 70 10 14 re f
+            12 30 10 14 re S";
+        let expected = render_with_text_content(&pdf, paths);
+        let page = render_with_text_content(&pdf, layout);
+        for (x, y, gray) in [
+            (8, 22, 0),
+            (12, 22, 255), // stroke only
+            (18, 22, 0),
+            (24, 22, 128), // stroke and fill
+            (32, 22, 255),
+            (42, 22, 128), // invisible advance, then fill
+            (12, 62, 0),
+            (17, 62, 255), // restored stroke-only mode
+        ] {
+            assert_eq!(page.get_pixel(x, y), expected.get_pixel(x, y));
+            assert_eq!(page.get_pixel(x, y).0, [gray]);
+        }
+    }
+
+    #[test]
+    fn clipping_text_refuses_before_silently_painting() {
+        let content = Content {
+            operations: vec![operation("BT", vec![]), operation("Tr", vec![7.into()])],
+        };
+        let err = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 8., 8.])
+            .unwrap_err();
+        assert!(
+            err.contains("operation 1 (Tr)") && err.contains("text clipping"),
+            "{err}"
+        );
     }
 
     #[test]
