@@ -369,9 +369,10 @@ pub fn recognize(
     let cfg = super::decoder_qwen2::DecoderConfig::onechart();
     // OQ-D7: the learned position table has 4096 usable rows — hard-stop.
     let max_new = max_new.min(4096usize.saturating_sub(embeds.rows));
-    let ids = super::decoder_qwen2::generate_greedy_kvcache(
+    let ids = super::decoder_qwen2::generate_greedy_kvcache_with_table(
         weights,
         &cfg,
+        Some(&statics.embed),
         &embeds,
         max_new,
         crate::tokenizer::special_opt::BOS_EOS,
@@ -488,9 +489,10 @@ pub fn recognize_batch(
     ));
     let tg = Instant::now();
     let cfg = super::decoder_qwen2::DecoderConfig::onechart();
-    let id_streams = super::decoder_qwen2::generate_greedy_batched(
+    let id_streams = super::decoder_qwen2::generate_greedy_batched_with_table(
         weights,
         &cfg,
+        Some(&statics.embed),
         &embeds_list,
         &caps,
         crate::tokenizer::special_opt::BOS_EOS,

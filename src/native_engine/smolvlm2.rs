@@ -274,8 +274,14 @@ pub fn recognize(
     // Clamp to the architectural position budget net of the prompt (upstream
     // has no config max_new; the RoPE table stops at max_position 8192).
     let max_new = max_new.min(MAX_POSITION.saturating_sub(inputs_embeds.rows));
-    let ids =
-        decoder_qwen2::generate_greedy_kvcache(weights, &cfg, &inputs_embeds, max_new, EOS_ID)?;
+    let ids = decoder_qwen2::generate_greedy_kvcache_with_table(
+        weights,
+        &cfg,
+        Some(&statics.embed),
+        &inputs_embeds,
+        max_new,
+        EOS_ID,
+    )?;
     super::timing_log(&format!(
         "  smolvlm2.generate {} tokens {:.2}s",
         ids.len(),
@@ -318,8 +324,14 @@ pub fn recognize_batch(
     ));
     let tg = Instant::now();
     let cfg = DecoderConfig::smolvlm2();
-    let id_streams =
-        decoder_qwen2::generate_greedy_batched(weights, &cfg, &embeds_list, &caps, EOS_ID)?;
+    let id_streams = decoder_qwen2::generate_greedy_batched_with_table(
+        weights,
+        &cfg,
+        Some(&statics.embed),
+        &embeds_list,
+        &caps,
+        EOS_ID,
+    )?;
     super::timing_log(&format!(
         "  smolvlm2.generate(batch of {}) {} tokens {:.2}s",
         imgs.len(),

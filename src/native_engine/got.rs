@@ -292,8 +292,14 @@ pub fn recognize(
     cfg.no_repeat_ngram_size = no_repeat_ngram_override(cfg.no_repeat_ngram_size);
     // The O(n)-per-token KV-cache decode (B9): one seeding prefill then a full-causal
     // decode step per token, all int8 GEMMs through the n-parallel `gemv`.
-    let ids =
-        decoder_qwen2::generate_greedy_kvcache(weights, &cfg, &inputs_embeds, max_new, EOS_ID)?;
+    let ids = decoder_qwen2::generate_greedy_kvcache_with_table(
+        weights,
+        &cfg,
+        Some(&statics.embed),
+        &inputs_embeds,
+        max_new,
+        EOS_ID,
+    )?;
     super::timing_log(&format!(
         "  got.generate {} tokens {:.2}s",
         ids.len(),
@@ -341,8 +347,14 @@ pub fn recognize_batch(
     let mut cfg = DecoderConfig::got_ocr2();
     cfg.no_repeat_ngram_size = no_repeat_ngram_override(cfg.no_repeat_ngram_size);
     let caps = vec![max_new; embeds_list.len()];
-    let id_streams =
-        decoder_qwen2::generate_greedy_batched(weights, &cfg, &embeds_list, &caps, EOS_ID)?;
+    let id_streams = decoder_qwen2::generate_greedy_batched_with_table(
+        weights,
+        &cfg,
+        Some(&statics.embed),
+        &embeds_list,
+        &caps,
+        EOS_ID,
+    )?;
     super::timing_log(&format!(
         "  got.generate(batch of {}) {} tokens {:.2}s",
         imgs.len(),

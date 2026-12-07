@@ -41,6 +41,7 @@ use super::tensor::{Mat, QInt8, WeightLayout};
 use super::weights::{DType, Weights};
 use crate::error::{FocrError, FocrResult};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -971,7 +972,7 @@ impl AttnW {
 /// Add the learned absolute-position rows (Opt) to `x` in place: token `i`
 /// (absolute position `start + i`) gains table row `start + i + offset`
 /// (census §4: offset 2; OQ-D7 enforces the table bound loudly).
-fn add_learned_positions(x: &mut Mat, w: &GotDecodeWeights, start: usize) -> FocrResult<()> {
+fn add_learned_positions(x: &mut Mat, w: &GotDecodeWeights<'_>, start: usize) -> FocrResult<()> {
     let Some((table, offset)) = &w.embed_positions else {
         return Ok(());
     };
@@ -1038,7 +1039,7 @@ fn concat_qkv(q: &QInt8, k: &QInt8, v: &QInt8) -> QInt8 {
 }
 
 /// The whole GOT decoder's decode-time weights (pre-loaded once for a generation).
-struct GotDecodeWeights {
+struct GotDecodeWeights<'a> {
     layers: Vec<GotLayerW>,
     final_norm: Vec<f32>,
     /// Model-level LayerNorm bias — `Some` for the Opt family only.
@@ -1047,7 +1048,7 @@ struct GotDecodeWeights {
     embed_positions: Option<(Vec<f32>, usize)>,
     /// `embed_tokens` `[vocab, hidden]`, row-major — the per-token embed lookup
     /// (also the lm_head SOURCE when the arch ties them; see `untied_head`).
-    embed: Vec<f32>,
+    embed: Cow<'a, [f32]>,
     /// The UNTIED lm_head `[vocab, hidden]` when `cfg.lm_head` names one
     /// (SmolVLM2); `None` = tied (the head reads `embed`). LOAD-BEARING for the
     /// int8 lever: the top-K f32 refine must recompute against THIS matrix —
@@ -1062,7 +1063,7 @@ struct GotDecodeWeights {
     cfg: DecoderConfig,
 }
 
-impl GotDecodeWeights {
+impl<'a> GotDecodeWeights<'a> {
     /// The lm_head SOURCE matrix `[vocab, hidden]`: the arch's untied head when
     /// it stores one, else the tied embed table. The int8 lever's exact-f32
     /// refine MUST read this (never `embed` directly).
@@ -1070,7 +1071,7 @@ impl GotDecodeWeights {
         self.untied_head.as_deref().unwrap_or(&self.embed)
     }
 
-    fn build(weights: &Weights, cfg: &DecoderConfig) -> FocrResult<Self> {
+    fn build(weights: &Weights, cfg: &DecoderConfig, table: Option<&'a Mat>) -> FocrResult<Self> {
         cfg.validate_gqa()?;
         let (hidden, inter) = (cfg.hidden_size, cfg.intermediate_size);
         let (q_dim, kv_dim) = (cfg.q_dim(), cfg.kv_dim());
@@ -1142,7 +1143,25 @@ impl GotDecodeWeights {
                 },
             });
         }
-        let embed = weights.mat(cfg.embed_tokens)?.data;
+        // The vision pipeline has already widened this exact table to splice
+        // the prompt. Borrow it through decode, including tied-head refinement.
+        // Standalone generation owns the table it reads from the artifact.
+        let embed = match table {
+            Some(table) => {
+                if table.shape() != (cfg.vocab_size, hidden)
+                    || cfg.vocab_size.checked_mul(hidden) != Some(table.data.len())
+                {
+                    return Err(FocrError::FormatMismatch(format!(
+                        "decoder embedding table has shape {:?} with {} elements, expected [{}, {hidden}]",
+                        table.shape(),
+                        table.data.len(),
+                        cfg.vocab_size
+                    )));
+                }
+                Cow::Borrowed(table.data.as_slice())
+            }
+            None => Cow::Owned(weights.mat(cfg.embed_tokens)?.data),
+        };
         // UNTIED head (SmolVLM2): its own [vocab, hidden] tensor; tied (GOT):
         // alias the embed table (never duplicate GOT's ~0.6 GB).
         let untied_head = match cfg.lm_head {
@@ -1220,7 +1239,7 @@ const GOT_LMHEAD_REFINE_K: usize = 256;
 /// The int8 path is made **near-lossless** by [`refine_topk_f32`]: the fast int8 GEMV picks
 /// the top candidates, then those are recomputed in exact f32 so the greedy pick matches the
 /// f32 head (the argmax lives in the int8 top-K with overwhelming probability).
-fn got_lm_head(w: &GotDecodeWeights, x_row: &Mat, eps: f32) -> FocrResult<Vec<f32>> {
+fn got_lm_head(w: &GotDecodeWeights<'_>, x_row: &Mat, eps: f32) -> FocrResult<Vec<f32>> {
     if let Some(fb) = &w.final_norm_bias {
         // Opt: model-level LayerNorm WITH bias, then the (pretransposed) head.
         let normed = nn::layer_norm(x_row, Some(&w.final_norm), Some(fb), eps)?;
@@ -1289,7 +1308,7 @@ fn refine_topk_f32(logits: &mut [f32], normed: &[f32], embed: &[f32], hidden: us
 /// (projected via [`got_lm_head`] on the single last row — the other N-1 rows are never
 /// argmaxed, so we skip the full `[N, vocab]` head GEMM the naive path computed).
 fn forward_prefill_seed(
-    w: &GotDecodeWeights,
+    w: &GotDecodeWeights<'_>,
     inputs_embeds: &Mat,
     caches: &mut [Qwen2KvCache],
 ) -> FocrResult<Vec<f32>> {
@@ -1409,7 +1428,7 @@ fn broadcast_kv(m: &Mat, cfg: &DecoderConfig) -> FocrResult<Mat> {
 /// One decode step over a single token embedding `x: [1, hidden]` at absolute
 /// `position`, appending to `caches`. Returns the `[vocab]` next-token logits.
 fn qwen2_decode_step(
-    w: &GotDecodeWeights,
+    w: &GotDecodeWeights<'_>,
     caches: &mut [Qwen2KvCache],
     x: &Mat,
     position: usize,
@@ -1535,7 +1554,7 @@ impl BatchedQwen2KvCache {
 /// # Errors
 /// Any shape/norm error from the underlying kernels.
 fn qwen2_batched_decode_step(
-    w: &GotDecodeWeights,
+    w: &GotDecodeWeights<'_>,
     caches: &mut BatchedQwen2KvCache,
     active: &[usize],
     xs: &[Mat],
@@ -1682,7 +1701,7 @@ fn qwen2_batched_decode_step(
 ///  * positions mirror the m=1 `caches.n_kv` progression (`prefill_len`,
 ///    then +1 per step — the scheduler's own accounting).
 struct DenseDecoderBatchStep<'w> {
-    w: &'w GotDecodeWeights,
+    w: &'w GotDecodeWeights<'w>,
     caches: BatchedQwen2KvCache,
     eos: u32,
 }
@@ -1766,6 +1785,17 @@ pub fn generate_greedy_batched(
     caps: &[usize],
     eos: u32,
 ) -> FocrResult<Vec<Vec<u32>>> {
+    generate_greedy_batched_with_table(weights, cfg, None, inputs_embeds, caps, eos)
+}
+
+pub(super) fn generate_greedy_batched_with_table(
+    weights: &Weights,
+    cfg: &DecoderConfig,
+    table: Option<&Mat>,
+    inputs_embeds: &[Mat],
+    caps: &[usize],
+    eos: u32,
+) -> FocrResult<Vec<Vec<u32>>> {
     if inputs_embeds.len() != caps.len() {
         return Err(FocrError::Usage(format!(
             "dense batch needs one token cap per page, got {} caps for {} pages",
@@ -1776,14 +1806,14 @@ pub fn generate_greedy_batched(
     if caps.iter().all(|&c| c == 0) {
         return Ok(vec![Vec::new(); inputs_embeds.len()]);
     }
-    let w = GotDecodeWeights::build(weights, cfg)?;
+    let w = GotDecodeWeights::build(weights, cfg, table)?;
     generate_greedy_batched_with(&w, inputs_embeds, caps, eos)
 }
 
 /// [`generate_greedy_batched`] over PRE-BUILT decode weights — the testable
 /// seam (the in-module gate drives synthetic weights through it).
 fn generate_greedy_batched_with(
-    w: &GotDecodeWeights,
+    w: &GotDecodeWeights<'_>,
     inputs_embeds: &[Mat],
     caps: &[usize],
     eos: u32,
@@ -1865,14 +1895,25 @@ pub fn generate_greedy_kvcache(
     max_new: usize,
     eos: u32,
 ) -> FocrResult<Vec<u32>> {
-    let w = GotDecodeWeights::build(weights, cfg)?;
+    generate_greedy_kvcache_with_table(weights, cfg, None, inputs_embeds, max_new, eos)
+}
+
+pub(super) fn generate_greedy_kvcache_with_table(
+    weights: &Weights,
+    cfg: &DecoderConfig,
+    table: Option<&Mat>,
+    inputs_embeds: &Mat,
+    max_new: usize,
+    eos: u32,
+) -> FocrResult<Vec<u32>> {
+    let w = GotDecodeWeights::build(weights, cfg, table)?;
     generate_greedy_kvcache_with(&w, inputs_embeds, max_new, eos)
 }
 
 /// [`generate_greedy_kvcache`] over PRE-BUILT decode weights — the seam the
 /// batched gate compares against (same body, weights built by the caller).
 fn generate_greedy_kvcache_with(
-    w: &GotDecodeWeights,
+    w: &GotDecodeWeights<'_>,
     inputs_embeds: &Mat,
     max_new: usize,
     eos: u32,
@@ -2055,7 +2096,7 @@ mod tests {
     /// A tiny synthetic dense model for a family: 2 layers, hidden 8, 2 heads,
     /// head_dim 4, inner 16, vocab 12 — every code path of the real shapes at
     /// unit-test cost. `f32_attn` keeps its attention high precision.
-    fn synth_weights(family: DecoderFamily, f32_attn: bool) -> GotDecodeWeights {
+    fn synth_weights(family: DecoderFamily, f32_attn: bool) -> GotDecodeWeights<'static> {
         let (hidden, inter, vocab, layers_n) = (8usize, 16usize, 12usize, 2usize);
         let opt = matches!(family, DecoderFamily::Opt);
         let layers = (0..layers_n)
@@ -2122,7 +2163,7 @@ mod tests {
                     2,
                 )
             }),
-            embed,
+            embed: Cow::Owned(embed),
             untied_head: None,
             lm_head: LmHead::F32(Mat::from_vec(hidden, vocab, head_t)),
             cfg: DecoderConfig {
@@ -2149,7 +2190,7 @@ mod tests {
 
     /// Seed one stream's caches with `n` deterministic prefill rows and return
     /// them (stream identity comes from `stream_seed`, so streams differ).
-    fn seed_stream(w: &GotDecodeWeights, n: usize, stream_seed: usize) -> Vec<Qwen2KvCache> {
+    fn seed_stream(w: &GotDecodeWeights<'_>, n: usize, stream_seed: usize) -> Vec<Qwen2KvCache> {
         let kv_dim = w.cfg.kv_dim();
         (0..w.cfg.num_hidden_layers)
             .map(|l| {
@@ -2414,6 +2455,35 @@ mod tests {
         b.build()
     }
 
+    #[test]
+    fn generation_borrows_the_prompt_embedding_table() {
+        use crate::quant::focrq::WriteDType;
+        let cfg = synth_weights(DecoderFamily::QwenLlama, false).cfg;
+        let weights = Weights::from_bytes(tiny_got_blob(|_| WriteDType::QInt8PerChan)).unwrap();
+        let embed = weights.mat(cfg.embed_tokens).unwrap();
+        let borrowed = GotDecodeWeights::build(&weights, &cfg, Some(&embed)).unwrap();
+        assert_eq!(borrowed.embed.as_ptr(), embed.data.as_ptr());
+        assert_eq!(borrowed.head_matrix().as_ptr(), embed.data.as_ptr());
+        let prompt = Mat::from_vec(5, 8, (0..40).map(|i| det_f32(i + 31_337) * 0.3).collect());
+        let standalone = generate_greedy_kvcache(&weights, &cfg, &prompt, 5, u32::MAX).unwrap();
+        assert_eq!(
+            generate_greedy_kvcache_with(&borrowed, &prompt, 5, u32::MAX).unwrap(),
+            standalone,
+        );
+        let batch = generate_greedy_batched_with_table(
+            &weights,
+            &cfg,
+            Some(&embed),
+            std::slice::from_ref(&prompt),
+            &[5],
+            u32::MAX,
+        )
+        .unwrap();
+        assert_eq!(batch, [standalone]);
+        let wrong = Mat::from_vec(1, 1, vec![0.0]);
+        assert!(GotDecodeWeights::build(&weights, &cfg, Some(&wrong)).is_err());
+    }
+
     /// bd-kd75: the KV-cache decode keeps attention in the precision its file
     /// stores. On a tiny GOT-shaped artifact with BF16 attention and int8 FFN
     /// it emits the re-prefill reference's ids ([`linear_auto`] honours stored
@@ -2429,8 +2499,8 @@ mod tests {
         };
         let hybrid = load(|_| WriteDType::Bf16);
         let shipped = load(|_| WriteDType::QInt8PerChan);
-        let wh = GotDecodeWeights::build(&hybrid, &cfg).expect("hybrid build");
-        let ws = GotDecodeWeights::build(&shipped, &cfg).expect("shipped build");
+        let wh = GotDecodeWeights::build(&hybrid, &cfg, None).expect("hybrid build");
+        let ws = GotDecodeWeights::build(&shipped, &cfg, None).expect("shipped build");
         assert!(
             wh.layers
                 .iter()
@@ -2445,7 +2515,7 @@ mod tests {
         let prompt = Mat::from_vec(5, 8, (0..40).map(|i| det_f32(i + 31_337) * 0.3).collect());
         let reference = forward_prefill(&hybrid, &cfg, &prompt).expect("reference");
         let reference = &reference.data[(reference.rows - 1) * reference.cols..];
-        let gap = |w: &GotDecodeWeights| {
+        let gap = |w: &GotDecodeWeights<'_>| {
             let mut caches: Vec<Qwen2KvCache> = (0..cfg.num_hidden_layers)
                 .map(|_| Qwen2KvCache::new(cfg.kv_dim(), prompt.rows))
                 .collect();
@@ -2482,7 +2552,7 @@ mod tests {
                 WriteDType::Bf16
             }
         });
-        let err = GotDecodeWeights::build(&mixed, &cfg)
+        let err = GotDecodeWeights::build(&mixed, &cfg, None)
             .err()
             .expect("mixed q/k/v refused");
         assert!(err.to_string().contains("different precisions"), "{err}");
@@ -2531,7 +2601,7 @@ mod tests {
             final_norm: Vec::new(),
             final_norm_bias: None,
             embed_positions: None,
-            embed: vec![1.0],
+            embed: Cow::Owned(vec![1.0]),
             untied_head: untied,
             lm_head: LmHead::F32(Mat::from_vec(1, 1, vec![0.0])),
             cfg: DecoderConfig::smolvlm2(),
