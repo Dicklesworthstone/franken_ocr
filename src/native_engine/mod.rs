@@ -7408,8 +7408,12 @@ impl OcrModel {
     /// What this model's loaded weights take in memory. The backing is the
     /// authority: a sharded model's path names its index, and an in-memory
     /// model has no file to stat.
-    fn model_memory(&self) -> memory::ModelMemory {
-        memory::ModelMemory::of(&self.weights, self.weights.storage_bytes())
+    fn model_memory(&self) -> FocrResult<memory::ModelMemory> {
+        Ok(memory::ModelMemory::for_decoder(
+            &self.weights,
+            self.weights.storage_bytes(),
+            DocumentPrecision::from_env()?,
+        ))
     }
 
     /// This model's estimated peak for a document in windows of `page_window`
@@ -7418,14 +7422,14 @@ impl OcrModel {
     /// The estimate uses the loaded storage and performs no filesystem reads.
     ///
     /// # Errors
-    /// Currently infallible for an already-loaded model.
+    /// Invalid or conflicting decoder precision settings.
     pub fn estimate_peak_bytes(
         &self,
         page_window: usize,
         tokens_per_page: usize,
     ) -> FocrResult<memory::Estimate> {
         Ok(memory::estimate_peak_bytes(
-            &self.model_memory(),
+            &self.model_memory()?,
             memory::EstimateAssumptions {
                 page_window,
                 tokens_per_page,
@@ -7437,7 +7441,7 @@ impl OcrModel {
     /// The page window [`PageWindow::Auto`] means on this machine.
     fn fitting_page_window(&self) -> FocrResult<usize> {
         let budget = memory::memory_budget()?;
-        let model = self.model_memory();
+        let model = self.model_memory()?;
         let at = |page_window| {
             memory::estimate_peak_bytes(
                 &model,
@@ -10392,7 +10396,7 @@ mod tests {
         // The old index-file accounting admitted this budget even though the
         // loaded shards cannot fit. Exercise the same window selector used by
         // --page-window auto, without a process-global environment override.
-        let mut index_only = model.model_memory();
+        let mut index_only = model.model_memory().expect("model memory");
         index_only.artifact = index_bytes.len() as u64;
         assert!(index_only.artifact < expected);
         let budget = memory::estimate_peak_bytes(&index_only, actual.assumptions).total;

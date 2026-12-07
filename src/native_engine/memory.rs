@@ -9,12 +9,14 @@
 //! where SAM's forward alone adds 2 GB. A page window therefore moves the
 //! estimate far less than the weights do.
 
+use super::DocumentPrecision;
 use super::decoder::config::NUM_HIDDEN_LAYERS;
 use super::srswa::SrSwaLayerCache;
 use super::timing_log;
-use super::weights::Weights;
+use super::weights::{DType, TensorRecord, Weights};
 use super::window::{PER_PAGE_EST_BASE, TAIL_TOKENS};
 use crate::error::{FocrError, FocrResult};
+use crate::quant::recipe::{QuantPolicy, classify};
 
 #[cfg(target_os = "linux")]
 #[path = "memory_linux.rs"]
@@ -63,9 +65,9 @@ pub struct ModelMemory {
     pub mapped: bool,
     /// SAM, CLIP and the projector, widened to f32.
     pub vision_caches: u64,
-    /// The decoder's attention, norms and `lm_head`, widened to f32.
+    /// Owned decoder cache storage, including widened weights and quantized FFN allocations.
     pub widened_weights: u64,
-    /// The router, widened and held twice: as stored and transposed.
+    /// MoE and selective-attention routers, including cached transposed projections.
     pub router: u64,
 }
 
@@ -73,6 +75,14 @@ impl ModelMemory {
     /// `weights`' memory, for an artifact of `artifact` bytes.
     #[must_use]
     pub fn of(weights: &Weights, artifact: u64) -> Self {
+        Self::for_decoder(weights, artifact, DocumentPrecision::Mixed)
+    }
+
+    pub(super) fn for_decoder(
+        weights: &Weights,
+        artifact: u64,
+        precision: DocumentPrecision,
+    ) -> Self {
         let mut memory = Self {
             artifact,
             mapped: weights.is_mapped(),
@@ -84,10 +94,8 @@ impl ModelMemory {
             let Some(record) = weights.record(name) else {
                 continue;
             };
-            let elements = record.shape.iter().product::<usize>();
-            let widened = u64::try_from(elements)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(4);
+            let elements = record.numel() as u64;
+            let widened = elements.saturating_mul(4);
             if [
                 "model.sam_model.",
                 "model.vision_model.",
@@ -96,17 +104,57 @@ impl ModelMemory {
             .iter()
             .any(|prefix| name.starts_with(prefix))
             {
-                memory.vision_caches += widened;
+                memory.vision_caches = memory.vision_caches.saturating_add(widened);
             } else if name.contains(".dash_router.") || name.contains(".indexer.") {
-                memory.router += widened * 2;
+                let copies = if name.ends_with("_proj.weight") { 2 } else { 1 };
+                memory.router = memory.router.saturating_add(widened.saturating_mul(copies));
+            } else if name.starts_with("model.layers.") && name.ends_with(".mlp.gate.weight") {
+                memory.router = memory.router.saturating_add(widened);
+            } else if classify(name).policy == QuantPolicy::Int8 {
+                let extra = ffn_cache_bytes(record, elements, weights.arch_target(), precision);
+                memory.widened_weights = memory.widened_weights.saturating_add(extra);
             } else if name == "lm_head.weight"
                 || name == "model.norm.weight"
                 || (name.starts_with("model.layers.") && !name.contains(".mlp."))
             {
-                memory.widened_weights += widened;
+                memory.widened_weights = memory.widened_weights.saturating_add(widened);
             }
         }
         memory
+    }
+}
+
+/// Additional resident bytes of one decoder FFN projection. The artifact is
+/// counted separately, including when its bytes back an int8 or int4 view.
+fn ffn_cache_bytes(
+    record: &TensorRecord,
+    elements: u64,
+    arch_target: u8,
+    precision: DocumentPrecision,
+) -> u64 {
+    match precision {
+        DocumentPrecision::Stateless => 0,
+        DocumentPrecision::CachedF32 => elements.saturating_mul(4),
+        DocumentPrecision::Mixed => match record.dtype {
+            // Both the packed nibbles and their inline scales borrow the artifact.
+            DType::QInt4PerGroup => 0,
+            // Generic int8 borrows values and decodes scales. SMMLA-packed
+            // artifacts own their panels or the unpacked row-major copy.
+            DType::QInt8PerChan => {
+                let owned = if arch_target == 1 {
+                    record.byte_len as u64
+                } else {
+                    0
+                };
+                owned.saturating_add(record.scales_len as u64)
+            }
+            // quant_oc_loaded quantizes the raw matrix into owned weights
+            // and one f32 scale per output channel.
+            DType::F32 | DType::F16 | DType::BF16 => {
+                let rows = record.shape.first().copied().unwrap_or(0) as u64;
+                elements.saturating_add(rows.saturating_mul(4))
+            }
+        },
     }
 }
 
@@ -132,7 +180,7 @@ pub struct EstimateBreakdown {
     pub vision_caches: u64,
     /// A vision forward's scratch.
     pub vision_scratch: u64,
-    /// The decoder's widened weights.
+    /// Owned decoder weights, excluding quantized bytes borrowed from the artifact.
     pub widened_weights: u64,
     /// The router.
     pub router: u64,
@@ -429,6 +477,71 @@ mod tests {
         let bytes = kv(10, true);
         assert!(bytes >= rows * ROW, "{bytes}");
         assert!(bytes < (rows + 64) * (ROW + 1024), "{bytes}");
+    }
+
+    #[test]
+    fn raw_expert_cache_is_charged_at_its_inference_precision() {
+        use crate::quant::focrq::{FocrqBuilder, WriteDType};
+        let mut b = FocrqBuilder::new();
+        let projection = "model.layers.1.mlp.experts.0.down_proj.weight";
+        b.add_tensor(projection, WriteDType::Bf16, vec![8, 32], vec![0; 512])
+            .unwrap();
+        b.add_tensor(
+            "model.layers.1.mlp.gate.weight",
+            WriteDType::Bf16,
+            vec![4, 32],
+            vec![0; 256],
+        )
+        .unwrap();
+        let w = Weights::from_bytes(b.build()).unwrap();
+        let mixed = ModelMemory::of(&w, w.storage_bytes());
+        let full = ModelMemory::for_decoder(&w, w.storage_bytes(), DocumentPrecision::CachedF32);
+        assert_eq!(mixed.widened_weights, 8 * 32 + 8 * 4);
+        assert_eq!(full.widened_weights, 8 * 32 * 4);
+        assert_eq!((mixed.router, full.router), (4 * 32 * 4, 4 * 32 * 4));
+        // A memory budget that fits the conservative cache can reject full precision
+        // before the real model builds billions of float weights.
+        let at = |model: &ModelMemory| estimate_peak_bytes(model, assumptions(1, true));
+        assert!(fitting_window(1, at(&mixed).committed(), |_| at(&full)).is_err());
+    }
+
+    #[test]
+    fn converted_expert_payloads_are_charged_only_when_the_cache_owns_bytes() {
+        use crate::quant::focrq::{FocrqBuilder, WriteDType};
+        let build = |arch| {
+            let mut b = FocrqBuilder::new().with_arch_target(arch);
+            b.add_quantized(
+                "model.layers.0.mlp.gate_proj.weight",
+                WriteDType::QInt8PerChan,
+                vec![8, 32],
+                vec![0; 256],
+                vec![0; 32],
+                0,
+                0,
+            )
+            .unwrap();
+            b.add_quantized(
+                "model.layers.1.mlp.experts.0.down_proj.weight",
+                WriteDType::QInt4PerGroup,
+                vec![8, 32],
+                vec![0; 128],
+                vec![0; 64],
+                16,
+                0,
+            )
+            .unwrap();
+            Weights::from_bytes(b.build()).unwrap()
+        };
+        let generic = build(0);
+        let smmla = build(1);
+        assert_eq!(
+            ModelMemory::of(&generic, generic.storage_bytes()).widened_weights,
+            32
+        );
+        assert_eq!(
+            ModelMemory::of(&smmla, smmla.storage_bytes()).widened_weights,
+            32 + 256
+        );
     }
 
     #[test]
