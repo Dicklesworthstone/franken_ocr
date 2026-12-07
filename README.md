@@ -643,6 +643,22 @@ and the run reports a `resume_recompute` warning. When the document finishes,
 both files are removed (`--keep-checkpoint` keeps the checkpoint). `focr doctor`
 lists a stale stdout run with the command that continues it.
 
+`focr ocr book.pdf --page-results pages.ndjson -o book.md` saves each page as
+it finishes. PDF, TIFF and page directories support it, including `--pages`,
+split spreads and windowed `--multi-page` runs. Independent and mapped pages
+include their source page, dimensions, Markdown, raw text and pixel-space
+layout. Skipped pages name the source and error. A v1 cross-page decode streams
+raw bodies with `source_page: null`, then adds `mapped` records only if the
+finished document establishes a one-to-one mapping. Records describe the first
+pass, before capped-page rereads or figure-file rewrites.
+
+Each invocation or model-download retry starts a new section with a `start`
+record. The writer syncs each complete line to disk. Rerunning with the same
+file preserves earlier sections and discards any incomplete trailing line. A
+resumed document can therefore report pages again within its new section.
+An `end` record carries the process outcome and exit code. An unfinished run
+can leave complete pages without an `end` record.
+
 **Tall captures (full-page screenshots).** A full-page browser capture (e.g. the
 Awesome Screenshot extension) is one extremely tall image — 1:4 to 1:10 aspect.
 A single model pass over such an image squashes glyphs below legibility and used

@@ -209,6 +209,10 @@ pub struct OcrArgs {
     /// any other extension (e.g. `.md`) emits markdown. `--json` forces JSON.
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
+    /// Stream recovered page text and layout to an NDJSON file as a PDF,
+    /// TIFF or directory is read. Each rerun appends a new run section.
+    #[arg(long, value_name = "FILE", conflicts_with = "check")]
+    pub page_results: Option<PathBuf>,
     /// Save figure/image regions the model sees but does not transcribe to a
     /// subfolder (default `<output-stem>_figures/`), referenced from the
     /// markdown/JSON. Each figure is a PNG (line-art) or JPG (photo) chosen by
@@ -585,6 +589,7 @@ impl RobotRunArgs {
             request: self.request,
             json: false,
             output: None,
+            page_results: None,
             extract_figures: false,
             figures_dir: None,
             robot: true,
@@ -1593,8 +1598,19 @@ fn choose_figure_format(img: &image::DynamicImage) -> FigureFormat {
 
 /// Encode `img` to `path` in the chosen format — JPG at quality 85, PNG lossless.
 fn write_figure(img: &image::DynamicImage, path: &Path, fmt: FigureFormat) -> FocrResult<()> {
-    let file = std::fs::File::create(path)
+    // Check the open file before truncating it: a user can choose a recovery
+    // stream at the generated name or hard-link a figure path to that stream.
+    let file = std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
         .map_err(|e| FocrError::Other(anyhow::anyhow!("create figure {}: {e}", path.display())))?;
+    file.try_lock()
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("lock figure {}: {e}", path.display())))?;
+    file.set_len(0).map_err(|e| {
+        FocrError::Other(anyhow::anyhow!("truncate figure {}: {e}", path.display()))
+    })?;
     let mut writer = std::io::BufWriter::new(file);
     let enc = |e: image::ImageError| {
         FocrError::Other(anyhow::anyhow!("encode figure {}: {e}", path.display()))
@@ -1896,7 +1912,14 @@ fn run_ocr(args: OcrArgs, robot_mode: bool) -> FocrResult<()> {
     let mut ran = None;
     let check = args.check;
     apply_tuning(args.request.threads, args.request.timing)?;
-    let outcome = run_ocr_inner(args, robot_mode, &mut ran);
+    let mut page_stream = None;
+    let mut outcome = run_ocr_inner(args, robot_mode, &mut ran, &mut page_stream);
+    if let Some(results) = page_stream {
+        results.end(outcome.as_ref().err());
+        if let Some(error) = results.error() {
+            outcome = Err(error);
+        }
+    }
     // A preflight is not a run: `focr runs` is the recognition history.
     if check {
         return outcome;
@@ -2245,6 +2268,7 @@ fn run_ocr_inner(
     args: OcrArgs,
     robot_mode: bool,
     ran: &mut Option<native_engine::ModelIdentity>,
+    page_stream: &mut Option<crate::page_results::PageResults>,
 ) -> FocrResult<()> {
     if args.check && robot_mode {
         return Err(FocrError::Usage(
@@ -2357,6 +2381,29 @@ fn run_ocr_inner(
     let source = is_document
         .then(|| open_page_source(&request))
         .transpose()?;
+    let page_results = if let Some(path) = &args.page_results {
+        let Some(source) = &source else {
+            return Err(FocrError::Usage(
+                "--page-results requires a PDF, TIFF or directory of page images".into(),
+            ));
+        };
+        let mut protected = vec![request.image.as_path()];
+        protected.extend(args.output.as_deref());
+        if let Some(files) = &run_files {
+            protected.extend([files.journal.as_path(), files.checkpoint.as_path()]);
+        }
+        Some(crate::page_results::PageResults::open(
+            path,
+            &args.request.image,
+            &protected,
+            source.source_len(),
+            source.len(),
+            request.multi_page,
+        )?)
+    } else {
+        None
+    };
+    page_stream.clone_from(&page_results);
     let mut early_warnings: Vec<native_engine::RunWarning> = pull_hint.into_iter().collect();
     early_warnings.extend(
         source
@@ -2408,6 +2455,7 @@ fn run_ocr_inner(
                 },
                 plan.as_ref(),
                 run_files.as_ref(),
+                page_results.as_ref(),
             )?;
             document_outcome = outcome;
             figure_error = figs.error;
@@ -2424,6 +2472,7 @@ fn run_ocr_inner(
                     paged_model,
                 },
                 plan.as_ref(),
+                page_results.as_ref(),
             )?;
             document_outcome.independent = ends;
             figure_error = figs.error;
@@ -2502,8 +2551,18 @@ fn run_ocr_inner(
     // decode report comes with the model that ran it, here or in the daemon,
     // so `model` is known whenever there is one. Its journal and checkpoint
     // stay (U2-D4).
-    let partial = if let Some(error) = figure_error {
-        Some(figure_extraction_error(error, &recognition, model.as_ref(), &run_warnings))
+    let mut partial = if let Some(error) = page_results
+        .as_ref()
+        .and_then(crate::page_results::PageResults::error)
+    {
+        Some(error)
+    } else if let Some(error) = figure_error {
+        Some(figure_extraction_error(
+            error,
+            &recognition,
+            model.as_ref(),
+            &run_warnings,
+        ))
     } else {
         model.as_ref().and_then(|model| {
             ends.partial(model, &run_warnings).or_else(|| {
@@ -2605,6 +2664,12 @@ fn run_ocr_inner(
     // robot consumer sees the completion event below.
     if let Some(path) = args.output.as_deref() {
         write_ocr_output(path, &recognition, shape, &figures, extras)?;
+    }
+    if let Some(results) = &page_results {
+        results.end(partial.as_ref());
+        if let Some(error) = results.error() {
+            partial = Some(error);
+        }
     }
     // The document is out, so what could have resumed it is done with. A
     // file left behind costs disk, not the result.
@@ -3166,10 +3231,17 @@ fn open_page_source(request: &OcrRequest) -> FocrResult<PageSource> {
 fn attempt_source(
     opened: &std::cell::Cell<Option<PageSource>>,
     request: &OcrRequest,
+    results: Option<&crate::page_results::PageResults>,
 ) -> FocrResult<PageSource> {
     match opened.take() {
         Some(source) => Ok(source),
-        None => open_page_source(request),
+        None => {
+            let source = open_page_source(request)?;
+            if let Some(results) = results {
+                results.begin()?;
+            }
+            Ok(source)
+        }
     }
 }
 
@@ -3234,6 +3306,7 @@ fn page_progress<'a>(
     bar: &'a progress::Progress,
     noun: &'a str,
     page_count: usize,
+    page_results: Option<&'a crate::page_results::PageResults>,
 ) -> impl FnMut(PageEvent<'_>) + 'a {
     let finished = |page: PageStep| {
         if page.half != Some(Half::Left) {
@@ -3248,6 +3321,9 @@ fn page_progress<'a>(
         }
         PageEvent::Done(page) => finished(page),
         PageEvent::Skipped(page, error) => {
+            if let Some(results) = page_results {
+                results.skipped(page.source_page, page.half, error);
+            }
             report_skipped_page(run, bar, noun, page.source_page, error);
             finished(page);
         }
@@ -3586,6 +3662,7 @@ fn recognize_document_multi_page(
     run: DocumentRun,
     figures: Option<&FigurePlan>,
     files: Option<&native_engine::checkpoint::RunFiles>,
+    page_results: Option<&crate::page_results::PageResults>,
 ) -> FocrResult<(DocumentRecognition, DocumentFigures, DocumentOutcome)> {
     let DocumentRun {
         robot_mode,
@@ -3621,7 +3698,7 @@ fn recognize_document_multi_page(
     options.page_window = request.page_window;
     options.reread_capped = native_engine::reread_capped_requested();
     let document = recognize_with_autodownload(request, robot_mode, |model| {
-        let source = attempt_source(&opened, request)?;
+        let source = attempt_source(&opened, request, page_results)?;
         let model_path = model
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(OcrEngine::model_path);
@@ -3638,6 +3715,7 @@ fn recognize_document_multi_page(
             .is_none()
             .then(|| progress::Progress::new("raster", selected, show_progress));
         let on_item: Box<dyn FnMut(&PageItem) + Send> = {
+            let page_results = page_results.cloned();
             let decode_bar = std::sync::Arc::clone(&decode_bar);
             let mut failed = 0usize;
             Box::new(move |item: &PageItem| {
@@ -3650,6 +3728,9 @@ fn recognize_document_multi_page(
                     && !crate::page_source::is_fatal_to_document(e)
                 {
                     failed += 1;
+                    if let Some(results) = &page_results {
+                        results.skipped(item.source_page, item.half, e);
+                    }
                     let bar = raster_bar.as_ref().unwrap_or(&decode_bar);
                     report_skipped_page(run, bar, noun, item.source_page, e);
                 }
@@ -3699,6 +3780,10 @@ fn recognize_document_multi_page(
         } else {
             None
         };
+        let on_event = match page_results {
+            Some(results) => Some(results.document_sink(on_event)),
+            None => on_event,
+        };
         let out = engine.recognize_document(&model_path, source, &options, on_item, on_event);
         if out.is_ok() {
             decode_bar.finish();
@@ -3707,6 +3792,14 @@ fn recognize_document_multi_page(
         }
         out
     })?;
+    if let Some(results) = page_results
+        && native_engine::model_arch::arch_by_id(document.model.model_id)
+            .is_some_and(|arch| arch.decode_contract().pages.is_none())
+    {
+        for page in &document.pages {
+            results.mapped(page, "mapped");
+        }
+    }
     // The run's finish_reason and decode warnings come from the engine's
     // decode report, as for every other run; its skipped pages were reported
     // as they were read.
@@ -3825,11 +3918,12 @@ fn recognize_document_pages(
     source: PageSource,
     run: DocumentRun,
     figures: Option<&FigurePlan>,
+    page_results: Option<&crate::page_results::PageResults>,
 ) -> FocrResult<(DocumentRecognition, DocumentFigures, IndependentPageEnds)> {
     let opened = std::cell::Cell::new(Some(source));
     let noun = page_noun(request);
     let (source, read, ends) = recognize_with_autodownload(request, run.robot_mode, |model| {
-        let mut source = attempt_source(&opened, request)?;
+        let mut source = attempt_source(&opened, request, page_results)?;
         let page_count = source.source_len();
         let bar = progress::Progress::new("ocr", source.len(), run.show_progress);
         let mut ends = IndependentPageEnds::default();
@@ -3842,8 +3936,8 @@ fn recognize_document_pages(
                 }?;
                 Ok((doc, size))
             },
-            &mut page_progress(run, &bar, noun, page_count),
-            |step, (doc, _)| {
+            &mut page_progress(run, &bar, noun, page_count, page_results),
+            |step, (doc, size)| {
                 let decision = if run.paged_model.is_some()
                     && let Some(report) = engine.take_last_decode_report()
                 {
@@ -3851,6 +3945,11 @@ fn recognize_document_pages(
                 } else {
                     PageDecision::COMPLETE
                 };
+                if decision.include
+                    && let Some(results) = page_results
+                {
+                    results.independent(step, doc, *size);
+                }
                 if run.robot_mode && decision.include {
                     emit(&decoded_source_page(step, &doc.raw));
                 }
@@ -6404,6 +6503,7 @@ mod tests {
                 },
                 json: false,
                 output: None,
+                page_results: None,
                 extract_figures: false,
                 figures_dir: None,
                 robot: true,
@@ -6484,6 +6584,7 @@ mod tests {
             },
             json: false,
             output: None,
+            page_results: None,
             extract_figures: false,
             figures_dir: None,
             robot: false,
@@ -7531,11 +7632,11 @@ mod tests {
 
         let opened = std::cell::Cell::new(Some(open_page_source(&request).expect("open")));
         // The first attempt reads one page, then fails (a missing model).
-        let mut first = attempt_source(&opened, &request).expect("first attempt");
+        let mut first = attempt_source(&opened, &request, None).expect("first attempt");
         assert_eq!(first.next().map(|item| item.source_page), Some(1));
         drop(first);
         // The retry gets a fresh source and reads the same pages.
-        let retry = attempt_source(&opened, &request).expect("retry");
+        let retry = attempt_source(&opened, &request, None).expect("retry");
         assert_eq!(walk(retry), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8023,6 +8124,7 @@ mod tests {
             },
             json: false,
             output: None,
+            page_results: None,
             extract_figures: false,
             figures_dir: None,
             robot: false,
@@ -8054,6 +8156,32 @@ mod tests {
             unreachable!("expected ocr command");
         };
         assert_eq!(args.figures_dir.as_deref(), Some(Path::new("assets")));
+    }
+
+    #[test]
+    fn figure_hard_link_keeps_open_recovery_stream_intact() {
+        let dir = std::env::temp_dir().join(format!("focr-figure-results-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result.ndjson");
+        let figure = dir.join("page1_figure_1.png");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&figure);
+        let results =
+            crate::page_results::PageResults::open(&path, Path::new("book.pdf"), &[], 1, 1, false)
+                .unwrap();
+        std::fs::hard_link(&path, &figure).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let crop = image::DynamicImage::new_rgb8(4, 3);
+        assert!(write_figure(&crop, &figure, FigureFormat::Png).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        std::fs::remove_file(&figure).unwrap();
+        std::fs::write(&figure, vec![0; 2000]).unwrap();
+        write_figure(&crop, &figure, FigureFormat::Png).unwrap();
+        assert!(std::fs::metadata(&figure).unwrap().len() < 2000);
+        assert_eq!(image::open(&figure).unwrap().width(), 4);
+        drop(results);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

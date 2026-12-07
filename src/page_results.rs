@@ -1,0 +1,360 @@
+//! Per-page recovery output for document OCR. Each invocation begins a new
+//! section, so a resumed run can replay pages without erasing the earlier run.
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use crate::native_engine::{LayoutSpan, RecognizedDocument};
+use crate::page_source::PageStep;
+use crate::{FocrError, FocrResult, Half, PageResult, StreamedPage};
+
+const FORMAT: &str = "focr.page-results.v1";
+
+struct Stream {
+    file: File,
+    error: Option<String>,
+    ended: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct PageResults {
+    stream: Arc<Mutex<Stream>>,
+    path: PathBuf,
+    header: Arc<Value>,
+}
+
+impl PageResults {
+    pub(crate) fn open(
+        path: &Path,
+        input: &Path,
+        protected: &[&Path],
+        pages: usize,
+        selected: usize,
+        multi_page: bool,
+    ) -> FocrResult<Self> {
+        let failed = |why: &dyn std::fmt::Display| {
+            FocrError::Usage(format!("--page-results {}: {why}", path.display()))
+        };
+        if path == Path::new("-") {
+            return Err(failed(&"name a file; --robot streams to stdout"));
+        }
+        if protected.iter().any(|other| same_file(path, other)) {
+            return Err(failed(
+                &"choose a file separate from the input, final output and checkpoint",
+            ));
+        }
+        if path.metadata().is_ok_and(|meta| !meta.is_file()) {
+            return Err(failed(&"destination must be a regular file"));
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| failed(&e))?;
+        file.try_lock().map_err(|e| failed(&e))?;
+        for other in protected {
+            if same_file(path, other) {
+                return Err(failed(
+                    &"choose a file separate from the input and final output",
+                ));
+            }
+        }
+        let len = file.metadata().map_err(|e| failed(&e))?.len();
+        if len != 0 {
+            let mut first = String::new();
+            BufReader::new((&file).take(64 * 1024))
+                .read_line(&mut first)
+                .map_err(|e| failed(&e))?;
+            if !serde_json::from_str::<Value>(&first)
+                .is_ok_and(|v| v["format"] == FORMAT && v["event"] == "start")
+            {
+                return Err(failed(&"existing file is not a page-results stream"));
+            }
+            // A killed writer can leave the final line incomplete. Keep every
+            // complete record from earlier runs, including their last page.
+            let end = last_newline(&mut file, len).map_err(|e| failed(&e))?;
+            if end < len {
+                file.seek(SeekFrom::Start(end)).map_err(|e| failed(&e))?;
+                // A complete object can reach disk before its delimiter. Validate
+                // without allocating the potentially large raw and Markdown text.
+                match serde_json::from_reader::<_, serde::de::IgnoredAny>(BufReader::new(&file)) {
+                    Ok(_) => {
+                        file.seek(SeekFrom::End(0)).map_err(|e| failed(&e))?;
+                        file.write_all(b"\n").map_err(|e| failed(&e))?;
+                    }
+                    Err(e) if e.is_io() => return Err(failed(&e)),
+                    Err(_) => file.set_len(end).map_err(|e| failed(&e))?,
+                }
+            }
+        }
+        file.seek(SeekFrom::End(0)).map_err(|e| failed(&e))?;
+        let header = json!({"format":FORMAT,"event":"start","source":input.to_string_lossy(),
+            "source_pages":pages,"selected":selected,"mode":if multi_page {"multi_page"}else{"independent"}});
+        let stream = Self {
+            stream: Arc::new(Mutex::new(Stream {
+                file,
+                error: None,
+                ended: false,
+            })),
+            path: path.to_owned(),
+            header: Arc::new(header),
+        };
+        stream.begin()?;
+        Ok(stream)
+    }
+
+    pub(crate) fn begin(&self) -> FocrResult<()> {
+        self.record(&self.header);
+        self.error().map_or(Ok(()), Err)
+    }
+
+    fn record(&self, value: &Value) {
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if stream.error.is_some() {
+            return;
+        }
+        let mut line = serde_json::to_vec(value).expect("a JSON value serializes");
+        line.push(b'\n');
+        if let Err(e) = stream
+            .file
+            .write_all(&line)
+            .and_then(|()| stream.file.sync_data())
+        {
+            stream.error = Some(e.to_string());
+        }
+    }
+
+    pub(crate) fn end(&self, error: Option<&FocrError>) {
+        {
+            let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+            if stream.ended {
+                return;
+            }
+            stream.ended = true;
+        }
+        let code = error.map_or(0, FocrError::exit_code);
+        self.record(
+            &json!({"event":"end", "exit_code":code, "outcome":match code {
+                0 => "completed", crate::error::EXIT_CANCELLED => "cancelled", _ => "failed"
+            }}),
+        );
+    }
+
+    pub(crate) fn error(&self) -> Option<FocrError> {
+        self.stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .error
+            .as_ref()
+            .map(|reason| {
+                FocrError::Other(anyhow::anyhow!(
+                    "writing --page-results {}: {reason}",
+                    self.path.display()
+                ))
+            })
+    }
+
+    pub(crate) fn independent(&self, step: PageStep, doc: &RecognizedDocument, size: (u32, u32)) {
+        self.record(
+            &json!({"event":"page","status":"decoded","source_page":step.source_page,
+            "half":step.half.map(Half::as_str),"input_index":step.index+1,
+            "markdown":doc.markdown,"raw":doc.raw,"width":size.0,"height":size.1,
+            "layout":doc.layout.iter().map(LayoutSpan::to_json).collect::<Vec<_>>() }),
+        );
+    }
+
+    pub(crate) fn skipped(&self, page: usize, half: Option<Half>, error: &FocrError) {
+        self.record(
+            &json!({"event":"page","status":"skipped","source_page":page,
+            "half":half.map(Half::as_str),"error_kind":error.kind(),"message":error.to_string()}),
+        );
+    }
+
+    pub(crate) fn document_sink(
+        &self,
+        mut previous: Option<crate::DocumentSink>,
+    ) -> crate::DocumentSink {
+        let results = self.clone();
+        Box::new(move |event| {
+            if let crate::DocumentEvent::Page(page) = event {
+                results.streamed(page);
+            }
+            if let Some(sink) = &mut previous {
+                sink(event);
+            }
+        })
+    }
+
+    fn streamed(&self, item: &StreamedPage<'_>) {
+        if let Some(page) = item.page {
+            self.mapped(page, "decoded");
+        } else {
+            self.record(
+                &json!({"event":"page","status":"decoded","run_index":item.index,
+                "source_page":null,"raw":item.body}),
+            );
+        }
+    }
+
+    /// v1 may only establish a source mapping after it has decoded the entire document.
+    pub(crate) fn mapped(&self, page: &PageResult, status: &str) {
+        let mut value = page.to_json();
+        let fields = value.as_object_mut().expect("page results are objects");
+        fields.remove("page");
+        fields.remove("text");
+        fields.insert("event".into(), "page".into());
+        fields.insert("status".into(), status.into());
+        fields.insert("source_page".into(), page.source_page.into());
+        fields.insert("markdown".into(), page.text.as_str().into());
+        fields.insert("raw".into(), page.raw.as_str().into());
+        fields.insert("model_id".into(), page.model_id.into());
+        self.record(&value);
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
+            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        }
+    }
+    std::fs::canonicalize(a)
+        .ok()
+        .zip(std::fs::canonicalize(b).ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
+fn last_newline(file: &mut File, mut end: u64) -> std::io::Result<u64> {
+    let mut buf = [0; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let block = &mut buf[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(block)?;
+        if let Some(i) = block.iter().rposition(|&b| b == b'\n') {
+            return Ok(start + i as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mapped_and_unmapped_records_are_visible_before_the_writer_closes() {
+        let dir = std::env::temp_dir().join(format!("focr-page-results-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.ndjson");
+        let _ = std::fs::remove_file(&path);
+        let input = dir.join("book.tiff");
+        let open = || PageResults::open(&path, &input, &[&input], 9, 2, false);
+        let first = open().unwrap();
+        assert!(open().is_err());
+        let page = RecognizedDocument {
+            markdown: "first line\nsecond line".into(),
+            raw: "raw\npage".into(),
+            layout: vec![LayoutSpan {
+                label: "title".into(),
+                boxes: vec![[0, 1, 9, 10]],
+                level: Some(1),
+                text: Some("first".into()),
+            }],
+        };
+        first.independent(
+            PageStep {
+                index: 0,
+                source_page: 4,
+                half: Some(Half::Right),
+            },
+            &page,
+            (80, 100),
+        );
+        let live = rows(&path);
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[1]["source_page"], 4);
+        assert_eq!(live[1]["half"], "right");
+        assert_eq!(live[1]["layout"][0]["boxes"][0], json!([0, 1, 9, 10]));
+        assert_eq!(live[1]["markdown"], page.markdown);
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = count.clone();
+        let mut sink = first.document_sink(Some(Box::new(move |_| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+        sink(&crate::DocumentEvent::Page(StreamedPage {
+            index: 2,
+            body: "merged",
+            page: None,
+        }));
+        let v1 = rows(&path);
+        assert!(v1[2]["source_page"].is_null());
+        assert_eq!(v1[2]["raw"], "merged");
+        let exact = PageResult {
+            run_index: 2,
+            source_page: 7,
+            half: None,
+            window: Some(1),
+            text: "final".into(),
+            raw: "grounded".into(),
+            size: (23, 45),
+            layout: page.layout,
+            figures: Vec::new(),
+            tokens: Some(11),
+            finish: Some(crate::PageFinish::Eos),
+            elapsed_ms: Some(100),
+            model_id: "unlimited-ocr-2",
+        };
+        sink(&crate::DocumentEvent::Page(StreamedPage {
+            index: 2,
+            body: &exact.raw,
+            page: Some(&exact),
+        }));
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        drop(sink);
+        first.mapped(&exact, "mapped");
+        let live = rows(&path);
+        assert_eq!(live[3]["source_page"], 7);
+        assert_eq!(live[3]["window"], 1);
+        assert_eq!(live[3]["markdown"], "final");
+        assert_eq!(live[4]["status"], "mapped");
+        drop(first);
+        let mut torn = OpenOptions::new().append(true).open(&path).unwrap();
+        torn.write_all(&vec![b'x'; 20_000]).unwrap();
+        drop(torn);
+        let next = open().unwrap();
+        assert_eq!(rows(&path).len(), 6);
+        assert_eq!(rows(&path)[5]["event"], "start");
+        drop(next);
+        let complete = json!({"event":"page","raw":"recovered before newline"});
+        let mut tail = OpenOptions::new().append(true).open(&path).unwrap();
+        serde_json::to_writer(&mut tail, &complete).unwrap();
+        drop(tail);
+        let final_run = open().unwrap();
+        let kept = rows(&path);
+        assert_eq!(kept[6], complete);
+        assert_eq!(kept[7]["event"], "start");
+        drop(final_run);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
