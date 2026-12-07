@@ -111,16 +111,116 @@ struct Candidate<'a> {
     ctm: Matrix,
 }
 impl<'a> Candidate<'a> {
-    fn decode(self, doc: &Document, rotation: i64) -> Result<DynamicImage> {
+    fn decode(self, doc: &'a Document, rotation: i64) -> Result<DynamicImage> {
+        let image = match self.stream.dict.get(b"SMask").ok() {
+            Some(mask) => match doc.dereference(mask)? {
+                (_, Object::Null) => self.samples(doc)?,
+                (Some(id), Object::Stream(stream)) => self.on_white(doc, id, stream)?,
+                _ => anyhow::bail!("expected an image stream for SMask"),
+            },
+            None => self.samples(doc)?,
+        };
+        Ok(Placement(self.ctm).orient(image, rotation))
+    }
+
+    fn samples(self, doc: &'a Document) -> Result<DynamicImage> {
         let space = self.color_space(doc)?;
-        let (image, placement) = self.finish(space)?;
-        let decoded = super::decode_image_xobject(doc, &image, space).map_err(anyhow::Error::msg)?;
-        Ok(placement.orient(decoded, rotation))
+        let image = self.pdf_image(doc, space)?;
+        super::decode_image_xobject(doc, &image, space).map_err(anyhow::Error::msg)
+    }
+
+    // Principal-image extraction has a white backdrop. Composite in source
+    // orientation so reflections, page rotation and cropping also move opacity.
+    fn on_white(self, doc: &'a Document, id: ObjectId, stream: &'a Stream) -> Result<DynamicImage> {
+        let dict = &stream.dict;
+        if let Ok(kind) = dict.get(b"Type") {
+            ensure!(
+                doc.dereference(kind)?.1.as_name()? == b"XObject",
+                "SMask must be an XObject"
+            );
+        }
+        ensure!(
+            dict.get_deref(b"Subtype", doc)?.as_name()? == b"Image",
+            "SMask must be an image"
+        );
+        ensure!(
+            !dict.has(b"Mask")
+                && !dict.has(b"SMask")
+                && !dict
+                    .get(b"ImageMask")
+                    .ok()
+                    .map(|v| doc.dereference(v)?.1.as_bool())
+                    .transpose()?
+                    .unwrap_or(false),
+            "nested masks and stencils are invalid on an SMask image"
+        );
+        ensure!(
+            !dict.has(b"Matte"),
+            "preblended SMask with Matte is unsupported"
+        );
+        let width = dict.get_deref(b"Width", doc)?.as_i64()?;
+        let height = dict.get_deref(b"Height", doc)?.as_i64()?;
+        let mask = Self {
+            id,
+            stream,
+            width,
+            height,
+            ..self
+        };
+        ensure!(
+            mask.color_space(doc)?
+                .and_then(|space| space.as_name().ok())
+                == Some(b"DeviceGray")
+                && matches!(
+                    dict.get_deref(b"BitsPerComponent", doc)?.as_i64()?,
+                    1 | 2 | 4 | 8 | 16
+                ),
+            "SMask requires a grayscale image with a supported bit depth"
+        );
+
+        // Both decoded images are live during compositing. Bound each before
+        // decoding or resampling, using the same pixel budget as a tile canvas.
+        for (w, h) in [(self.width, self.height), (width, height)] {
+            ensure!(
+                w > 0 && h > 0 && i128::from(w) * i128::from(h) <= i128::from(MAX_MOSAIC_PIXELS),
+                "masked scan exceeds the {MAX_MOSAIC_PIXELS}-pixel limit or has invalid dimensions"
+            );
+        }
+        let source = self.samples(doc)?;
+        let alpha = mask.samples(doc)?;
+        let alpha = alpha
+            .as_luma8()
+            .context("SMask did not decode to grayscale")?;
+        let dims = source.dimensions();
+        ensure!(
+            dims == (self.width as u32, self.height as u32)
+                && alpha.dimensions() == (width as u32, height as u32),
+            "decoded masked scan disagrees with its PDF dimensions"
+        );
+        let interpolate = dict
+            .get(b"Interpolate")
+            .ok()
+            .map(|v| doc.dereference(v)?.1.as_bool())
+            .transpose()?
+            .unwrap_or(false);
+        let mut rgb = source.into_rgb8();
+        for (x, y, pixel) in rgb.enumerate_pixels_mut() {
+            let opacity = if dims == alpha.dimensions() {
+                alpha.get_pixel(x, y)[0]
+            } else {
+                mask_sample(alpha, dims, x, y, interpolate)
+            };
+            let a = u16::from(opacity);
+            for c in &mut pixel.0 {
+                *c = ((u16::from(*c) * a + 255 * (255 - a) + 127) / 255) as u8;
+            }
+        }
+        Ok(DynamicImage::ImageRgb8(rgb))
     }
 
     fn visible_image(
         self,
-        doc: &Document,
+        doc: &'a Document,
         viewport: Option<[f64; 4]>,
         rotation: i64,
     ) -> Result<DynamicImage> {
@@ -171,7 +271,7 @@ impl<'a> Candidate<'a> {
         Ok(Some(value))
     }
 
-    fn finish(self, space: Option<&Object>) -> Result<(PdfImage<'a>, Placement)> {
+    fn pdf_image(self, doc: &Document, space: Option<&Object>) -> Result<PdfImage<'a>> {
         let stream = self.stream;
         let color_space = space
             .map(|value| {
@@ -204,15 +304,45 @@ impl<'a> Candidate<'a> {
                 .dict
                 .get(b"BitsPerComponent")
                 .ok()
-                .map(Object::as_i64)
+                .map(|v| doc.dereference(v)?.1.as_i64())
                 .transpose()?,
             color_space,
             filters,
             content: &stream.content,
             origin_dict: &stream.dict,
         };
-        Ok((image, Placement(self.ctm)))
+        Ok(image)
     }
+}
+
+/// Map source pixel centers into mask coordinates without expanding a mask
+/// into a second page-sized buffer. Edge samples extend to the image bounds.
+fn mask_sample(
+    alpha: &image::GrayImage,
+    (w, h): (u32, u32),
+    x: u32,
+    y: u32,
+    interpolate: bool,
+) -> u8 {
+    let coordinate = |i: u32, src: u32, mask: u32| {
+        ((f64::from(i) + 0.5) * f64::from(mask) / f64::from(src) - 0.5)
+            .clamp(0.0, f64::from(mask - 1))
+    };
+    let u = coordinate(x, w, alpha.width());
+    let v = coordinate(y, h, alpha.height());
+    if !interpolate {
+        return alpha.get_pixel(u.round() as u32, v.round() as u32)[0];
+    }
+    let x0 = u.floor() as u32;
+    let y0 = v.floor() as u32;
+    let x1 = (x0 + 1).min(alpha.width() - 1);
+    let y1 = (y0 + 1).min(alpha.height() - 1);
+    let row = |j| {
+        let left = f64::from(alpha.get_pixel(x0, j)[0]);
+        left + u.fract() * (f64::from(alpha.get_pixel(x1, j)[0]) - left)
+    };
+    let top = row(y0);
+    (top + v.fract() * (row(y1) - top)).round() as u8
 }
 
 /// Intersect the inherited crop and media boxes. A mosaic must cover the
@@ -318,6 +448,8 @@ struct Tile<'a> {
     height: u32,
 }
 
+const MAX_MOSAIC_PIXELS: u64 = 64 * 1024 * 1024;
+
 struct TileLayout<'a> {
     crop: RasterWindow,
     tiles: Vec<Tile<'a>>,
@@ -387,10 +519,9 @@ impl<'a> TileLayout<'a> {
         Some(Self { crop, tiles })
     }
 
-    fn render(self, doc: &Document) -> Result<DynamicImage> {
+    fn render(self, doc: &'a Document) -> Result<DynamicImage> {
         // Pixel data in memory consists of one finite canvas plus the current
         // decoded tile. Refuse an oversized *recognized* mosaic as a whole.
-        const MAX_MOSAIC_PIXELS: u64 = 64 * 1024 * 1024;
         let crop = self.crop;
         let pixels = u64::from(crop.width) * u64::from(crop.height);
         ensure!(pixels <= MAX_MOSAIC_PIXELS, "tiled scan exceeds {MAX_MOSAIC_PIXELS} pixels");
@@ -641,6 +772,91 @@ mod tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         PdfPages::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn principal_scan_applies_soft_mask_before_reflection() {
+        let mut doc = Document::with_version("1.4");
+        let image = gray_scan(&mut doc, &[0, 255, 0, 60, 90, 12], 6);
+        let alpha = gray_scan(&mut doc, &[0, 127, 255], 3);
+        let depth = doc.add_object(Object::Integer(8));
+        doc.get_object_mut(alpha)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("BitsPerComponent", depth);
+        doc.get_object_mut(alpha)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("Decode", vec![1.into(), 0.into()]);
+        let dict = &mut doc
+            .get_object_mut(image)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict;
+        dict.set("SMask", alpha);
+        dict.set("Mask", vec![0.into(), 255.into()]); // SMask takes precedence.
+        let content = page_stream(&mut doc, b"q -20 0 0 20 20 0 cm /Scan Do Q");
+        let pdf = pages(
+            doc,
+            dictionary! { "XObject" => dictionary! { "Scan" => image } },
+            vec![content.into()],
+        );
+        // Inverted alpha expands to [255,255,128,128,0,0] before reflection.
+        assert_eq!(
+            pdf.render(0).unwrap().into_luma8().into_raw(),
+            [255, 255, 157, 127, 255, 0]
+        );
+    }
+
+    #[test]
+    fn interpolated_mask_uses_pixel_centers_and_extends_edges() {
+        let mask = image::GrayImage::from_vec(2, 2, vec![0, 128, 128, 255]).unwrap();
+        assert_eq!(mask_sample(&mask, (3, 3), 0, 0, true), 0);
+        assert_eq!(mask_sample(&mask, (3, 3), 2, 2, true), 255);
+        assert_eq!(mask_sample(&mask, (3, 3), 1, 1, true), 128);
+        assert_eq!(mask_sample(&mask, (3, 3), 1, 1, false), 255);
+    }
+
+    #[test]
+    fn fully_transparent_scan_skips_ocr_and_invalid_masks_report_the_page() {
+        let mut doc = Document::with_version("1.4");
+        let alpha = gray_scan(&mut doc, &[0], 1);
+        let image = gray_scan(&mut doc, &[0, 128], 2);
+        doc.get_object_mut(image)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("SMask", alpha);
+        let bad = gray_scan(&mut doc, &[255], 1);
+        doc.get_object_mut(bad)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("SMask", bad);
+        let p1 = page_stream(&mut doc, b"/Scan Do");
+        let p2 = page_stream(&mut doc, b"/Bad Do");
+        let pdf = pages(
+            doc,
+            dictionary! { "XObject" => dictionary! { "Scan" => image, "Bad" => bad } },
+            vec![p1.into(), p2.into()],
+        );
+        assert_eq!(
+            pdf.extract_text_or_ocr(0, |_| panic!("fully transparent scan"))
+                .unwrap(),
+            ""
+        );
+        let error = pdf.render(1).unwrap_err().to_string();
+        assert!(
+            error.contains("PDF page 2") && error.contains("nested masks"),
+            "{error}"
+        );
     }
 
     #[test]
