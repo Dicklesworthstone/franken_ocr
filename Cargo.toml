@@ -165,6 +165,11 @@ getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = "0.2"
 
+# Read physical memory for automatic document window sizing on Windows.
+# sysinfo is already locked through asupersync. Only its system API is needed here.
+[target.'cfg(windows)'.dependencies]
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+
 # Safe `getrusage` for peak RSS (U2-D3), so the memory probe needs no `unsafe`.
 # `ctrlc` already builds this crate; the new part is its `resource` feature.
 [target.'cfg(unix)'.dependencies]

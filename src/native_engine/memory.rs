@@ -16,6 +16,10 @@ use super::weights::Weights;
 use super::window::{PER_PAGE_EST_BASE, TAIL_TOKENS};
 use crate::error::{FocrError, FocrResult};
 
+#[cfg(target_os = "linux")]
+#[path = "memory_linux.rs"]
+mod memory_linux;
+
 /// What overrides the default memory budget: bytes, or a whole number of
 /// `KiB`, `MiB`, `GiB` or `TiB`.
 pub const BUDGET_ENV: &str = "FOCR_MEMORY_BUDGET";
@@ -266,7 +270,7 @@ pub fn refusal(estimate: &Estimate, budget: u64) -> FocrError {
     ))
 }
 
-/// The memory budget: [`BUDGET_ENV`], or a share of physical memory.
+/// The memory budget: [`BUDGET_ENV`], or three quarters of memory available to the process.
 ///
 /// # Errors
 /// [`FocrError::Usage`] for a value that does not parse, or when there is no
@@ -274,7 +278,7 @@ pub fn refusal(estimate: &Estimate, budget: u64) -> FocrError {
 pub fn memory_budget() -> FocrResult<u64> {
     match std::env::var(BUDGET_ENV) {
         Ok(value) => parse_budget(&value),
-        Err(_) => physical_memory_bytes()
+        Err(_) => effective_memory_bytes()
             .map(|bytes| bytes / 4 * DEFAULT_BUDGET_QUARTERS)
             .ok_or_else(|| {
                 FocrError::Usage(format!(
@@ -309,8 +313,8 @@ fn parse_budget(value: &str) -> FocrResult<u64> {
         })
 }
 
-/// The machine's physical memory, where a safe read of it exists.
-fn physical_memory_bytes() -> Option<u64> {
+/// Host physical memory, capped by the process's Linux cgroup when present.
+fn effective_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         let output = std::process::Command::new("/usr/sbin/sysctl")
@@ -321,17 +325,15 @@ fn physical_memory_bytes() -> Option<u64> {
     }
     #[cfg(target_os = "linux")]
     {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        meminfo.lines().find_map(|line| {
-            let kib = line.strip_prefix("MemTotal:")?.trim();
-            kib.strip_suffix(" kB")?
-                .trim()
-                .parse::<u64>()
-                .ok()?
-                .checked_mul(1024)
-        })
+        memory_linux::effective_memory()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+        Some(system.total_memory()).filter(|&bytes| bytes > 0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
@@ -545,11 +547,11 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
-    fn physical_memory_is_read_on_this_platform() {
-        let bytes = physical_memory_bytes().expect("a reading");
-        assert!((1u64 << 30..1 << 50).contains(&bytes), "{bytes}");
+    fn effective_memory_is_read_on_this_platform() {
+        let bytes = effective_memory_bytes().expect("a reading");
+        assert!(bytes > 0, "{bytes}");
     }
 
     #[cfg(all(unix, feature = "native"))]
