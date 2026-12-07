@@ -1169,6 +1169,7 @@ dependencies = [
  "fsqlite-types",
  "getrandom 0.4.3",
  "half",
+ "hayro-jpeg2000",
  "image",
  "libc",
  "lopdf",
@@ -1656,6 +1657,12 @@ dependencies = [
  "serde",
  "serde_core",
 ]
+
+[[package]]
+name = "hayro-jpeg2000"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e5e5f2b3de970707fc22fd956d8f44211602939d5e4588603afa919cb7b3740"
 
 [[package]]
 name = "heck"

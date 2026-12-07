@@ -26,10 +26,9 @@
 //!
 //! ## Honest limits
 //!
-//! Two image codecs have **no** production-quality pure-Rust decoder and are
-//! reported as a clear error rather than guessed at:
-//! * `JPXDecode` (JPEG 2000) — every working decoder wraps OpenJPEG (C / FFI).
-//! * `JBIG2Decode` — only C (`jbig2dec`) bindings exist.
+//! JPEG 2000 scans are decoded in-process using a pure-Rust codec. The decoder
+//! checks the codestream's dimensions, tile count, and component sample budget.
+//! JBIG2 scans still require external rasterization.
 //!
 //! Pages without a painted scan can instead use the bounded vector renderer
 //! for paths and embedded Type1C or Identity-H TrueType glyphs. Unsupported
@@ -55,6 +54,8 @@ mod fonts;
 mod icc;
 #[path = "pdf_jpeg.rs"]
 mod jpeg;
+#[path = "pdf_jpx.rs"]
+mod jpx;
 #[path = "pdf_predict.rs"]
 mod predict;
 #[path = "pdf_samples.rs"]
@@ -327,24 +328,22 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage, space: Option<&Object>) 
     }
     let bpc = img.bits_per_component.unwrap_or(8);
     let color_space = img.color_space.as_deref().unwrap_or("DeviceRGB");
-    let ranges = samples::ranges(doc, img.origin_dict)?;
     let filters = img.filters.clone().unwrap_or_default();
     let terminal = filters.last().map(String::as_str).unwrap_or("");
+    // JPEG 2000 provides its own bit depth and ignores the PDF image Decode array.
+    if terminal == "JPXDecode" {
+        let bytes = codec_payload(doc, img, &filters)?;
+        return jpx::decode(&bytes, doc, img.origin_dict, space, (width, height))
+            .map_err(|e| format!("JPEG 2000 (JPXDecode): {e:#}"));
+    }
+    let ranges = samples::ranges(doc, img.origin_dict)?;
 
     match terminal {
         "DCTDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
             jpeg::decode(&bytes, doc, space, color_space, &ranges, width, height)
         }
-        // No pure-Rust decoder exists for either; be honest rather than wrong.
-        "JPXDecode" => Err(
-            "image uses JPXDecode (JPEG 2000), which has no pure-Rust decoder; \
-                            rasterize this PDF out of band and retry"
-                .to_string(),
-        ),
-        "JBIG2Decode" => Err("image uses JBIG2Decode, which has no pure-Rust decoder; \
-                              rasterize this PDF out of band and retry"
-            .to_string()),
+        "JBIG2Decode" => Err("unsupported JBIG2Decode scan; rasterize this PDF out of band and retry".into()),
 
         "CCITTFaxDecode" => {
             let bytes = codec_payload(doc, img, &filters)?;
