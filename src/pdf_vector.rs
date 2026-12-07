@@ -4,7 +4,7 @@
 //! The supported dialect is deliberately concrete: deterministic score PDFs
 //! emitted by MTDT plus the bounded simple-Type1C subset emitted by LilyPond.
 //! It is still a real renderer. Paths are interpreted in content order,
-//! embedded CIDFontType2 and Type1C programs are outlined through `ttf-parser`,
+//! embedded TrueType and Type1C programs are outlined through `ttf-parser`,
 //! and a fixed supersampled rasterizer produces page pixels without FFI or a
 //! helper executable. Unknown paint operators refuse rather than disappearing
 //! from the page.
@@ -432,6 +432,11 @@ enum EmbeddedFont {
         bytes: Vec<u8>,
         glyph_map: Option<Vec<u8>>,
         widths: CidWidths,
+    },
+    SimpleTrueType {
+        bytes: Vec<u8>,
+        glyphs: Vec<Option<GlyphId>>,
+        widths: Vec<Option<f64>>,
     },
     SimpleType1C {
         bytes: Vec<u8>,
@@ -1767,6 +1772,25 @@ fn render_embedded_font_bytes(
             glyph_map,
             widths,
         } => render_identity_h_true_type(bytes, font_bytes, glyph_map.as_deref(), widths, context),
+        EmbeddedFont::SimpleTrueType {
+            bytes: font_bytes,
+            glyphs,
+            widths,
+        } => {
+            let face = Face::parse(font_bytes, 0)
+                .map_err(|err| format!("invalid TrueType font: {err:?}"))?;
+            for &code in bytes {
+                let i = usize::from(code);
+                let gid = glyphs[i].ok_or_else(|| {
+                    format!("no TrueType glyph mapping for character code {code:#04x}")
+                })?;
+                let width = widths[i].ok_or_else(|| {
+                    format!("no declared PDF width for character code {code:#04x}")
+                })?;
+                draw_true_type_glyph(&face, gid, width, code == b' ', context)?;
+            }
+            Ok(())
+        }
         EmbeddedFont::SimpleType1C {
             bytes: font_bytes,
             glyph_names,
@@ -1791,12 +1815,7 @@ fn render_identity_h_true_type(
     }
     let face = Face::parse(font_bytes, 0)
         .map_err(|error| format!("parse embedded TrueType font: {error:?}"))?;
-    let units_per_em = f64::from(face.units_per_em());
-    if units_per_em <= 0.0 || !context.text.font_size.is_finite() || context.text.font_size <= 0.0 {
-        return Err("invalid embedded-font units or text size".to_owned());
-    }
     for code in codes {
-        context.budget.charge_glyph()?;
         let cid = u16::from_be_bytes([code[0], code[1]]);
         // A stream maps each two-byte CID to a big-endian glyph ID. Missing
         // entries select glyph zero (.notdef), as in a PDF reader.
@@ -1810,40 +1829,53 @@ fn render_identity_h_true_type(
             }
             None => GlyphId(cid),
         };
-        let scale = context.text.font_size / units_per_em;
-        let glyph_to_page = context
-            .text
-            .glyph_matrix(context.graphics.ctm)
-            .concat(Matrix {
-                a: scale,
-                b: 0.0,
-                c: 0.0,
-                d: scale,
-                e: 0.0,
-                f: 0.0,
-            });
-        let mut glyph_path = PaintPath::default();
-        let mut builder = GlyphOutline {
-            path: &mut glyph_path,
-            matrix: glyph_to_page,
-            failure: None,
-        };
-        let outlined = face.outline_glyph(glyph_id, &mut builder).is_some();
-        if let Some(error) = builder.failure {
-            return Err(format!(
-                "glyph {} outline exceeds renderer bounds: {error}",
-                glyph_id.0
-            ));
-        }
-        context.budget.charge_complete_path(&glyph_path)?;
-        if outlined {
-            context.paint_glyph(&glyph_path)?;
-        }
-        // Identity-H consumes exactly two bytes per code. PDF word spacing
-        // applies only to the single-byte string code 0x20.
-        context.text.advance_glyph(widths.get(cid), false)?;
+        draw_true_type_glyph(&face, glyph_id, widths.get(cid), false, context)?;
     }
     Ok(())
+}
+
+fn draw_true_type_glyph(
+    face: &Face<'_>,
+    glyph_id: GlyphId,
+    width: f64,
+    single_byte_space: bool,
+    context: &mut TextRenderContext<'_>,
+) -> Result<(), String> {
+    context.budget.charge_glyph()?;
+    let units_per_em = f64::from(face.units_per_em());
+    if units_per_em <= 0.0 || !context.text.font_size.is_finite() || context.text.font_size <= 0.0 {
+        return Err("invalid embedded-font units or text size".to_owned());
+    }
+    let scale = context.text.font_size / units_per_em;
+    let glyph_to_page = context
+        .text
+        .glyph_matrix(context.graphics.ctm)
+        .concat(Matrix {
+            a: scale,
+            b: 0.0,
+            c: 0.0,
+            d: scale,
+            e: 0.0,
+            f: 0.0,
+        });
+    let mut glyph_path = PaintPath::default();
+    let mut builder = GlyphOutline {
+        path: &mut glyph_path,
+        matrix: glyph_to_page,
+        failure: None,
+    };
+    let outlined = face.outline_glyph(glyph_id, &mut builder).is_some();
+    if let Some(error) = builder.failure {
+        return Err(format!(
+            "glyph {} outline exceeds renderer bounds: {error}",
+            glyph_id.0
+        ));
+    }
+    context.budget.charge_complete_path(&glyph_path)?;
+    if outlined {
+        context.paint_glyph(&glyph_path)?;
+    }
+    context.text.advance_glyph(width, single_byte_space)
 }
 
 fn render_simple_type1c(
@@ -1953,6 +1985,7 @@ fn load_embedded_font(
     match subtype {
         b"Type0" => load_identity_h_font(doc, font),
         b"Type1" => load_simple_type1c_font(doc, font),
+        b"TrueType" => load_simple_true_type(doc, font),
         other => Err(format!(
             "font subtype /{} is outside the admitted vector/text subset",
             String::from_utf8_lossy(other)
@@ -1995,26 +2028,102 @@ fn load_identity_h_font(doc: &Document, type0: &Dictionary) -> Result<EmbeddedFo
         None
     };
     let widths = parse_cid_widths(doc, descendant)?;
-    let descriptor_object = descendant
-        .get(b"FontDescriptor")
-        .map_err(|error| format!("CIDFontType2 has no /FontDescriptor: {error}"))?;
-    let descriptor = dereference_dict(doc, descriptor_object, "FontDescriptor")?;
-    let font_file_object = descriptor
-        .get(b"FontFile2")
-        .map_err(|error| format!("FontDescriptor has no /FontFile2: {error}"))?;
-    let (_, font_file_object) = doc
-        .dereference(font_file_object)
-        .map_err(|error| format!("dereference FontFile2: {error}"))?;
-    let stream = font_file_object
-        .as_stream()
-        .map_err(|error| format!("FontFile2 is not a stream: {error}"))?;
+    let descriptor = descendant
+        .get_deref(b"FontDescriptor", doc)
+        .and_then(Object::as_dict)
+        .map_err(|e| format!("invalid CIDFontType2 descriptor: {e}"))?;
+    let bytes = true_type_program(doc, descriptor)?;
+    Ok(EmbeddedFont::IdentityHTrueType {
+        bytes,
+        glyph_map,
+        widths,
+    })
+}
+
+fn true_type_program(doc: &Document, descriptor: &Dictionary) -> Result<Vec<u8>, String> {
+    let stream = descriptor
+        .get_deref(b"FontFile2", doc)
+        .and_then(Object::as_stream)
+        .map_err(|e| format!("invalid embedded FontFile2: {e}"))?;
     let bytes = super::digital::stream_bytes(stream, MAX_VECTOR_FONT_BYTES)
         .map_err(|e| format!("decode FontFile2: {e}"))?;
     Face::parse(&bytes, 0)
         .map_err(|error| format!("FontFile2 is not a valid bounded TrueType font: {error:?}"))?;
-    Ok(EmbeddedFont::IdentityHTrueType {
+    Ok(bytes)
+}
+
+fn load_simple_true_type(doc: &Document, font: &Dictionary) -> Result<EmbeddedFont, String> {
+    let descriptor = font
+        .get_deref(b"FontDescriptor", doc)
+        .and_then(Object::as_dict)
+        .map_err(|e| format!("invalid TrueType descriptor: {e}"))?;
+    let flags = descriptor
+        .get_deref(b"Flags", doc)
+        .and_then(Object::as_i64)
+        .map_err(|e| format!("invalid TrueType descriptor flags: {e}"))?;
+    let bytes = true_type_program(doc, descriptor)?;
+    let widths = parse_simple_widths(doc, font)?;
+    let face = Face::parse(&bytes, 0).map_err(|e| format!("invalid TrueType font: {e:?}"))?;
+    let mut glyphs = vec![None; 256];
+    if flags & 4 != 0 {
+        if font.has(b"Encoding") || flags & 32 != 0 {
+            return Err("symbolic TrueType requires its built-in encoding".into());
+        }
+        let tables = face
+            .tables()
+            .cmap
+            .ok_or("symbolic TrueType has no cmap")?
+            .subtables;
+        let windows = tables
+            .into_iter()
+            .find(|t| t.platform_id == ttf_parser::PlatformId::Windows && t.encoding_id == 0);
+        let mac = tables
+            .into_iter()
+            .find(|t| t.platform_id == ttf_parser::PlatformId::Macintosh && t.encoding_id == 0);
+        if windows.is_none() && mac.is_none() {
+            return Err(
+                "symbolic TrueType requires a Windows symbol or Macintosh Roman cmap".into(),
+            );
+        }
+        for (code, glyph) in (0..=255u32).zip(&mut glyphs) {
+            // ISO 32000-1 §9.6.6.4: Windows symbol cmaps may use a
+            // private-use high byte, while Macintosh subsets use raw codes.
+            *glyph = windows
+                .and_then(|t| {
+                    [0, 0xf000, 0xf100, 0xf200]
+                        .into_iter()
+                        .find_map(|base| t.glyph_index(base + code))
+                })
+                .or_else(|| mac.and_then(|t| t.glyph_index(code)));
+        }
+    } else {
+        let names = parse_simple_type1_encoding(doc, font)?;
+        for (i, name) in names.iter().enumerate() {
+            if widths[i].is_none() {
+                continue;
+            }
+            if let Some(name) = name {
+                // ToUnicode describes extracted text; the painting glyph is
+                // selected by the PDF encoding and the embedded font's cmap.
+                let unicode = super::selectable::glyph_name_to_unicode(name);
+                glyphs[i] = unicode
+                    .as_deref()
+                    .and_then(|s| {
+                        let mut chars = s.chars();
+                        let ch = chars.next()?;
+                        if chars.next().is_none() {
+                            face.glyph_index(ch)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| face.glyph_index_by_name(name));
+            }
+        }
+    }
+    Ok(EmbeddedFont::SimpleTrueType {
         bytes,
-        glyph_map,
+        glyphs,
         widths,
     })
 }
@@ -2108,7 +2217,7 @@ fn insert_cid_width(
 
 fn load_simple_type1c_font(doc: &Document, type1: &Dictionary) -> Result<EmbeddedFont, String> {
     let program = load_simple_type1c_program(doc, type1)?;
-    let widths = parse_simple_type1_widths(type1)?;
+    let widths = parse_simple_widths(doc, type1)?;
     Ok(EmbeddedFont::SimpleType1C {
         bytes: program.bytes,
         glyph_names: program.glyph_names,
@@ -2182,7 +2291,9 @@ pub(super) fn parse_simple_type1_encoding(
             ));
         }
         Object::Dictionary(encoding) => {
-            require_name(encoding, b"Type", b"Encoding", "Type1 Encoding")?;
+            if encoding.has(b"Type") {
+                require_name(encoding, b"Type", b"Encoding", "font Encoding")?;
+            }
             require_name(
                 encoding,
                 b"BaseEncoding",
@@ -2190,7 +2301,10 @@ pub(super) fn parse_simple_type1_encoding(
                 "Type1 Encoding",
             )?;
             match encoding.get(b"Differences") {
-                Ok(object) => object
+                Ok(object) => doc
+                    .dereference(object)
+                    .map_err(|e| e.to_string())?
+                    .1
                     .as_array()
                     .map_err(|error| format!("Type1 Encoding /Differences is invalid: {error}"))?
                     .as_slice(),
@@ -2506,44 +2620,47 @@ fn win_ansi_ascii_glyph_name(code: u8) -> &'static str {
     }
 }
 
-pub(super) fn parse_simple_type1_widths(type1: &Dictionary) -> Result<Vec<Option<f64>>, String> {
-    let first = type1
-        .get(b"FirstChar")
+pub(super) fn parse_simple_widths(
+    doc: &Document,
+    font: &Dictionary,
+) -> Result<Vec<Option<f64>>, String> {
+    let first = font
+        .get_deref(b"FirstChar", doc)
         .and_then(Object::as_i64)
-        .map_err(|error| format!("Type1 /FirstChar is invalid: {error}"))?;
-    let last = type1
-        .get(b"LastChar")
+        .map_err(|error| format!("simple font /FirstChar is invalid: {error}"))?;
+    let last = font
+        .get_deref(b"LastChar", doc)
         .and_then(Object::as_i64)
-        .map_err(|error| format!("Type1 /LastChar is invalid: {error}"))?;
+        .map_err(|error| format!("simple font /LastChar is invalid: {error}"))?;
     if !(0..=255).contains(&first) || !(first..=255).contains(&last) {
         return Err(format!(
-            "Type1 character range {first}..={last} is outside 0..=255 or reversed"
+            "simple font character range {first}..={last} is outside 0..=255 or reversed"
         ));
     }
-    let declared = type1
-        .get(b"Widths")
+    let declared = font
+        .get_deref(b"Widths", doc)
         .and_then(Object::as_array)
-        .map_err(|error| format!("Type1 /Widths is invalid: {error}"))?;
-    let expected =
-        usize::try_from(last - first + 1).map_err(|_| "Type1 width-count overflow".to_owned())?;
+        .map_err(|error| format!("simple font /Widths is invalid: {error}"))?;
+    let expected = usize::try_from(last - first + 1)
+        .map_err(|_| "simple font width-count overflow".to_owned())?;
     if declared.len() != expected {
         return Err(format!(
-            "Type1 /Widths has {} entries, expected {expected} for {first}..={last}",
+            "simple font /Widths has {} entries, expected {expected} for {first}..={last}",
             declared.len()
         ));
     }
     let mut widths = vec![None; 256];
     for (offset, object) in declared.iter().enumerate() {
-        let width = number(object)?;
+        let width = number(doc.dereference(object).map_err(|e| e.to_string())?.1)?;
         if !width.is_finite() || width < 0.0 {
             return Err(format!(
-                "Type1 /Widths entry {offset} is negative or non-finite"
+                "simple font /Widths entry {offset} is negative or non-finite"
             ));
         }
         let code = usize::try_from(first)
             .ok()
             .and_then(|first| first.checked_add(offset))
-            .ok_or_else(|| "Type1 width code overflow".to_owned())?;
+            .ok_or_else(|| "simple font width code overflow".to_owned())?;
         widths[code] = Some(width);
     }
     Ok(widths)
@@ -3559,6 +3676,31 @@ mod tests {
                     .filter(|&&v| v < 180)
                     .count()
                     > 500
+            );
+        }
+    }
+
+    #[test]
+    fn simple_truetype_encodings_match_the_same_cid_outlines_and_positions() {
+        // Four pages built from the same two-glyph font as the CID reference:
+        // WinAnsi, WinAnsi Differences (post name and word spacing), a raw
+        // Macintosh subset cmap, and a Windows symbol cmap at U+F000.
+        let pages =
+            PdfPages::from_bytes(include_bytes!("../tests/fixtures/simple_truetype.pdf")).unwrap();
+        let reference =
+            PdfPages::from_bytes(include_bytes!("../tests/fixtures/mapped_truetype.pdf"))
+                .unwrap()
+                .render(0)
+                .unwrap()
+                .into_luma8();
+        assert_eq!(pages.len(), 4);
+        assert!(reference.as_raw().contains(&0));
+        for i in 0..pages.len() {
+            assert_eq!(
+                pages.render(i).unwrap().into_luma8(),
+                reference,
+                "page {}",
+                i + 1
             );
         }
     }

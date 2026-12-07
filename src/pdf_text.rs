@@ -21,7 +21,7 @@ use super::bounded_inflate;
 use super::digital::MAX_STATE_DEPTH as MAX_GRAPHICS_STATE_DEPTH;
 use super::vector::{
     CidWidths, apply_lilypond_ext_gstate, load_simple_type1c_program, parse_cid_widths,
-    parse_simple_type1_widths, win_ansi_glyph_name,
+    parse_simple_widths, win_ansi_glyph_name,
 };
 
 /// Frozen schema identifier for [`PdfSelectableTextPageV2`].
@@ -2156,7 +2156,7 @@ fn load_type1c_font_map(
         })
         .collect::<BTreeMap<_, _>>();
     let mapping_sha256 = simple_type1_encoding_identity(&program.glyph_names);
-    let widths = parse_simple_type1_widths(type1)
+    let widths = parse_simple_widths(doc, type1)
         .map_err(|detail| error(PdfSelectableTextErrorKind::UnsupportedFont, detail))?;
     Ok(FontMap {
         encoding: PdfSelectableTextEncodingV2::Type1cWinAnsiDifferences,
@@ -2189,7 +2189,7 @@ fn simple_type1_encoding_identity(glyph_names: &[Option<String>]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn glyph_name_to_unicode(glyph_name: &str) -> Option<String> {
+pub(super) fn glyph_name_to_unicode(glyph_name: &str) -> Option<String> {
     let base_name = glyph_name
         .split_once('.')
         .map_or(glyph_name, |(base, _)| base);
