@@ -2190,7 +2190,14 @@ fn gemv_i8(x: &[f32], qw: &QInt8) -> Vec<f32> {
 /// feeds the i8mm kernel with ZERO runtime shuffle. Bit-identical either way:
 /// the packing is a pure zero-padded permutation and integer accumulation is
 /// exact, so each output channel's i32 is the same in both layouts.
-fn igemm_i8_block(qw: &QInt8, xq: &[i8], m: usize, base: usize, cnt: usize, acc: &mut [i32]) {
+pub(super) fn igemm_i8_block(
+    qw: &QInt8,
+    xq: &[i8],
+    m: usize,
+    base: usize,
+    cnt: usize,
+    acc: &mut [i32],
+) {
     let k = qw.k;
     match qw.layout {
         WeightLayout::RowMajor => {

@@ -24,7 +24,7 @@
 
 use ft_core::{DType, Device, TensorMeta};
 
-use super::tensor::{Mat, QInt8};
+use super::tensor::{Mat, QInt8, WeightLayout};
 use crate::error::{FocrError, FocrResult};
 use crate::quant::recipe::switch_on;
 
@@ -74,9 +74,16 @@ fn checked_qint8_len(context: &str, w: &QInt8) -> FocrResult<usize> {
             w.k
         ))
     })?;
+    let (layout, expected) = match w.layout {
+        WeightLayout::RowMajor => ("n*k", expected),
+        WeightLayout::SmmlaPanels => (
+            "padded panel length",
+            checked_product(context, &[w.n.div_ceil(2), w.k.div_ceil(8), 16])?,
+        ),
+    };
     if w.w.len() != expected {
         return Err(FocrError::Other(anyhow::anyhow!(
-            "{context}: weight len {} != n*k {} for shape [{}, {}]",
+            "{context}: weight len {} != {layout} {} for shape [{}, {}]",
             w.w.len(),
             expected,
             w.n,
@@ -167,25 +174,23 @@ pub fn linear_int8_dynamic(x: &Mat, w: &QInt8, bias: Option<&[f32]>) -> FocrResu
         )));
     }
     let (m, k, n) = (x.rows, x.cols, w.n);
-    #[cfg(target_arch = "x86_64")]
-    if m >= 2
+    let use_x86_tiles = m >= 2
         && k >= 64
         && n >= 4
         && matches!(
             crate::simd::detected_tier(),
             crate::simd::IsaTier::Avx2 | crate::simd::IsaTier::AvxVnni
-        )
-    {
-        return Ok(Mat::from_vec(m, n, linear_int8_x86_prefill(x, w, bias)));
+        );
+    if w.layout == WeightLayout::SmmlaPanels || use_x86_tiles {
+        return Ok(Mat::from_vec(m, n, linear_int8_tiled(x, w, bias)));
     }
     let data = ft_kernel_cpu::linear_int8_dynamic_f32(&x.data, m, k, &w.w, &w.scales, n, bias);
     Ok(Mat::from_vec(m, n, data))
 }
 
 /// Reuse FrankenTorch's row quantizer and its exact dequantization order.
-/// Only the integer dot products differ from its portable x86 path.
-#[cfg(target_arch = "x86_64")]
-fn linear_int8_x86_prefill(x: &Mat, w: &QInt8, bias: Option<&[f32]>) -> Vec<f32> {
+/// Decode through the same weight-layout-aware integer kernel used by single-token generation.
+fn linear_int8_tiled(x: &Mat, w: &QInt8, bias: Option<&[f32]>) -> Vec<f32> {
     use rayon::prelude::*;
 
     const ROWS: usize = 4;
@@ -198,12 +203,11 @@ fn linear_int8_x86_prefill(x: &Mat, w: &QInt8, bias: Option<&[f32]>) -> Vec<f32>
             let first = block * ROWS;
             let rows = values.len() / n;
             let acc = &mut scratch[..values.len()];
-            acc.fill(0);
-            crate::simd::igemm_s8s8(
+            super::decoder::igemm_i8_block(
+                w,
                 &quantized[first * k..(first + rows) * k],
-                &w.w,
                 rows,
-                k,
+                0,
                 n,
                 acc,
             );
@@ -1079,9 +1083,48 @@ mod tests {
             for b in [None, Some(bias.as_slice())] {
                 let expected =
                     ft_kernel_cpu::linear_int8_dynamic_f32(&x.data, m, k, &w.w, &w.scales, n, b);
-                let actual = linear_int8_x86_prefill(&x, &w, b);
+                let actual = linear_int8_tiled(&x, &w, b);
                 assert!(
                     actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(y, reference)| y.to_bits() == reference.to_bits())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_prompt_projections_match_the_row_major_reference() {
+        // The aligned case has the same byte length in both layouts. The
+        // unaligned case also requires skipping the packer's zero padding.
+        for (m, k, n) in [(1, 32, 8), (7, 64, 12), (5, 67, 9)] {
+            let x = Mat::from_vec(
+                m,
+                k,
+                (0..m * k)
+                    .map(|i| ((i * 31 % 255) as f32 - 127.0) / 7.0)
+                    .collect(),
+            );
+            let raw: Vec<i8> = (0..n * k).map(|i| (i * 13 + 92) as i8).collect();
+            let (panels, _, _) = crate::simd::pack::smmla_pack_panels(&raw, 0, n, k, k);
+            let packed =
+                QInt8::new_smmla_panels(panels, (1..=n).map(|i| i as f32 / 17.0).collect(), n, k);
+            let bias = vec![-1.25; n];
+            for b in [None, Some(bias.as_slice())] {
+                let expected = ft_kernel_cpu::linear_int8_dynamic_f32(
+                    &x.data,
+                    m,
+                    k,
+                    &raw,
+                    &packed.scales,
+                    n,
+                    b,
+                );
+                let actual = linear_int8_dynamic(&x, &packed, b).unwrap();
+                assert!(
+                    actual
+                        .data
                         .iter()
                         .zip(expected)
                         .all(|(y, reference)| y.to_bits() == reference.to_bits())
