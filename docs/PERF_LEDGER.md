@@ -259,3 +259,12 @@ baseline/after gauntlet logs plus SHA-256 manifest live in
 `SHA256SUMS`, `SHA256SUMS.txt`, `sha256sums.txt`, `sha256.txt`,
 `manifest.sha256`, or `manifest.json` so `scripts/check_ledgers.py` can verify
 the raw evidence is hash-anchored._
+
+## Unlimited-OCR-2 Token Sieve routing (bd-uocr2-epic-cgux.39)
+
+These single-threaded measurements cover router scoring and selection. The harness compiled the production Rust routing functions with `rustc -O` on nightly-2026-08-25 (`e7769602a`, LLVM 23.1.0), using the system allocator on a shared x86-64 Intel Xeon Platinum 8573C. Both implementations ran in the same process with the same in-memory f32 summaries and queries, the default top-M domain, 128 index dimensions and 32 rows per block. The timing scope excludes projection, attention, block retirement, weights, OCR output and trace recording.
+
+- **Prefill.** Each synthetic page had 273 rows. The timer covered selecting routes for every query with the full-score implementation from `c047c235` and then with the page index. The median of three pairs was 0.202 vs 0.197 ms for one page, 17.257 vs 8.106 ms for ten pages, and 675.991 vs 170.504 ms for sixty pages. The 19,383 routes across these inputs matched in selected block indices, entmax support size and every f32 bias bit. The single-page input has the same number of score dot products on both paths.
+- **Decode.** The cache held 640 logical blocks, including 510 image blocks grouped into 273-row pages. Every third block among the first 400 was retired. At the last row of the cache, 1,000 repeated queries for each page took 40.045 vs 2.009 ms (page 20), 40.243 vs 2.152 ms (page 50), and 50.770 vs 2.085 ms (page 59). Each pair times building the full diagnostic row followed by selecting only the admitted live blocks. Traced inference retains the full diagnostic row. The parity run compared 5,760 full and compact selections, including both entmax domains, nonfinite scores, missing pages, guard-forced steps, open rows and retirement errors.
+
+Model-backed token and logit parity on S1–S3 and end-to-end throughput require a separate weighted run.

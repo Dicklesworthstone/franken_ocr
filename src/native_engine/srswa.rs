@@ -1066,31 +1066,47 @@ fn prefill_row_route(
     p: &RouterParams,
     domain: EntmaxDomain,
 ) -> Route {
+    let qb = q_pos / BLOCK_SIZE;
     if let Some(indices) = blocks.by_page.get(&qp) {
-        let qb = q_pos / BLOCK_SIZE;
-        let inputs: Vec<_> = indices
+        let remote = indices
             .iter()
             .copied()
-            .take_while(|&c| c + LOCAL_BLOCKS <= qb)
-            .filter(|&c| sums.valid[c])
-            .filter_map(|c| {
-                let score = remote_score(iq, sums.kbar(c));
-                (score > SCORE_NEG * 0.5).then(|| {
-                    let x = score * p.idx_scale;
-                    (c as u32, if x.is_finite() { x } else { ENTMAX_NEG })
-                })
-            })
-            .collect();
-        if !inputs.is_empty() {
-            return match domain {
-                EntmaxDomain::TopM => route_topm_candidates(&inputs, sums.nblk(), p),
-                EntmaxDomain::AllCandidates => {
-                    all_candidate_slots(inputs.into_iter().map(|(c, x)| (x, c)).collect(), p)
-                }
-            };
+            .take_while(|&c| c + LOCAL_BLOCKS <= qb);
+        if let Some(route) = route_admitted(iq, sums, remote, p, domain) {
+            return route;
         }
     }
     route(&scores(iq, q_pos, sums), None, p, domain)
+}
+
+/// All indices here already satisfy the page gate and the remote-window
+/// condition. An empty candidate set requests the open-row fallback.
+fn route_admitted(
+    iq: &[f32],
+    sums: &BlockSummaries,
+    indices: impl Iterator<Item = usize>,
+    p: &RouterParams,
+    domain: EntmaxDomain,
+) -> Option<Route> {
+    let inputs: Vec<_> = indices
+        .filter(|&c| sums.valid[c])
+        .filter_map(|c| {
+            let score = remote_score(iq, sums.kbar(c));
+            (score > SCORE_NEG * 0.5).then(|| {
+                let x = score * p.idx_scale;
+                (c as u32, if x.is_finite() { x } else { ENTMAX_NEG })
+            })
+        })
+        .collect();
+    if inputs.is_empty() {
+        return None;
+    }
+    Some(match domain {
+        EntmaxDomain::TopM => route_topm_candidates(&inputs, sums.nblk(), p),
+        EntmaxDomain::AllCandidates => {
+            all_candidate_slots(inputs.into_iter().map(|(c, x)| (x, c)).collect(), p)
+        }
+    })
 }
 
 /// Route every row of a prefill from an empty cache (MD:433-446): row `r` sits
@@ -1799,26 +1815,36 @@ impl SrSwaState {
         let cache = &mut self.layers[layer];
         cache.append(rows.k, rows.v, &ik, &[-1])?;
         lap(&prof::SRSWA_APPEND_NS);
-        let route = cache
-            .decode_route(
+        let selection = if let Some(trace) = &mut self.trace {
+            cache
+                .decode_route(
+                    iq.row(0),
+                    step.query_page,
+                    &self.params,
+                    self.domain,
+                    step.forced,
+                )
+                .map(|full| {
+                    let selection = full.route.clone();
+                    trace.decode[layer] = Some(full);
+                    selection
+                })
+        } else {
+            cache.decode_selection(
                 iq.row(0),
                 step.query_page,
                 &self.params,
                 self.domain,
                 step.forced,
             )
-            .map_err(|e| {
-                FocrError::Other(anyhow::Error::new(e).context(format!("layer {layer}")))
-            })?;
-        if let Some(trace) = &mut self.trace {
-            trace.decode[layer] = Some(route.clone());
         }
+        .map_err(|e| FocrError::Other(anyhow::Error::new(e).context(format!("layer {layer}"))))?;
         lap(&prof::SRSWA_ROUTE_NS);
         let q_pos = cache.rows() - 1;
         let out = attend_with(
             rows.q,
             &[q_pos],
-            &[BlockSelection::from(route.route)],
+            &[BlockSelection::from(selection)],
             &*cache,
             self.dense,
         )?;
@@ -2251,6 +2277,40 @@ impl SrSwaLayerCache {
             scores: sc,
             allow,
         })
+    }
+
+    /// Production selection needs no dense diagnostic score row. An open
+    /// row still goes through the full router, including retirement checks.
+    fn decode_selection(
+        &self,
+        iq: &[f32],
+        qp: i32,
+        p: &RouterParams,
+        domain: EntmaxDomain,
+        forced_step: bool,
+    ) -> Result<Route, RetireFallback> {
+        assert!(
+            self.rows > 0,
+            "decode_selection: the query row is not in the cache"
+        );
+        if qp >= 0 {
+            let qb = (self.rows - 1) / BLOCK_SIZE;
+            let remote = self
+                .bmin
+                .iter()
+                .zip(&self.bmax)
+                .enumerate()
+                .take_while(|(c, _)| c + LOCAL_BLOCKS <= qb)
+                .filter(|&(c, (&lo, &hi))| {
+                    lo >= 0 && lo <= qp && qp <= hi && self.slabs[c].is_some()
+                })
+                .map(|(c, _)| c);
+            if let Some(selection) = route_admitted(iq, &self.sums, remote, p, domain) {
+                return Ok(selection);
+            }
+        }
+        self.decode_route(iq, qp, p, domain, forced_step)
+            .map(|full| full.route)
     }
 
     /// Free every block dead at decode query position `q` on query page `qp`:
@@ -3659,6 +3719,39 @@ mod tests {
         assert_eq!(a.valid, b.valid, "{what}: valid");
         let bits = |s: &BlockSummaries| s.kbar.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(a), bits(b), "{what}: kbar");
+    }
+
+    #[test]
+    fn decode_selection_matches_full_diagnostics_across_retirement() {
+        let mut rng = Lcg(0x67f21);
+        let mut cache = SrSwaLayerCache::new(&random_head_cls(&mut rng), true).unwrap();
+        let rows = 513;
+        let pages: Vec<_> = (0..rows)
+            .map(|i| if i >= 384 { -1 } else { (i / 80) as i32 })
+            .collect();
+        let (k, v, ik) = random_rows(&mut rng, rows);
+        cache.append(&k, &v, &ik, &pages).unwrap();
+        for retired in [false, true] {
+            if retired {
+                assert!(cache.retire_dead_blocks(3, rows - 1, false).unwrap() > 0);
+            }
+            for qp in -1..8 {
+                for domain in [EntmaxDomain::TopM, EntmaxDomain::AllCandidates] {
+                    for forced in [false, true] {
+                        let q = ik.row(305);
+                        let p = RouterParams::uocr2();
+                        let got = cache.decode_selection(q, qp, &p, domain, forced);
+                        let want = cache
+                            .decode_route(q, qp, &p, domain, forced)
+                            .map(|f| f.route);
+                        assert_eq!(got, want);
+                        if let (Ok(got), Ok(want)) = (got, want) {
+                            assert_eq!(bits(&got.bias), bits(&want.bias));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
