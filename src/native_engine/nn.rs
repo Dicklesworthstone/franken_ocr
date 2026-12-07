@@ -15,10 +15,8 @@
 //!   CLIP-specific [`quick_gelu`] `x·σ(1.702x)` ([SPEC-049]). Per the
 //!   frankensearch lesson (plan §9, doctrine #3) these are tight *scalar* loops
 //!   that LLVM autovectorizes — NOT hand-wide SIMD.
-//! * **BUILD — the perf wedge** (§5.3): the int8/int4 register-blocked GEMM
-//!   tiers land later behind a runtime ISA dispatch; [`linear_int8_dynamic`] is
-//!   the entrypoint they slot under (the dispatch already lives inside
-//!   `ft-kernel-cpu`).
+//! * **BUILD — int8 GEMM** (§5.3): [`linear_int8_dynamic`] uses the shared
+//!   x86 SIMD kernels for multi-row prefill on AVX2 and AVX-VNNI hosts.
 //!
 //! The contiguous `[rows, cols]` [`Mat`] currency matches a
 //! `TensorMeta::from_shape(vec![rows, cols], DType::F32, Device::Cpu)` exactly,
@@ -169,8 +167,64 @@ pub fn linear_int8_dynamic(x: &Mat, w: &QInt8, bias: Option<&[f32]>) -> FocrResu
         )));
     }
     let (m, k, n) = (x.rows, x.cols, w.n);
+    #[cfg(target_arch = "x86_64")]
+    if m >= 2
+        && k >= 64
+        && n >= 4
+        && matches!(
+            crate::simd::detected_tier(),
+            crate::simd::IsaTier::Avx2 | crate::simd::IsaTier::AvxVnni
+        )
+    {
+        return Ok(Mat::from_vec(m, n, linear_int8_x86_prefill(x, w, bias)));
+    }
     let data = ft_kernel_cpu::linear_int8_dynamic_f32(&x.data, m, k, &w.w, &w.scales, n, bias);
     Ok(Mat::from_vec(m, n, data))
+}
+
+/// Reuse FrankenTorch's row quantizer and its exact dequantization order.
+/// Only the integer dot products differ from its portable x86 path.
+#[cfg(target_arch = "x86_64")]
+fn linear_int8_x86_prefill(x: &Mat, w: &QInt8, bias: Option<&[f32]>) -> Vec<f32> {
+    use rayon::prelude::*;
+
+    const ROWS: usize = 4;
+    let (m, k, n) = (x.rows, x.cols, w.n);
+    let (quantized, scales) = ft_kernel_cpu::quantize_rows_i8(&x.data, m, k);
+    let mut output = vec![0.0; m * n];
+    output.par_chunks_mut(ROWS * n).enumerate().for_each_init(
+        || vec![0i32; ROWS * n],
+        |scratch, (block, values)| {
+            let first = block * ROWS;
+            let rows = values.len() / n;
+            let acc = &mut scratch[..values.len()];
+            acc.fill(0);
+            crate::simd::igemm_s8s8(
+                &quantized[first * k..(first + rows) * k],
+                &w.w,
+                rows,
+                k,
+                n,
+                acc,
+            );
+            for (row, (dst, src)) in values
+                .chunks_exact_mut(n)
+                .zip(acc.chunks_exact(n))
+                .enumerate()
+            {
+                let scale = scales[first + row];
+                for ((y, &sum), &weight_scale) in dst.iter_mut().zip(src).zip(&w.scales) {
+                    *y = sum as f32 * scale * weight_scale;
+                }
+                if let Some(bias) = bias {
+                    for (y, b) in dst.iter_mut().zip(bias) {
+                        *y += b;
+                    }
+                }
+            }
+        },
+    );
+    output
 }
 
 /// 2-D convolution forward over a pre-padded NCHW input (`conv2d_forward_f32`).
@@ -996,6 +1050,44 @@ mod tests {
         assert_eq!(y.shape(), (1, 2));
         assert!((y.data[0] - 4.0).abs() < 0.1);
         assert!((y.data[1] - 2.0).abs() < 0.1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tiled_prefill_matches_frankentorch_including_bias_and_tail_rows() {
+        for (m, k, n) in [(2, 64, 4), (7, 65, 9), (9, 127, 17)] {
+            let x = Mat::from_vec(
+                m,
+                k,
+                (0..m * k)
+                    .map(|i| {
+                        if i < k {
+                            0.0
+                        } else {
+                            ((i * 31 % 255) as f32 - 127.0) / 8.0
+                        }
+                    })
+                    .collect(),
+            );
+            let w = QInt8::new(
+                (0..n * k).map(|i| (i * 157 + 99) as i8).collect(),
+                (0..n).map(|i| (i + 1) as f32 / 13.0).collect(),
+                n,
+                k,
+            );
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 5.0) / 33.0).collect();
+            for b in [None, Some(bias.as_slice())] {
+                let expected =
+                    ft_kernel_cpu::linear_int8_dynamic_f32(&x.data, m, k, &w.w, &w.scales, n, b);
+                let actual = linear_int8_x86_prefill(&x, &w, b);
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(y, reference)| y.to_bits() == reference.to_bits())
+                );
+            }
+        }
     }
 
     #[test]
