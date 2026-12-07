@@ -338,25 +338,27 @@ impl<'a> TileLayout<'a> {
             tiles.push(Tile { image: *image, x, y, width: w, height: h });
         }
 
-        // A complete rectangular grid consists of adjacent full-width rows.
-        // Each row may have different tile widths. Sorting also allows the
-        // producer to paint in column order or bottom to top.
-        tiles.sort_unstable_by_key(|tile| (tile.y, tile.x));
-        let (mut x, mut y, mut row_height) = (0, 0, 0);
-        for tile in &tiles {
-            if x == 0 {
-                row_height = tile.height;
-            }
-            if (tile.x, tile.y, tile.height) != (x, y, row_height) {
-                return None;
-            }
-            x += tile.width;
-            if x == width {
-                x = 0;
-                y += row_height;
+        // All tiles lie inside the grid. Equal total area plus disjoint
+        // interiors proves exact coverage even when tile seams form T-junctions.
+        let area = tiles.iter().try_fold(0u64, |sum, tile| {
+            sum.checked_add(u64::from(tile.width) * u64::from(tile.height))
+        })?;
+        if area != u64::from(width) * u64::from(height) {
+            return None;
+        }
+        // Only compare rectangles sharing an x interval. The finder caps
+        // the list at 1024 tiles, independent of the image resolution.
+        tiles.sort_unstable_by_key(|tile| tile.x);
+        for (i, tile) in tiles.iter().enumerate() {
+            let right = tile.x + tile.width;
+            let bottom = tile.y + tile.height;
+            for other in tiles[i + 1..].iter().take_while(|other| other.x < right) {
+                if other.y < bottom && tile.y < other.y + other.height {
+                    return None;
+                }
             }
         }
-        (x == 0 && y == height).then_some(Self { crop, tiles })
+        Some(Self { crop, tiles })
     }
 
     fn render(self, doc: &Document) -> Result<DynamicImage> {
@@ -703,6 +705,33 @@ mod tests {
         );
         let pdf = pages(doc, resources, vec![contents.into()]);
         assert_eq!(pdf.render(0).unwrap().into_luma8().into_raw(), [0, 255, 5, 250]);
+    }
+
+    #[test]
+    fn staggered_tiles_cover_the_page_without_a_common_row_height() {
+        let mut doc = Document::with_version("1.5");
+        let left = gray_scan(&mut doc, &[1, 3], 1);
+        let top = gray_scan(&mut doc, &[2], 1);
+        let bottom = gray_scan(&mut doc, &[4], 1);
+        let resources = dictionary! {
+            "XObject" => dictionary! { "Left" => left, "Top" => top, "Bottom" => bottom }
+        };
+        let complete = page_stream(
+            &mut doc,
+            b"q 10 0 0 10 10 0 cm /Bottom Do Q q 10 0 0 20 0 0 cm /Left Do Q q 10 0 0 10 10 10 cm /Top Do Q",
+        );
+        // The same total area, but one missing square and one doubly covered.
+        let overlap = page_stream(
+            &mut doc,
+            b"q 10 0 0 10 10 0 cm /Top Do /Bottom Do Q q 10 0 0 20 0 0 cm /Left Do Q",
+        );
+        let pdf = pages(doc, resources, vec![complete.into(), overlap.into()]);
+        let full = pdf.render(0).unwrap().into_luma8();
+        assert_eq!(full.dimensions(), (2, 2));
+        assert_eq!(full.into_raw(), [1, 2, 3, 4]);
+        let principal = pdf.render(1).unwrap().into_luma8();
+        assert_eq!(principal.dimensions(), (1, 2));
+        assert_eq!(principal.into_raw(), [1, 3]);
     }
 
     #[test]
