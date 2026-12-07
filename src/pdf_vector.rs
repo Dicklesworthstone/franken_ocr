@@ -1608,7 +1608,7 @@ pub(crate) fn render_mtdt_vector_page(
                         .images
                         .get(*index as usize)
                         .ok_or("invalid image binding")?;
-                    image_budget.paint(&mut raster, graphics.ctm, doc, *source)
+                    image_budget.paint(&mut raster, graphics.ctm, graphics.fill, doc, *source)
                 }
                 "gs" => match operation.operands.as_slice() {
                     [Object::Name(name)] if expanded.states.contains_key(name) => {
@@ -2909,7 +2909,7 @@ fn find_ext_gstate<'a>(
 
 /// Device color values use the PDF unit interval. CMYK uses the same
 /// uncalibrated subtractive approximation as the raw-image path.
-fn device_color(operator: &str, operands: &[Object]) -> Result<[u8; 3], String> {
+pub(super) fn device_color(operator: &str, operands: &[Object]) -> Result<[u8; 3], String> {
     let component = |value: &Object| number(value).map(|n| n.clamp(0.0, 1.0));
     let rgb = match (operator, operands) {
         ("g" | "G", [gray]) => [component(gray)?; 3],

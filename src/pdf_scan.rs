@@ -59,7 +59,7 @@ pub(super) fn render(
             .map(|r| doc.dereference(r)?.1.as_dict())
             .transpose()?;
         let bytes = finder.budget.page(doc, contents)?;
-        let content = finder.walk(&bytes, resources, Matrix::IDENTITY)?;
+        let content = finder.walk(&bytes, resources, Matrix::IDENTITY, Some([0; 3]))?;
         program = Some(content);
     } else {
         // Preserve the resource-only single-scan input accepted by older
@@ -80,6 +80,7 @@ pub(super) fn render(
                     stream,
                     Matrix::IDENTITY,
                     Some(resources),
+                    Some([0; 3]),
                 )?;
             }
         }
@@ -124,6 +125,7 @@ impl<'a> PaintImage<'a> {
         self,
         doc: &'a Document,
         pixels_left: &mut u64,
+        fill: [u8; 3],
     ) -> Result<(image::RgbaImage, bool)> {
         let dict = &self.stream.dict;
         ensure!(
@@ -138,10 +140,6 @@ impl<'a> PaintImage<'a> {
                 .transpose()?
                 .unwrap_or(false))
         };
-        ensure!(
-            !boolean(b"ImageMask")?,
-            "stencil ImageMask painting is unsupported"
-        );
         let has_soft_mask = dict.has(b"SMask") && !dict.get_deref(b"SMask", doc)?.is_null();
         ensure!(
             !dict.has(b"Mask") || has_soft_mask,
@@ -176,6 +174,7 @@ impl<'a> PaintImage<'a> {
             height,
             area: 0.0,
             ctm: Matrix::IDENTITY,
+            stencil_color: Some(fill),
         };
         let image = candidate.source(doc)?;
         ensure!(
@@ -195,6 +194,7 @@ struct Candidate<'a> {
     height: i64,
     area: f64,
     ctm: Matrix,
+    stencil_color: Option<[u8; 3]>,
 }
 impl<'a> Candidate<'a> {
     fn decode(self, doc: &'a Document, rotation: i64) -> Result<DynamicImage> {
@@ -216,6 +216,10 @@ impl<'a> Candidate<'a> {
     }
 
     fn source(self, doc: &'a Document) -> Result<DynamicImage> {
+        let dict = &self.stream.dict;
+        if dict.has(b"ImageMask") && dict.get_deref(b"ImageMask", doc)?.as_bool()? {
+            return self.stencil(doc);
+        }
         match self.stream.dict.get(b"SMask").ok() {
             Some(mask) => match doc.dereference(mask)? {
                 (_, Object::Null) => self.samples(doc),
@@ -224,6 +228,58 @@ impl<'a> Candidate<'a> {
             },
             None => self.samples(doc),
         }
+    }
+
+    fn stencil(self, doc: &'a Document) -> Result<DynamicImage> {
+        let dict = &self.stream.dict;
+        ensure!(
+            !dict.has(b"ColorSpace")
+                && !dict.has(b"SMask")
+                && !dict.has(b"Mask")
+                && !dict.has(b"SMaskInData"),
+            "stencil images cannot declare a color space or another mask"
+        );
+        ensure!(
+            self.width > 0
+                && self.height > 0
+                && i128::from(self.width) * i128::from(self.height)
+                    <= i128::from(MAX_MOSAIC_PIXELS),
+            "stencil image exceeds pixel limit"
+        );
+        let fill = self
+            .stencil_color
+            .context("unsupported nonstroking color for image stencil")?;
+        let ranges = super::samples::ranges(doc, dict).map_err(anyhow::Error::msg)?;
+        ensure!(
+            (!dict.has(b"Decode") && ranges.is_empty())
+                || matches!(ranges.as_slice(), [[0.0, 1.0]] | [[1.0, 0.0]]),
+            "stencil Decode must be [0 1] or [1 0]"
+        );
+        // Reuse the one-component, row-padded image codec, including filter
+        // chains and CCITT polarity. A decoded zero paints the current color.
+        let gray = Object::Name(b"DeviceGray".to_vec());
+        let mut image = self.pdf_image(doc, Some(&gray))?;
+        ensure!(
+            image.bits_per_component.unwrap_or(1) == 1,
+            "stencil samples must be one bit"
+        );
+        ensure!(
+            !image.filters.as_ref().is_some_and(|filters| filters
+                .iter()
+                .any(|f| matches!(f.as_str(), "DCTDecode" | "JPXDecode"))),
+            "unsupported continuous-tone codec for image stencil"
+        );
+        image.bits_per_component = Some(1);
+        let decoded =
+            super::decode_image_xobject(doc, &image, Some(&gray)).map_err(anyhow::Error::msg)?;
+        let mask = decoded
+            .as_luma8()
+            .context("stencil decoder did not return grayscale")?;
+        let [r, g, b] = fill;
+        let rgba = image::RgbaImage::from_fn(mask.width(), mask.height(), |x, y| {
+            image::Rgba([r, g, b, 255 - mask.get_pixel(x, y)[0]])
+        });
+        Ok(DynamicImage::ImageRgba8(rgba))
     }
 
     fn samples(self, doc: &'a Document) -> Result<DynamicImage> {
@@ -672,6 +728,7 @@ impl<'a> Finder<'a> {
         stream: &'a Stream,
         ctm: Matrix,
         resources: Option<&'a Dictionary>,
+        stencil_color: Option<[u8; 3]>,
     ) -> Result<()> {
         let [a, b, c, d, _, _] = ctm.0;
         let area = (a * d - b * c).abs();
@@ -684,7 +741,16 @@ impl<'a> Finder<'a> {
         ensure!(width > 0 && height > 0, "invalid scan dimensions");
         // A PDF image paints the transformed unit square regardless of its
         // native pixel size. Break equal-area ties by source resolution.
-        let mut candidate = Candidate { id, stream, resources, width, height, area, ctm };
+        let mut candidate = Candidate {
+            id,
+            stream,
+            resources,
+            width,
+            height,
+            area,
+            ctm,
+            stencil_color,
+        };
         if let Some(page) = self.viewport
             && let Some((bounds, w, h)) = tile_geometry(&candidate)
         {
@@ -738,6 +804,7 @@ impl<'a> Finder<'a> {
         bytes: &[u8],
         resources: Option<&'a Dictionary>,
         mut ctm: Matrix,
+        mut fill: Option<[u8; 3]>,
     ) -> Result<lopdf::content::Content> {
         let content = self.budget.operations(bytes)?;
         let mut stack = Vec::new();
@@ -753,9 +820,9 @@ impl<'a> Finder<'a> {
                         stack.len() < MAX_STATE_DEPTH,
                         "graphics state nesting limit exceeded"
                     );
-                    stack.push((ctm, invisible, ordinary_font));
+                    stack.push((ctm, invisible, ordinary_font, fill));
                 }
-                "Q" => (ctm, invisible, ordinary_font) = stack.pop().context("unmatched Q")?,
+                "Q" => (ctm, invisible, ordinary_font, fill) = stack.pop().context("unmatched Q")?,
                 "cm" => ctm = ctm.concat(Matrix::parse(&op.operands)?),
                 "Do" => {
                     let [name] = op.operands.as_slice() else {
@@ -769,9 +836,9 @@ impl<'a> Finder<'a> {
                     let id = id.context("expected an indirect XObject")?;
                     let stream = object.as_stream()?;
                     match stream.dict.get(b"Subtype")?.as_name()? {
-                        b"Image" => self.image(id, stream, ctm, resources)?,
+                        b"Image" => self.image(id, stream, ctm, resources, fill)?,
                         b"Form" => {
-                            self.form(id, stream, resources, ctm)?;
+                            self.form(id, stream, resources, ctm, fill)?;
                         }
                         _ => {
                             self.tiles = None;
@@ -798,7 +865,13 @@ impl<'a> Finder<'a> {
                 "TL" | "Tm" | "Td" | "TD" | "T*" | "Ts" | "Tz" | "Tw" | "Tc" => {}
                 // These parameters affect later path or glyph paint, not the
                 // color of an ordinary sampled image.
-                "g" | "G" | "rg" | "RG" | "k" | "K" | "w" | "J" | "j" | "d" => {}
+                "g" | "rg" | "k" => fill = super::vector::device_color(&op.operator, &op.operands).ok(),
+                "G" | "RG" | "K" | "w" | "J" | "j" | "d" => {}
+                "cs" | "sc" | "scn" => {
+                    fill = None;
+                    self.tiles = None;
+                    self.needs_page_paint = true;
+                }
                 // OCR layers often wrap the words in tagged-PDF spans. An /OC
                 // group, in contrast, controls the visibility of its contents.
                 "BMC" | "BDC" if matches!(op.operands.first(), Some(Object::Name(tag)) if tag == b"Span" || tag == b"Artifact") => {}
@@ -820,6 +893,7 @@ impl<'a> Finder<'a> {
         stream: &'a Stream,
         resources: Option<&'a Dictionary>,
         mut ctm: Matrix,
+        fill: Option<[u8; 3]>,
     ) -> Result<()> {
         ensure!(!self.forms.contains(&id), "recursive Form XObject");
         ensure!(
@@ -837,7 +911,7 @@ impl<'a> Finder<'a> {
         let first_image = self.visible_images;
         let first_tile = self.tiles.as_ref().map_or(0, Vec::len);
         self.forms.push(id);
-        self.walk(&bytes, resources, ctm)?;
+        self.walk(&bytes, resources, ctm, fill)?;
         self.forms.pop();
 
         // A Form can wrap an entire scan or a single strip. Keep its tiles
@@ -975,6 +1049,78 @@ mod tests {
         assert_eq!(mask_sample(&mask, (3, 3), 2, 2, true), 255);
         assert_eq!(mask_sample(&mask, (3, 3), 1, 1, true), 128);
         assert_eq!(mask_sample(&mask, (3, 3), 1, 1, false), 255);
+    }
+
+    #[test]
+    fn stencils_respect_polarity_color_row_padding_and_form_scope() {
+        let pages =
+            PdfPages::from_bytes(include_bytes!("../tests/fixtures/image_stencils.pdf")).unwrap();
+        let painted = pages.render(0).unwrap().into_rgb8();
+        assert_eq!(painted, pages.render(1).unwrap().into_rgb8());
+        for color in [[0, 0, 255], [255, 0, 0], [0, 255, 0]] {
+            assert!(painted.pixels().any(|p| p.0 == color));
+        }
+        // A mask-only scan gives the model native pixels and the inherited
+        // nonstroking color, with the transparent cells on white.
+        let text = pages
+            .extract_text_or_ocr(2, |image| {
+                let scan = image.into_rgb8();
+                assert_eq!(scan.dimensions(), (3, 2));
+                let red = [255, 0, 0];
+                let white = [255, 255, 255];
+                assert_eq!(
+                    scan.pixels().map(|p| p.0).collect::<Vec<_>>(),
+                    [red, white, red, white, red, white]
+                );
+                Ok("stencil".to_owned())
+            })
+            .unwrap();
+        assert_eq!(text, "stencil");
+        // Equivalent G4 masks use opposite BlackIs1 and image Decode values.
+        for page in [3, 4] {
+            assert_eq!(pages.render(page).unwrap(), pages.render(2).unwrap());
+            assert_eq!(
+                pages.render_scan(page).unwrap(),
+                pages.render_scan(2).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_stencil_dictionaries_report_the_page() {
+        let bytes = include_bytes!("../tests/fixtures/image_stencils.pdf");
+        for (key, value, expected) in [
+            ("BitsPerComponent", Object::Integer(8), "one bit"),
+            (
+                "ColorSpace",
+                Object::Name(b"DeviceGray".to_vec()),
+                "color space",
+            ),
+            (
+                "Decode",
+                Object::Array(vec![0.into(), 2.into()]),
+                "stencil Decode",
+            ),
+        ] {
+            let mut doc = Document::load_mem(bytes).unwrap();
+            doc.get_object_mut((6, 0))
+                .unwrap()
+                .as_stream_mut()
+                .unwrap()
+                .dict
+                .set(key, value);
+            let mut modified = Vec::new();
+            doc.save_to(&mut modified).unwrap();
+            let error = PdfPages::from_bytes(&modified)
+                .unwrap()
+                .render(0)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("PDF page 1") && error.contains(expected),
+                "{error}"
+            );
+        }
     }
 
     #[test]

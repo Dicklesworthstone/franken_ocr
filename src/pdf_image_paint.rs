@@ -26,6 +26,7 @@ impl ImageBudget {
         &mut self,
         raster: &mut SupersampledRaster,
         matrix: Matrix,
+        fill: [u8; 3],
         doc: &'a Document,
         source: PaintImage<'a>,
     ) -> Result<(), String> {
@@ -94,7 +95,7 @@ impl ImageBudget {
                     Some(ref image) => image,
                     None => decoded.insert(
                         source
-                            .decode(doc, &mut self.source_pixels)
+                            .decode(doc, &mut self.source_pixels, fill)
                             .map_err(|e| format!("image XObject: {e:#}"))?,
                     ),
                 };
