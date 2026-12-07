@@ -1084,9 +1084,9 @@ pub unsafe extern "C" fn focr_pdf_extract_text(
 ///
 /// # Safety
 /// `pdf` must be NULL or a live handle from [`focr_pdf_open`]. `out_png` and
-/// `out_len` must be NULL or valid writable slots; on success they receive a
-/// caller-owned buffer that must be released with [`focr_bytes_free`], passing
-/// back exactly the length returned.
+/// `out_len` must be NULL or valid, non-overlapping writable slots. On error
+/// each supplied slot is cleared. On success release the returned buffer with
+/// [`focr_bytes_free`], passing back exactly its length.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn focr_pdf_render_page(
@@ -1097,6 +1097,14 @@ pub unsafe extern "C" fn focr_pdf_render_page(
 ) -> i32 {
     guarded(EXIT_GENERIC, || {
         clear_error();
+        // Clear each supplied slot before checking either one or rendering.
+        // SAFETY: the caller supplies non-overlapping writable slots or NULL.
+        let has_png = unsafe { ptr_island::write_out(out_png, std::ptr::null_mut()) };
+        let has_len = unsafe { ptr_island::write_out(out_len, 0) };
+        if !has_png || !has_len {
+            set_error("focr_pdf_render_page: out_png or out_len was NULL");
+            return EXIT_USAGE;
+        }
         if pdf.is_null() {
             set_error("focr_pdf_render_page: pdf was NULL");
             return EXIT_USAGE;
@@ -1107,17 +1115,12 @@ pub unsafe extern "C" fn focr_pdf_render_page(
             Ok(png) => png,
             Err(err) => return fail("focr_pdf_render_page", &err),
         };
-        let len = png.len();
-        let ptr = Box::into_raw(png.into_boxed_slice()).cast::<u8>();
-        // SAFETY: the caller's out-parameters.
-        let wrote_ptr = unsafe { ptr_island::write_out(out_png, ptr) };
-        let wrote_len = unsafe { ptr_island::write_out(out_len, len) };
-        if !wrote_ptr || !wrote_len {
-            // Reclaim rather than leak when we cannot hand the buffer back.
-            // SAFETY: `ptr`/`len` are exactly what we just produced above.
-            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
-            set_error("focr_pdf_render_page: out_png or out_len was NULL");
-            return EXIT_USAGE;
+        let bytes = png.into_boxed_slice();
+        let len = bytes.len();
+        // SAFETY: both slots were validated above. The caller now owns this slice.
+        unsafe {
+            out_png.write(Box::into_raw(bytes).cast::<u8>());
+            out_len.write(len);
         }
         0
     })
@@ -1201,6 +1204,29 @@ fn split_cross_page_output(output: &str, expected: usize) -> FocrResult<Vec<Stri
     Ok(pages)
 }
 
+/// This C entry point transfers only a complete document. In particular, a
+/// stopped decode can already contain a marker for every selected page.
+fn require_complete_cross_page(
+    reason: franken_ocr::native_engine::FinishReason,
+    mut page_finishes: impl Iterator<Item = franken_ocr::native_engine::PageFinish>,
+) -> FocrResult<()> {
+    use franken_ocr::native_engine::{FinishReason, PageFinish};
+    let stopped = match reason {
+        FinishReason::Stop => {
+            match page_finishes.find(|f| !matches!(f, PageFinish::Marker | PageFinish::Eos)) {
+                None => return Ok(()),
+                Some(PageFinish::Cancelled) => return Err(FocrError::Cancelled),
+                Some(page) => page.as_str(),
+            }
+        }
+        FinishReason::Cancelled => return Err(FocrError::Cancelled),
+        FinishReason::Length | FinishReason::Budget | FinishReason::Runaway => reason.as_str(),
+    };
+    Err(FocrError::Timeout(format!(
+        "cross-page recognition stopped before completing the document ({stopped})"
+    )))
+}
+
 fn recognize_pdf_cross_page_envelope(
     engine: &FocrEngine,
     pdf: &FocrPdf,
@@ -1217,9 +1243,14 @@ fn recognize_pdf_cross_page_envelope(
         .select(Some(&selection))?;
     let document = engine.model.recognize_document(
         &mut source,
-        &franken_ocr::DocumentOptions::default(),
+        &franken_ocr::DocumentOptions::default()
+            .page_window(franken_ocr::native_engine::PageWindow::Off),
         &mut |_| {},
         None,
+    )?;
+    require_complete_cross_page(
+        document.finish_reason,
+        document.pages.iter().filter_map(|p| p.finish),
     )?;
     if let Some(skipped) = document.skipped.first() {
         return Err(FocrError::InputDecode(format!(
@@ -1262,6 +1293,11 @@ pub unsafe extern "C" fn focr_recognize_pdf_cross_page_json(
 ) -> i32 {
     guarded(EXIT_GENERIC, || {
         clear_error();
+        // SAFETY: the caller supplies a writable output slot or NULL.
+        if !unsafe { ptr_island::write_out(out_json, std::ptr::null_mut()) } {
+            set_error("focr_recognize_pdf_cross_page_json: out_json was NULL");
+            return EXIT_USAGE;
+        }
         // SAFETY: documented as NULL or a live engine handle.
         let Some(engine) = (unsafe { engine_ref(engine) }) else {
             set_error("focr_recognize_pdf_cross_page_json: engine was NULL");
@@ -1286,12 +1322,8 @@ pub unsafe extern "C" fn focr_recognize_pdf_cross_page_json(
         if ptr.is_null() {
             return EXIT_GENERIC;
         }
-        // SAFETY: the caller's out-parameter.
-        if !unsafe { ptr_island::write_out(out_json, ptr) } {
-            drop(unsafe { CString::from_raw(ptr) });
-            set_error("focr_recognize_pdf_cross_page_json: out_json was NULL");
-            return EXIT_USAGE;
-        }
+        // SAFETY: the writable slot was checked before recognition.
+        unsafe { out_json.write(ptr) };
         0
     })
 }
@@ -1476,6 +1508,92 @@ mod tests {
             focr_figure_result_free(std::ptr::null_mut());
             focr_string_free(std::ptr::null_mut());
             focr_bytes_free(std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[test]
+    fn cross_page_abi_refuses_incomplete_results_and_clears_failed_output() {
+        use franken_ocr::native_engine::{FinishReason, PageFinish};
+        let ended = [PageFinish::Marker, PageFinish::Eos];
+        assert!(require_complete_cross_page(FinishReason::Stop, ended.into_iter()).is_ok());
+        assert!(matches!(
+            require_complete_cross_page(FinishReason::Cancelled, ended.into_iter()),
+            Err(FocrError::Cancelled)
+        ));
+        for reason in [
+            FinishReason::Length,
+            FinishReason::Budget,
+            FinishReason::Runaway,
+        ] {
+            let err = require_complete_cross_page(reason, ended.into_iter())
+                .expect_err("incomplete document");
+            assert_eq!(err.exit_code(), 5);
+            assert!(err.to_string().contains(reason.as_str()));
+        }
+        for page in [
+            PageFinish::PageCap,
+            PageFinish::Runaway,
+            PageFinish::Length,
+            PageFinish::Budget,
+            PageFinish::Cancelled,
+        ] {
+            let err = require_complete_cross_page(
+                FinishReason::Stop,
+                [page, PageFinish::Eos].into_iter(),
+            )
+            .expect_err("incomplete page");
+            assert_eq!(
+                err.exit_code(),
+                if page == PageFinish::Cancelled { 6 } else { 5 }
+            );
+        }
+        let mut out = std::ptr::dangling_mut();
+        // SAFETY: NULL input handles take the usage-error path; out is writable.
+        assert_eq!(
+            unsafe {
+                focr_recognize_pdf_cross_page_json(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    &mut out,
+                )
+            },
+            EXIT_USAGE
+        );
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn pdf_render_abi_publishes_the_buffer_and_length_together() {
+        let bytes = include_bytes!("../../tests/fixtures/ocr_fine_detail.pdf");
+        // SAFETY: the input and each supplied output slot are valid for the
+        // call. Only a successfully transferred buffer is freed.
+        unsafe {
+            let pdf = focr_pdf_open(bytes.as_ptr(), bytes.len());
+            assert!(!pdf.is_null());
+            let mut ptr = std::ptr::dangling_mut();
+            let mut len = usize::MAX;
+            assert_eq!(
+                focr_pdf_render_page(pdf, 1, &mut ptr, std::ptr::null_mut()),
+                EXIT_USAGE
+            );
+            assert!(ptr.is_null());
+            assert_eq!(
+                focr_pdf_render_page(pdf, 1, std::ptr::null_mut(), &mut len),
+                EXIT_USAGE
+            );
+            assert_eq!(len, 0);
+            ptr = std::ptr::dangling_mut();
+            len = usize::MAX;
+            assert_ne!(focr_pdf_render_page(pdf, 0, &mut ptr, &mut len), 0);
+            assert!(ptr.is_null());
+            assert_eq!(len, 0);
+            assert_eq!(focr_pdf_render_page(pdf, 1, &mut ptr, &mut len), 0);
+            assert!(!ptr.is_null());
+            assert!(std::slice::from_raw_parts(ptr, len).starts_with(b"\x89PNG\r\n\x1a\n"));
+            focr_bytes_free(ptr, len);
+            focr_pdf_close(pdf);
         }
     }
 

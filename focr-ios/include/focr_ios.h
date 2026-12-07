@@ -188,11 +188,10 @@ uint32_t focr_pdf_page_count(const FocrPdf *pdf);
 int32_t focr_pdf_extract_text(const FocrPdf *pdf, uint32_t page,
                               uint8_t **out_text, size_t *out_len);
 
-// Rasterize one 1-based page to PNG bytes (caller frees with focr_bytes_free).
-// Pages whose codec has no pure-Rust decoder (JPEG 2000, JBIG2) and born-digital
-// vector pages fail with a message naming exactly what was unsupported, rather
-// than returning a wrong result — so a caller walking a whole document can skip
-// that page with a reason and keep going.
+// Rasterize one 1-based page to an OCR-resolution PNG. Both output slots
+// must be supplied and must not overlap. On success, release *out_png with
+// focr_bytes_free using exactly *out_len. On error, each supplied slot is
+// cleared. The error message identifies unsupported page content.
 int32_t focr_pdf_render_page(const FocrPdf *pdf, uint32_t page,
                              uint8_t **out_png, size_t *out_len);
 
@@ -200,7 +199,9 @@ int32_t focr_pdf_render_page(const FocrPdf *pdf, uint32_t page,
 // Unlimited-OCR pass, so a later page can use context from earlier pages. This
 // is not the independent per-page workflow: one unsupported raster, a 32K
 // context overflow, cancellation, or another engine failure refuses the whole
-// pass. `source_pages` are 1-based and must be strictly increasing.
+// pass. `source_pages` are 1-based and must be strictly increasing. On error
+// *out_json is NULL. A decode limit returns code 5 and cancellation returns 6,
+// even if the model already emitted a marker for the last selected page.
 //
 // On success, writes a JSON envelope to *out_json (caller frees with
 // focr_string_free):
