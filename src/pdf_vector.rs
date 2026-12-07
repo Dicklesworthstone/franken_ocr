@@ -9,9 +9,12 @@
 //! helper executable. Unknown paint operators refuse rather than disappearing
 //! from the page.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[path = "pdf_base_fonts.rs"]
+mod base_fonts;
 #[path = "pdf_forms.rs"]
 mod forms;
 #[path = "pdf_image_paint.rs"]
@@ -466,7 +469,7 @@ enum EmbeddedFont {
         widths: Vec<Option<f64>>,
     },
     SimpleType1C {
-        bytes: Vec<u8>,
+        bytes: Cow<'static, [u8]>,
         glyph_names: Vec<Option<String>>,
         widths: Vec<Option<f64>>,
     },
@@ -1986,9 +1989,9 @@ fn render_simple_type1c(
         let glyph_name = glyph_names
             .get(index)
             .and_then(Option::as_deref)
-            .ok_or_else(|| format!("Type1 WinAnsi code {code} has no admitted glyph name"))?;
+            .ok_or_else(|| format!("Type1 character code {code} has no admitted glyph name"))?;
         let glyph_id = table.glyph_index_by_name(glyph_name).ok_or_else(|| {
-            format!("Type1 WinAnsi code {code} names missing CFF glyph /{glyph_name}")
+            format!("Type1 character code {code} names missing CFF glyph /{glyph_name}")
         })?;
         let glyph_to_page = context
             .text
@@ -2019,7 +2022,7 @@ fn render_simple_type1c(
         let width = widths
             .get(index)
             .and_then(|width| *width)
-            .ok_or_else(|| format!("Type1 WinAnsi code {code} has no declared PDF width"))?;
+            .ok_or_else(|| format!("Type1 character code {code} has no declared PDF width"))?;
         context.text.advance_glyph(width, *code == b' ')?;
     }
     Ok(())
@@ -2036,21 +2039,36 @@ fn advance_text(text: &mut TextState, amount: f64) -> Result<(), String> {
     }
 }
 
+fn page_resources(doc: &Document, page_id: ObjectId) -> Result<Option<&Dictionary>, String> {
+    super::inherited(doc, page_id, b"Resources")
+        .map(|object| dereference_dict(doc, object, "page resources"))
+        .transpose()
+}
+
 fn load_embedded_font(
     doc: &Document,
     page_id: ObjectId,
     font_name: &[u8],
 ) -> Result<EmbeddedFont, String> {
-    let page_fonts = doc
-        .get_page_fonts(page_id)
-        .map_err(|error| format!("read page font resources: {error}"))?;
-    let font = page_fonts.get(font_name).ok_or_else(|| {
+    load_font_dictionary(doc, page_font_dictionary(doc, page_id, font_name)?)
+}
+
+pub(super) fn page_font_dictionary<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+    font_name: &[u8],
+) -> Result<&'a Dictionary, String> {
+    let missing = || {
         format!(
             "page has no font resource /{}",
             String::from_utf8_lossy(font_name)
         )
-    })?;
-    load_font_dictionary(doc, font)
+    };
+    let resources = page_resources(doc, page_id)?.ok_or_else(missing)?;
+    let fonts = resources.get(b"Font").map_err(|_| missing())?;
+    let fonts = dereference_dict(doc, fonts, "page Font resources")?;
+    let font = fonts.get(font_name).map_err(|_| missing())?;
+    dereference_dict(doc, font, "page font")
 }
 
 fn load_font_dictionary(doc: &Document, font: &Dictionary) -> Result<EmbeddedFont, String> {
@@ -2060,7 +2078,10 @@ fn load_font_dictionary(doc: &Document, font: &Dictionary) -> Result<EmbeddedFon
         .map_err(|error| format!("font has no valid /Subtype: {error}"))?;
     match subtype {
         b"Type0" => load_identity_h_font(doc, font),
-        b"Type1" => load_simple_type1c_font(doc, font),
+        b"Type1" => match base_fonts::load(doc, font)? {
+            Some(font) => Ok(font),
+            None => load_simple_type1c_font(doc, font),
+        },
         b"TrueType" => load_simple_true_type(doc, font),
         other => Err(format!(
             "font subtype /{} is outside the admitted vector/text subset",
@@ -2295,7 +2316,7 @@ fn load_simple_type1c_font(doc: &Document, type1: &Dictionary) -> Result<Embedde
     let program = load_simple_type1c_program(doc, type1)?;
     let widths = parse_simple_widths(doc, type1)?;
     Ok(EmbeddedFont::SimpleType1C {
-        bytes: program.bytes,
+        bytes: Cow::Owned(program.bytes),
         glyph_names: program.glyph_names,
         widths,
     })
@@ -2400,6 +2421,14 @@ pub(super) fn parse_simple_type1_encoding(
         }
     }
 
+    apply_encoding_differences(&mut glyph_names, differences)?;
+    Ok(glyph_names)
+}
+
+fn apply_encoding_differences(
+    glyph_names: &mut [Option<String>],
+    differences: &[Object],
+) -> Result<(), String> {
     let mut next_code = None::<u16>;
     let mut explicitly_assigned = [false; 256];
     for item in differences {
@@ -2450,7 +2479,7 @@ pub(super) fn parse_simple_type1_encoding(
             }
         }
     }
-    Ok(glyph_names)
+    Ok(())
 }
 
 pub(super) fn win_ansi_glyph_name(code: u8) -> Option<&'static str> {
@@ -2882,25 +2911,10 @@ pub(super) fn apply_lilypond_ext_gstate(
     let [Object::Name(name)] = operands else {
         return Err("gs expects one graphics-state resource name".to_owned());
     };
-    let (direct_resources, resource_ids) = doc
-        .get_page_resources(page_id)
-        .map_err(|error| format!("read page resources for gs: {error}"))?;
-
-    let mut state = None;
-    if let Some(resources) = direct_resources {
-        state = find_ext_gstate(doc, resources, name)?;
-    }
-    if state.is_none() {
-        for resource_id in resource_ids {
-            let resources = doc
-                .get_dictionary(resource_id)
-                .map_err(|error| format!("read inherited page resources for gs: {error}"))?;
-            if let Some(found) = find_ext_gstate(doc, resources, name)? {
-                state = Some(found);
-                break;
-            }
-        }
-    }
+    let state = page_resources(doc, page_id)?
+        .map(|resources| find_ext_gstate(doc, resources, name))
+        .transpose()?
+        .flatten();
     let state = state.ok_or_else(|| {
         format!(
             "page has no ExtGState resource /{}",

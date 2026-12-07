@@ -548,6 +548,9 @@ drawing order at up to 300 DPI, reducing resolution for large pages to stay with
 the raster budget. This preserves fine strokes and small type. It honors clipping,
 image transforms and supported soft masks, so captions and images remain in place. The library’s
 `render_scan` method still extracts the principal scan at native resolution.
+The renderer includes all fourteen standard PDF faces, so ordinary Helvetica, Times,
+Courier, Symbol and Zapf Dingbats text can be previewed and recognized offline
+even when a document omits its fonts. It honors PDF encoding differences and explicit widths.
 Image-free pages can also render embedded glyph outlines, including LilyPond scores. The renderer honors PDF glyph advances and CID-to-glyph maps in
 embedded TrueType fonts, including compressed font programs. It handles
 grayscale, RGB, and device CMYK fills and strokes, including white overpainting.

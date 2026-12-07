@@ -1,0 +1,9 @@
+The CFF font programs in this directory come from the PDFium project.
+Copyright 2014 The PDFium Authors. Original font data copyright 2014 Foxit Software Inc.
+
+The bytes are the unmodified contents of the Foxit font arrays from
+https://github.com/chromium/pdfium/tree/a84323421e94f484faca52dd9d027934eba42ab8/core/fxge/fontdata/chromefontdata
+See LICENSE for redistribution terms.
+
+The encoding tables in encodings.rs are from core/fpdfapi/font/cpdf_fontencoding.cpp
+at the same revision. Copyright 2016 The PDFium Authors.

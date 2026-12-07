@@ -2012,18 +2012,8 @@ fn load_font_map(
         font_resource: Some(font_resource.to_owned()),
         detail,
     };
-    let fonts = doc.get_page_fonts(page_id).map_err(|cause| {
-        error(
-            PdfSelectableTextErrorKind::MissingResource,
-            format!("read page font resources: {cause}"),
-        )
-    })?;
-    let font = fonts.get(font_name).ok_or_else(|| {
-        error(
-            PdfSelectableTextErrorKind::MissingResource,
-            format!("page has no font resource /{font_resource}"),
-        )
-    })?;
+    let font = super::vector::page_font_dictionary(doc, page_id, font_name)
+        .map_err(|detail| error(PdfSelectableTextErrorKind::MissingResource, detail))?;
     require_name(font, b"Type", b"Font")
         .map_err(|detail| error(PdfSelectableTextErrorKind::UnsupportedFont, detail))?;
     let subtype = font
