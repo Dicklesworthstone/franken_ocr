@@ -665,6 +665,15 @@ final document. It works offline without model weights. Add `--run 2` to
 select an earlier run or `--json` to keep source-page identities, layout,
 skipped-page diagnostics and the run outcome.
 
+For independent Unlimited-OCR or Unlimited-OCR-2 pages, pass `--resume` and
+`--page-results` together from the first run. For example, rerun
+`focr ocr book.pdf --resume --page-results pages.ndjson -o book.md` after an
+interruption. Matching completed pages are rasterized and checked, then their
+text and layout are reused. Skipped pages and partial decodes are recognized
+again. The recovery identity includes the source bytes, loaded weights,
+executable, settings, execution tier and thread budget. Streams created without
+`--resume` remain readable with `focr recover-pages pages.ndjson -o book.md`.
+
 **Tall captures (full-page screenshots).** A full-page browser capture (e.g. the
 Awesome Screenshot extension) is one extremely tall image — 1:4 to 1:10 aspect.
 A single model pass over such an image squashes glyphs below legibility and used

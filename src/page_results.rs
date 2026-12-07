@@ -15,6 +15,7 @@ use crate::{FocrError, FocrResult, Half, PageResult, StreamedPage};
 pub(crate) const FORMAT: &str = "focr.page-results.v1";
 
 struct Stream {
+    reusable: crate::page_resume::ReplayPages,
     file: File,
     error: Option<String>,
     ended: bool,
@@ -35,6 +36,7 @@ impl PageResults {
         pages: usize,
         selected: usize,
         multi_page: bool,
+        resume_key: Option<&str>,
     ) -> FocrResult<Self> {
         let failed = |why: &dyn std::fmt::Display| {
             FocrError::Usage(format!("--page-results {}: {why}", path.display()))
@@ -66,6 +68,7 @@ impl PageResults {
             }
         }
         let len = file.metadata().map_err(|e| failed(&e))?.len();
+        let mut reusable = crate::page_resume::ReplayPages::new();
         if len != 0 {
             let mut first = String::new();
             BufReader::new((&file).take(64 * 1024))
@@ -75,6 +78,10 @@ impl PageResults {
                 .is_ok_and(|v| v["format"] == FORMAT && v["event"] == "start")
             {
                 return Err(failed(&"existing file is not a page-results stream"));
+            }
+            if let Some(key) = resume_key {
+                file.rewind().map_err(|e| failed(&e))?;
+                reusable = crate::page_resume::read(BufReader::new(&file), key)?;
             }
             // A killed writer can leave the final line incomplete. Keep every
             // complete record from earlier runs, including their last page.
@@ -94,10 +101,14 @@ impl PageResults {
             }
         }
         file.seek(SeekFrom::End(0)).map_err(|e| failed(&e))?;
-        let header = json!({"format":FORMAT,"event":"start","source":input.to_string_lossy(),
+        let mut header = json!({"format":FORMAT,"event":"start","source":input.to_string_lossy(),
             "source_pages":pages,"selected":selected,"mode":if multi_page {"multi_page"}else{"independent"}});
+        if let Some(key) = resume_key {
+            header["resume_key"] = key.into();
+        }
         let stream = Self {
             stream: Arc::new(Mutex::new(Stream {
+                reusable,
                 file,
                 error: None,
                 ended: false,
@@ -107,6 +118,17 @@ impl PageResults {
         };
         stream.begin()?;
         Ok(stream)
+    }
+
+    pub(crate) fn reusable_pages(&self) -> Option<crate::page_resume::ReplayPages> {
+        self.header.get("resume_key")?;
+        Some(std::mem::take(
+            &mut self
+                .stream
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reusable,
+        ))
     }
 
     pub(crate) fn begin(&self) -> FocrResult<()> {
@@ -160,13 +182,21 @@ impl PageResults {
             })
     }
 
-    pub(crate) fn independent(&self, step: PageStep, doc: &RecognizedDocument, size: (u32, u32)) {
-        self.record(
-            &json!({"event":"page","status":"decoded","source_page":step.source_page,
+    pub(crate) fn independent(
+        &self,
+        step: PageStep,
+        doc: &RecognizedDocument,
+        size: (u32, u32),
+        resume: Option<(&str, &crate::native_engine::DecodeReport)>,
+    ) {
+        let mut row = json!({"event":"page","status":"decoded","source_page":step.source_page,
             "half":step.half.map(Half::as_str),"input_index":step.index+1,
             "markdown":doc.markdown,"raw":doc.raw,"width":size.0,"height":size.1,
-            "layout":doc.layout.iter().map(LayoutSpan::to_json).collect::<Vec<_>>() }),
-        );
+            "layout":doc.layout.iter().map(LayoutSpan::to_json).collect::<Vec<_>>() });
+        if let Some((raster, report)) = resume {
+            crate::page_resume::seal(&mut row, raster, report);
+        }
+        self.record(&row);
     }
 
     pub(crate) fn skipped(&self, page: usize, half: Option<Half>, error: &FocrError) {
@@ -269,7 +299,7 @@ mod tests {
         let path = dir.join("book.ndjson");
         let _ = std::fs::remove_file(&path);
         let input = dir.join("book.tiff");
-        let open = || PageResults::open(&path, &input, &[&input], 9, 2, false);
+        let open = || PageResults::open(&path, &input, &[&input], 9, 2, false, None);
         let first = open().unwrap();
         assert!(open().is_err());
         let page = RecognizedDocument {
@@ -290,6 +320,7 @@ mod tests {
             },
             &page,
             (80, 100),
+            None,
         );
         let live = rows(&path);
         assert_eq!(live.len(), 2);

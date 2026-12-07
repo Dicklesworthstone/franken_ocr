@@ -5582,6 +5582,11 @@ impl OcrModel {
         self.arch
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn artifact_sha256(&self) -> &str {
+        self.weights.artifact_sha256()
+    }
+
     /// Which model this is, for a run's outputs (U2-E1).
     #[must_use]
     pub fn identity(&self) -> ModelIdentity {

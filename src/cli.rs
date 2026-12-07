@@ -518,7 +518,9 @@ pub struct OcrRequestArgs {
     #[arg(long, value_name = "N|auto|off")]
     pub page_window: Option<native_engine::PageWindow>,
     /// Continue an interrupted unlimited-ocr-2 `--multi-page` document from
-    /// its last completed window: the result is byte-identical to an
+    /// its last completed window. With independent pages and --page-results,
+    /// use --resume on the first run and on restart to reuse completed pages
+    /// with matching source, model and settings. A resumed window matches an
     /// uninterrupted run. Re-running the same command does the same.
     /// `--resume=recompute` keeps the completed pages and recomputes the next
     /// window when the run cannot continue exactly (its settings changed, or
@@ -2416,9 +2418,14 @@ fn run_ocr_inner(
                 .into(),
         ));
     }
-    if (request.resume.is_some() || request.keep_checkpoint) && !paged_document {
+    let resume_pages = !request.multi_page
+        && is_document
+        && args.page_results.is_some()
+        && request.resume == Some(ResumeMode::Matching)
+        && !request.keep_checkpoint;
+    if (request.resume.is_some() || request.keep_checkpoint) && !paged_document && !resume_pages {
         return Err(FocrError::Usage(
-            "--resume and --keep-checkpoint continue a windowed document: pass --multi-page \
+            "--resume needs --page-results for independent pages, or a windowed document: pass --multi-page \
              with --model unlimited-ocr-2"
                 .into(),
         ));
@@ -2435,6 +2442,26 @@ fn run_ocr_inner(
     let source = is_document
         .then(|| open_page_source(&request))
         .transpose()?;
+    let resume_key = if resume_pages {
+        let model = recognize_with_autodownload(&request, robot_mode, |path| {
+            let path = path.map_or_else(OcrEngine::model_path, Path::to_path_buf);
+            engine.model_at(&path)
+        })?;
+        if !matches!(model.arch().id(), "unlimited-ocr" | "unlimited-ocr-2") {
+            return Err(FocrError::Usage(
+                "independent --resume supports unlimited-ocr and unlimited-ocr-2".into(),
+            ));
+        }
+        // Both architectures pin tokenizer.json. Check the very tokenizer the
+        // forward uses, even if every selected page is already complete.
+        model.tokenizer()?;
+        let key = independent_resume_key(&request, &model)?;
+        // Pin the cached instance when the caller used an id or search path.
+        request.model = Some(model.path().to_owned());
+        Some(key)
+    } else {
+        None
+    };
     let page_results = if let Some(path) = &args.page_results {
         let Some(source) = &source else {
             return Err(FocrError::Usage(
@@ -2453,6 +2480,7 @@ fn run_ocr_inner(
             source.source_len(),
             source.len(),
             request.multi_page,
+            resume_key.as_deref(),
         )?)
     } else {
         None
@@ -2575,8 +2603,10 @@ fn run_ocr_inner(
     // the v1 multi-page truncation / page-merge warnings, after the input's
     // own warnings. Absent when the model's arm records no decode report (the
     // zoo models).
-    let decode_report = resident_report.or_else(|| engine.take_last_decode_report());
     let mut ends = document_outcome.independent;
+    let decode_report = resident_report
+        .or_else(|| ends.v1_report.take())
+        .or_else(|| engine.take_last_decode_report());
     let finish_reason = if matches!(figure_error, Some(FocrError::Cancelled)) {
         Some(native_engine::FinishReason::Cancelled)
     } else {
@@ -3413,12 +3443,25 @@ struct DocumentOutcome {
 /// Outcomes from independent one-page Unlimited-OCR-2 decodes.
 #[derive(Debug, Default)]
 struct IndependentPageEnds {
+    v1_report: Option<native_engine::DecodeReport>,
     bodies: Option<usize>,
     stopped: Option<(native_engine::FinishReason, PageStep)>,
     warnings: Vec<native_engine::RunWarning>,
 }
 
 impl IndependentPageEnds {
+    // Match the engine's accumulated single-page v1 diagnostics across both
+    // freshly decoded and restored pages. Token IDs are unused by CLI output.
+    fn accumulate_v1(&mut self, mut report: native_engine::DecodeReport) {
+        report.ids.clear();
+        if let Some(prior) = &self.v1_report {
+            report.decodes += prior.decodes;
+            report.length_stops += prior.length_stops;
+            report.runaway_stops += prior.runaway_stops;
+        }
+        self.v1_report = Some(report);
+    }
+
     /// A v2 independent page is a document of one. Its budget, page-cap
     /// warning and body count belong to this source page, even when the
     /// following page reaches EOS. Never retain the page's token IDs.
@@ -3940,6 +3983,51 @@ fn write_page_figures(
     }
 }
 
+/// Bind replay to the actual executable, loaded model, input, settings and
+/// native execution route. Only digests are persisted; environment values and
+/// user questions never enter the recovery header.
+fn independent_resume_key(
+    request: &OcrRequest,
+    model: &native_engine::OcrModel,
+) -> FocrResult<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    field(b"focr-independent-pages-v1");
+    field(crate::page_source::input_sha256(&request.image)?.as_bytes());
+    let binary = std::env::current_exe().map_err(|e| {
+        FocrError::Other(anyhow::anyhow!(
+            "identifying executable for page resume: {e}"
+        ))
+    })?;
+    field(crate::page_source::input_sha256(&binary)?.as_bytes());
+    field(model.arch().id().as_bytes());
+    field(model.artifact_sha256().as_bytes());
+    field(simd::tier_string().as_bytes());
+    field(&crate::thread_budget().to_le_bytes());
+    let mut settings = request.clone();
+    settings.image.clear();
+    settings.model = None;
+    field(format!("{settings:?}").as_bytes());
+    let env: std::collections::BTreeMap<_, _> = std::env::vars_os()
+        .filter(|(k, _)| {
+            let key = k.to_string_lossy();
+            key.starts_with("FOCR_")
+                || key.starts_with("RAYON_")
+                || key.starts_with("FT_")
+                || key.starts_with("MATRIXMULTIPLY_")
+        })
+        .collect();
+    for (name, value) in env {
+        field(name.as_encoded_bytes());
+        field(value.as_encoded_bytes());
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 /// Recognize every page of a PDF or a directory of page images, concatenating
 /// the per-page markdown into one document (successful pages joined by a blank
 /// line) and collecting each decoded page's layout spans for the JSON output.
@@ -3981,29 +4069,55 @@ fn recognize_document_pages(
         let page_count = source.source_len();
         let bar = progress::Progress::new("ocr", source.len(), run.show_progress);
         let mut ends = IndependentPageEnds::default();
-        let (read, interrupted) = source.read_pages_while(
-            |image| {
+        let mut replay = page_results.and_then(crate::page_results::PageResults::reusable_pages);
+        let verified = replay.is_some();
+        // read_pages_while_at delivers the decision for each successful read
+        // before advancing the iterator. Keep its digest/report just that long.
+        let evidence = std::cell::RefCell::new(None);
+        let (read, interrupted) = source.read_pages_while_at(
+            |step, image| {
                 let size = (image.width(), image.height());
-                let doc = match model {
-                    Some(m) => engine.recognize_dynamic_with_layout_model(m, image),
-                    None => engine.recognize_dynamic_with_layout(image),
-                }?;
+                let mut saved_report = None;
+                let raster = verified.then(|| crate::page_resume::raster_sha256(&image));
+                let saved = replay
+                    .as_mut()
+                    .and_then(|pages| pages.remove(&((step.index + 1) as u64)));
+                let doc = if let (Some(row), Some(digest)) = (saved, raster.as_deref()) {
+                    let (doc, report) = crate::page_resume::restore(row, step, digest, size)?;
+                    saved_report = Some(report);
+                    doc
+                } else {
+                    match model {
+                        Some(m) => engine.recognize_dynamic_with_layout_model(m, image),
+                        None => engine.recognize_dynamic_with_layout(image),
+                    }?
+                };
+                *evidence.borrow_mut() = Some((raster, saved_report));
                 Ok((doc, size))
             },
             &mut page_progress(run, &bar, noun, page_count, page_results),
             |step, (doc, size)| {
-                let decision = if run.paged_model.is_some()
-                    && let Some(report) = engine.take_last_decode_report()
-                {
-                    ends.record(step, report)
-                } else {
-                    PageDecision::COMPLETE
-                };
-                if decision.include
-                    && let Some(results) = page_results
-                {
-                    results.independent(step, doc, *size);
+                let (raster, restored) = evidence.take().expect("a completed page read");
+                let report = restored.or_else(|| {
+                    (verified || run.paged_model.is_some())
+                        .then(|| engine.take_last_decode_report())
+                        .flatten()
+                });
+                let include = run.paged_model.is_none()
+                    || report
+                        .as_ref()
+                        .is_none_or(|r| r.pages.is_some_and(|pages| pages.bodies > 0));
+                if include && let Some(results) = page_results {
+                    results.independent(step, doc, *size, raster.as_deref().zip(report.as_ref()));
                 }
+                let decision = match report {
+                    Some(report) if run.paged_model.is_some() => ends.record(step, report),
+                    Some(report) => {
+                        ends.accumulate_v1(report);
+                        PageDecision::COMPLETE
+                    }
+                    None => PageDecision::COMPLETE,
+                };
                 if run.robot_mode && decision.include {
                     emit(&decoded_source_page(step, &doc.raw));
                 }
@@ -8220,9 +8334,16 @@ mod tests {
         let figure = dir.join("page1_figure_1.png");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&figure);
-        let results =
-            crate::page_results::PageResults::open(&path, Path::new("book.pdf"), &[], 1, 1, false)
-                .unwrap();
+        let results = crate::page_results::PageResults::open(
+            &path,
+            Path::new("book.pdf"),
+            &[],
+            1,
+            1,
+            false,
+            None,
+        )
+        .unwrap();
         std::fs::hard_link(&path, &figure).unwrap();
         let before = std::fs::read(&path).unwrap();
         let crop = image::DynamicImage::new_rgb8(4, 3);

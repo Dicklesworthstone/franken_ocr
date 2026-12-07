@@ -29,6 +29,8 @@ mod page_results;
 #[cfg(feature = "native")]
 mod page_recovery;
 #[cfg(feature = "native")]
+mod page_resume;
+#[cfg(feature = "native")]
 pub mod conformance;
 #[cfg(feature = "native")]
 pub mod dist;

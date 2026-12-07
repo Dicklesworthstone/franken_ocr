@@ -726,6 +726,15 @@ impl PageSource {
         &mut self,
         mut read: impl FnMut(DynamicImage) -> FocrResult<T>,
         observer: &mut dyn FnMut(PageEvent<'_>),
+        decide: impl FnMut(PageStep, &T) -> PageDecision,
+    ) -> FocrResult<(PagesRead<T>, Option<PageStep>)> {
+        self.read_pages_while_at(|_, image| read(image), observer, decide)
+    }
+
+    pub(crate) fn read_pages_while_at<T>(
+        &mut self,
+        mut read: impl FnMut(PageStep, DynamicImage) -> FocrResult<T>,
+        observer: &mut dyn FnMut(PageEvent<'_>),
         mut decide: impl FnMut(PageStep, &T) -> PageDecision,
     ) -> FocrResult<(PagesRead<T>, Option<PageStep>)> {
         let mut pages = Vec::new();
@@ -742,7 +751,7 @@ impl PageSource {
                 half: item.half,
             };
             observer(PageEvent::Started(step));
-            match item.raster.and_then(&mut read) {
+            match item.raster.and_then(|image| read(step, image)) {
                 Ok(value) => {
                     let duration = started.elapsed();
                     any_read = true;
