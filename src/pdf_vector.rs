@@ -12,6 +12,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[path = "pdf_forms.rs"]
+mod forms;
+
 use image::{DynamicImage, GrayImage, RgbImage};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -455,6 +458,7 @@ pub(super) struct SimpleType1CProgram {
 }
 
 struct TextRenderContext<'a> {
+    scoped_fonts: &'a BTreeMap<Vec<u8>, &'a Dictionary>,
     graphics: &'a GraphicsState,
     text: &'a mut TextState,
     raster: &'a mut SupersampledRaster,
@@ -1273,9 +1277,14 @@ pub(crate) fn render_mtdt_vector_page(
     content: &Content<Vec<Operation>>,
     bounds: [f64; 4],
 ) -> Result<DynamicImage, String> {
+    let expanded = forms::expand(doc, page_id, &content.operations)?;
+    let operations = expanded
+        .operations
+        .as_deref()
+        .unwrap_or(&content.operations);
     // Keep monochrome documents at one byte per supersample. Neutral CMYK
     // inks (C=M=Y) and neutral RGB also render identically in one channel.
-    let color = content.operations.iter().any(|op| {
+    let color = operations.iter().any(|op| {
         matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K")
             && device_color(&op.operator, &op.operands).is_ok_and(|[r, g, b]| r != g || g != b)
     });
@@ -1290,7 +1299,7 @@ pub(crate) fn render_mtdt_vector_page(
     let mut fonts = BTreeMap::<Vec<u8>, EmbeddedFont>::new();
     let mut budget = RenderBudget::default();
 
-    for (operation_index, operation) in content.operations.iter().enumerate() {
+    for (operation_index, operation) in operations.iter().enumerate() {
         if pending_clip.is_some()
             && !matches!(
                 operation.operator.as_str(),
@@ -1544,6 +1553,7 @@ pub(crate) fn render_mtdt_vector_page(
                 "TL" => set_text_leading(&mut text, &operation.operands),
                 "TJ" | "Tj" | "'" | "\"" => {
                     let mut context = TextRenderContext {
+                        scoped_fonts: &expanded.fonts,
                         graphics: &graphics,
                         text: &mut text,
                         raster: &mut raster,
@@ -1586,7 +1596,12 @@ pub(crate) fn render_mtdt_vector_page(
                         _ => unreachable!("outer match restricts text-show operators"),
                     }
                 }
-                "gs" => apply_lilypond_ext_gstate(doc, page_id, &operation.operands),
+                "gs" => match operation.operands.as_slice() {
+                    [Object::Name(name)] if expanded.states.contains_key(name) => {
+                        validate_ext_gstate(expanded.states[name], name)
+                    }
+                    operands => apply_lilypond_ext_gstate(doc, page_id, operands),
+                },
                 "g" | "rg" | "k" => {
                     graphics.fill = device_color(&operation.operator, &operation.operands)?;
                     Ok(())
@@ -1760,7 +1775,10 @@ fn render_embedded_font_bytes(
                 "vector page exceeds the {MAX_VECTOR_FONT_COUNT}-font limit"
             ));
         }
-        let font = load_embedded_font(doc, page_id, &font_name)?;
+        let font = match context.scoped_fonts.get(&font_name) {
+            Some(font) => load_font_dictionary(doc, font)?,
+            None => load_embedded_font(doc, page_id, &font_name)?,
+        };
         fonts.insert(font_name.clone(), font);
     }
     let font = fonts
@@ -1978,6 +1996,10 @@ fn load_embedded_font(
             String::from_utf8_lossy(font_name)
         )
     })?;
+    load_font_dictionary(doc, font)
+}
+
+fn load_font_dictionary(doc: &Document, font: &Dictionary) -> Result<EmbeddedFont, String> {
     let subtype = font
         .get(b"Subtype")
         .and_then(Object::as_name)
@@ -2831,6 +2853,10 @@ pub(super) fn apply_lilypond_ext_gstate(
             String::from_utf8_lossy(name)
         )
     })?;
+    validate_ext_gstate(state, name)
+}
+
+fn validate_ext_gstate(state: &Dictionary, name: &[u8]) -> Result<(), String> {
     for (key, _) in state.iter() {
         if key != b"Type" && key != b"SA" {
             return Err(format!(

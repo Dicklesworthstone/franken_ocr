@@ -552,6 +552,7 @@ Vector clipping paths use nonzero or even-odd winding (`W`/`W*`), intersect with
 the active clip, and survive graphics-state save/restore. Clipping applies to
 fills, strokes, and embedded glyphs on the same antialiased sample grid; saved
 clips share bounded coverage buffers.
+Nested vector Form XObjects apply their own transforms and clipping boxes, resolve fonts and graphics states from their resources, and restore the caller’s state on return.
 Rendering respects the visible page box and page rotation. An
 unsupported paint operator, font, or annotation appearance produces a diagnostic
 for that page. Use `focr pdf-text` to extract selectable text directly.
