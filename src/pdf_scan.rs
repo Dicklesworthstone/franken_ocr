@@ -218,15 +218,9 @@ impl<'a> Candidate<'a> {
 /// Intersect the inherited crop and media boxes. A mosaic must cover the
 /// visible page; two isolated illustrations must not become a synthetic scan.
 fn visible_box(doc: &Document, id: ObjectId) -> Option<[f64; 4]> {
-    let read = |object: &Object| -> Option<[f64; 4]> {
-        let numbers = doc.dereference(object).ok()?.1.as_array().ok()?;
-        let [x0, y0, x1, y1] = numbers.as_slice() else { return None };
-        let value = |v: &Object| Some(f64::from(doc.dereference(v).ok()?.1.as_float().ok()?));
-        Some([value(x0)?, value(y0)?, value(x1)?, value(y1)?])
-    };
-    let mut bounds = read(super::inherited(doc, id, b"MediaBox")?)?;
+    let mut bounds = read_box(doc, super::inherited(doc, id, b"MediaBox")?)?;
     if let Some(crop) = super::inherited(doc, id, b"CropBox") {
-        let crop = read(crop)?;
+        let crop = read_box(doc, crop)?;
         bounds = [
             bounds[0].max(crop[0]),
             bounds[1].max(crop[1]),
@@ -235,6 +229,38 @@ fn visible_box(doc: &Document, id: ObjectId) -> Option<[f64; 4]> {
         ];
     }
     (bounds[2] > bounds[0] && bounds[3] > bounds[1]).then_some(bounds)
+}
+
+fn read_box(doc: &Document, object: &Object) -> Option<[f64; 4]> {
+    let numbers = doc.dereference(object).ok()?.1.as_array().ok()?;
+    let [x0, y0, x1, y1] = numbers.as_slice() else { return None };
+    let value = |v: &Object| Some(f64::from(doc.dereference(v).ok()?.1.as_float().ok()?));
+    Some([value(x0)?, value(y0)?, value(x1)?, value(y1)?])
+}
+
+/// A plain Form clips its paint to its transformed BBox. A quarter turn or
+/// reflection keeps the clip rectangular. Other transforms and Forms with
+/// special rendering semantics stay on the principal-image path.
+fn plain_form_bounds(doc: &Document, stream: &Stream, ctm: Matrix) -> Option<[f64; 4]> {
+    if [b"Group".as_slice(), b"OC", b"Ref", b"OPI", b"Subtype2", b"PS"]
+        .iter()
+        .any(|key| stream.dict.has(key))
+    {
+        return None;
+    }
+    let [a, b, c, d, e, f] = ctm.0;
+    if !((b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)) {
+        return None;
+    }
+    let [x0, y0, x1, y1] = read_box(doc, stream.dict.get(b"BBox").ok()?)?;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (left, right) = (a * x0 + c * y0 + e, a * x1 + c * y1 + e);
+    let (bottom, top) = (b * x0 + d * y0 + f, b * x1 + d * y1 + f);
+    [left, right, bottom, top].iter().all(|v| v.is_finite()).then_some([
+        left.min(right), bottom.min(top), left.max(right), bottom.max(top)
+    ])
 }
 
 /// Geometry after applying a source tile's quarter turn or reflection.
@@ -487,8 +513,6 @@ impl<'a> Finder<'a> {
                     match stream.dict.get(b"Subtype")?.as_name()? {
                         b"Image" => self.image(id, stream, ctm, resources)?,
                         b"Form" => {
-                            // The Form BBox itself clips its contents.
-                            self.tiles = None;
                             self.form(id, stream, resources, ctm)?;
                         }
                         _ => self.tiles = None,
@@ -543,9 +567,26 @@ impl<'a> Finder<'a> {
             Err(_) => resources,
         };
         let bytes = self.budget.read_stream(stream)?;
+        let first_tile = self.tiles.as_ref().map_or(0, Vec::len);
         self.forms.push(id);
         self.walk(&bytes, resources, ctm)?;
         self.forms.pop();
+
+        // A Form can wrap an entire scan or a single strip. Keep its tiles
+        // only when none of their pixels can be clipped by this Form. Every
+        // enclosing Form repeats the check, so nested clips still apply.
+        if let Some(tiles) = &self.tiles
+            && !plain_form_bounds(self.doc, stream, ctm).is_some_and(|clip| {
+                tiles[first_tile..].iter().all(|tile| {
+                    tile_geometry(tile).is_some_and(|(bounds, _, _)| {
+                        bounds[0] >= clip[0] && bounds[1] >= clip[1]
+                            && bounds[2] <= clip[2] && bounds[3] <= clip[3]
+                    })
+                })
+            })
+        {
+            self.tiles = None;
+        }
         Ok(())
     }
 }
@@ -668,6 +709,50 @@ mod tests {
         assert_eq!(raster.dimensions(), (2, 3));
         // A 90-degree counterclockwise Form, reflected vertically on the page.
         assert_eq!(raster.as_raw(), &[1, 4, 2, 5, 3, 6]);
+    }
+
+    #[test]
+    fn nested_form_tiles_respect_transformed_and_ancestor_clips() {
+        let mut doc = Document::with_version("1.5");
+        let top = gray_scan(&mut doc, &[1, 2], 2);
+        let bottom = gray_scan(&mut doc, &[3, 4], 2);
+        // Reflect the strip placements in the Form's matrix, then reflect
+        // each image back. The resulting page reads left to right as usual.
+        let strips = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 2.into(), 2.into()],
+                "Matrix" => vec![(-1).into(), 0.into(), 0.into(), 1.into(), 2.into(), 0.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "T" => top, "B" => bottom } },
+            },
+            b"q -2 0 0 1 2 1 cm /T Do Q q -2 0 0 1 2 0 cm /B Do Q".to_vec(),
+        ));
+        let mut wrapper = |box_height: i64, group: bool| {
+            let mut dict = dictionary! {
+                "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 2.into(), box_height.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Strips" => strips } },
+            };
+            if group {
+                dict.set("Group", dictionary! { "S" => "Transparency" });
+            }
+            doc.add_object(Stream::new(dict, b"/Strips Do".to_vec()))
+        };
+        let full = wrapper(2, false);
+        let clipped = wrapper(1, false);
+        let grouped = wrapper(2, true);
+        let resources = dictionary! {
+            "XObject" => dictionary! { "Full" => full, "Clipped" => clipped, "Grouped" => grouped }
+        };
+        let complete_page = page_stream(&mut doc, b"10 0 0 10 0 0 cm /Full Do");
+        let clipped_page = page_stream(&mut doc, b"10 0 0 10 0 0 cm /Clipped Do");
+        let grouped_page = page_stream(&mut doc, b"10 0 0 10 0 0 cm /Grouped Do");
+        let pdf = pages(doc, resources, vec![complete_page.into(), clipped_page.into(), grouped_page.into()]);
+        let complete = pdf.render_scan(0).unwrap().unwrap().into_luma8();
+        assert_eq!(complete.dimensions(), (2, 2));
+        assert_eq!(complete.into_raw(), [1, 2, 3, 4]);
+        for page in [1, 2] {
+            // Preserve the existing principal-image result on complex Forms.
+            assert_eq!(pdf.render(page).unwrap().dimensions(), (2, 1));
+        }
     }
 
     #[test]
