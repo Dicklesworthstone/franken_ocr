@@ -71,6 +71,39 @@ fn a_uniform_scan_skips_the_model_but_one_faint_pixel_reaches_it() {
     assert_eq!(text.unwrap(), "pencil mark");
 }
 
+#[test]
+fn outlined_letters_and_mixed_paint_reach_ocr_as_the_complete_page() {
+    use lopdf::{dictionary, Document, Object, Stream};
+    // An outlined H has no text operators. Its stems must survive both on
+    // their own and beside a scan in the composite raster.
+    for with_image in [false, true] {
+        let mut doc = Document::load_mem(MIXED).unwrap();
+        let id = doc.get_pages()[&1];
+        let mut ops = b"0 g 10 10 2 12 re 18 10 2 12 re 12 15 6 2 re f\n".to_vec();
+        if with_image {
+            ops.extend_from_slice(b"q 40 0 0 40 45 40 cm /Scan Do Q\n");
+        }
+        let content = doc.add_object(Stream::new(dictionary! {}, ops));
+        doc.get_dictionary_mut(id).unwrap().set("Contents", Object::Reference(content));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let pdf = PdfPages::from_bytes(&bytes).unwrap();
+        assert!(pdf.extract_text(0).unwrap().trim().is_empty());
+        let expected = pdf.render_for_ocr(0).unwrap().into_rgb8();
+        let text = pdf.extract_text_or_ocr(0, |raster| {
+            let raster = raster.into_rgb8();
+            assert_eq!(raster.dimensions(), (417, 417));
+            assert_eq!(raster, expected);
+            assert!(raster[(46, 350)][0] < 32, "letter stem was lost");
+            if with_image {
+                assert!(raster[(230, 120)][0] < 220, "scan was lost");
+            }
+            Ok("H".into())
+        }).unwrap();
+        assert_eq!(text, "H");
+    }
+}
+
 #[cfg(feature = "native")]
 mod cli {
     use std::fs::File;

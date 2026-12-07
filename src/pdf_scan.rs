@@ -31,11 +31,23 @@ impl Placement {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RasterMode {
+    ScanOnly,
+    Page(super::vector::Resolution),
+    TextFallback,
+}
+
 pub(super) fn render(
     doc: &Document,
     page_id: ObjectId,
-    resolution: Option<super::vector::Resolution>,
+    mode: RasterMode,
 ) -> Result<Option<DynamicImage>> {
+    let resolution = match mode {
+        RasterMode::ScanOnly => None,
+        RasterMode::Page(resolution) => Some(resolution),
+        RasterMode::TextFallback => Some(super::vector::Resolution::Ocr),
+    };
     let page = doc.get_dictionary(page_id)?;
     // Resource-only legacy pages have no placement matrix.
     let viewport = if page.has(b"Contents") {
@@ -51,6 +63,9 @@ pub(super) fn render(
         best: None,
         visible_images: 0,
         needs_page_paint: false,
+        // Text fallback can read a lone stencil directly at scan resolution.
+        // Other paint, clipping and multiple images still need composition.
+        composite_stencils: matches!(mode, RasterMode::Page(_)),
         tiles: Some(Vec::new()),
     };
     let mut program = None;
@@ -717,6 +732,7 @@ struct Finder<'a> {
     best: Option<Candidate<'a>>,
     visible_images: usize,
     needs_page_paint: bool,
+    composite_stencils: bool,
     // A page with clipping, transparency or other graphics keeps the principal-image path.
     tiles: Option<Vec<Candidate<'a>>>,
 }
@@ -766,13 +782,14 @@ impl<'a> Finder<'a> {
             || stream.dict.has(b"OC")
             || stream.dict.has(b"Alternates")
             || stream.dict.has(b"OPI")
-            || stream
+            || (stream
                 .dict
                 .get(b"ImageMask")
                 .ok()
                 .map(|v| self.doc.dereference(v)?.1.as_bool())
                 .transpose()?
                 .unwrap_or(false)
+                && self.composite_stencils)
             || (stream.dict.has(b"Mask") && !stream.dict.has(b"SMask"))
         {
             self.needs_page_paint = true;

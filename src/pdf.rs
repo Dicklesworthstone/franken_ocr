@@ -239,16 +239,17 @@ impl PdfPages {
         })
     }
 
-    /// Read a page's embedded text, recognizing its scan only when it has no
-    /// usable text layer. The callback receives one oriented raster and is
-    /// never called for a page containing non-whitespace embedded text.
+    /// Read embedded text, or recognize the visible page when it lacks a
+    /// usable text layer. The callback receives one oriented OCR raster.
+    /// Pages containing non-whitespace embedded text skip inference.
     ///
-    /// A blank page or uniformly colored scan keeps its extracted text. An
-    /// unreadable text layer can be recovered from a painted scan.
+    /// Blank and uniformly colored pages keep their extracted text. Outlined
+    /// glyphs and mixed graphics use the full page composition. If an unsupported
+    /// layer prevents composition, a painted scan can still be recovered.
     ///
     /// # Errors
-    /// Returns the extraction error when there is no scan to recover it from,
-    /// or the rendering or recognition error when a scan cannot be read.
+    /// Returns the extraction or rendering error for an unreadable page,
+    /// or the error from the recognition callback.
     pub fn extract_text_or_ocr(
         &self,
         idx: usize,
@@ -258,10 +259,16 @@ impl PdfPages {
         if embedded.as_ref().is_ok_and(|text| !text.trim().is_empty()) {
             return embedded;
         }
-        match self.render_scan(idx)? {
+        let image = match self.raster(idx, scan::RasterMode::TextFallback) {
+            Ok(image) => image,
+            Err(render_error) => match self.render_scan(idx)? {
+                Some(scan) => Some(scan),
+                None => return Err(embedded.err().unwrap_or(render_error)),
+            },
+        };
+        match image {
             Some(image) if !solid_raster(&image) => recognize(image),
-            Some(_) => embedded,
-            None => embedded,
+            _ => embedded,
         }
     }
 
@@ -293,7 +300,7 @@ impl PdfPages {
     }
 
     fn render_page(&self, idx: usize, resolution: vector::Resolution) -> FocrResult<DynamicImage> {
-        self.raster(idx, Some(resolution))?.ok_or_else(|| {
+        self.raster(idx, scan::RasterMode::Page(resolution))?.ok_or_else(|| {
             FocrError::InputDecode(format!(
                 "PDF page {} has no image XObject painted on it; use focr pdf-text for embedded text, or \
                  rasterize with pdftoppm and pass the page images for visual OCR",
@@ -308,10 +315,10 @@ impl PdfPages {
     /// # Errors
     /// As [`Self::render`] for invalid page indices and undecodable scans.
     pub fn render_scan(&self, idx: usize) -> FocrResult<Option<DynamicImage>> {
-        self.raster(idx, None)
+        self.raster(idx, scan::RasterMode::ScanOnly)
     }
 
-    fn raster(&self, idx: usize, resolution: Option<vector::Resolution>) -> FocrResult<Option<DynamicImage>> {
+    fn raster(&self, idx: usize, mode: scan::RasterMode) -> FocrResult<Option<DynamicImage>> {
         let page_id = *self.pages.get(idx).ok_or_else(|| {
             FocrError::InputDecode(format!(
                 "PDF page index {idx} out of range ({})",
@@ -319,7 +326,7 @@ impl PdfPages {
             ))
         })?;
 
-        scan::render(&self.doc, page_id, resolution)
+        scan::render(&self.doc, page_id, mode)
             .map_err(|e| FocrError::InputDecode(format!("PDF page {}: {e:#}", idx + 1)))
     }
 }

@@ -148,7 +148,7 @@ pub enum Command {
     ///
     /// Selected pages are separated by a form feed (U+000C). Blank pages and
     /// image-only scans produce empty page text by default. With --ocr-fallback
-    /// a page lacking usable embedded text is recognized if it contains a scan.
+    /// a page lacking usable embedded text is recognized if it has visible content.
     PdfText {
         /// PDF file path, or `-` to read a PDF from stdin.
         path: PathBuf,
@@ -159,10 +159,10 @@ pub enum Command {
         /// Supports embedded Type0/Identity-H and Type1C/WinAnsi font subsets.
         #[arg(long, conflicts_with = "ocr_fallback")]
         glyphs_jsonl: bool,
-        /// Use visual OCR for a painted scan when its text layer is missing or unreadable.
+        /// Use visual OCR for visible page content when its text layer is missing or unreadable.
         #[arg(long)]
         ocr_fallback: bool,
-        /// Model id or artifact path for scan recognition. Loaded on the first scan.
+        /// Model id or artifact path. Loaded on the first page that needs visual OCR.
         #[arg(long, requires = "ocr_fallback")]
         model: Option<PathBuf>,
     },
