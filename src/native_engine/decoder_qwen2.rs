@@ -1703,6 +1703,8 @@ fn qwen2_batched_decode_step(
 struct DenseDecoderBatchStep<'w> {
     w: &'w GotDecodeWeights<'w>,
     caches: BatchedQwen2KvCache,
+    // Indexed by the scheduler's stable slot, excluding zero-cap pages.
+    caps: Vec<usize>,
     eos: u32,
 }
 
@@ -1714,25 +1716,29 @@ impl batch_scheduler::BatchStep for DenseDecoderBatchStep<'_> {
         let cfg = &self.w.cfg;
         let n = cfg.no_repeat_ngram_size;
         // 1. Pick each stream's next token from its CURRENT logits row.
-        let picks: Vec<(u32, bool)> = slots
+        let picks: Vec<_> = slots
             .iter()
             .map(|sl| {
-                let t = argmax_no_repeat(&sl.hidden.data, sl.history, n) as u32;
-                (t, t == self.eos)
+                let token = argmax_no_repeat(&sl.hidden.data, sl.history, n) as u32;
+                let is_eos = token == self.eos;
+                // Dense histories contain only emitted tokens. A terminal pick
+                // needs no next-position embedding, KV row, or logits.
+                let advance = !is_eos && sl.history.len() + 1 < self.caps[sl.slot_index];
+                (token, is_eos, advance)
             })
             .collect();
-        // 2. Advance the non-EOS subset in ONE batched forward.
+        // 2. Advance streams that can still emit another token.
         let mut active: Vec<usize> = Vec::new();
         let mut embeds: Vec<Mat> = Vec::new();
         let mut positions: Vec<usize> = Vec::new();
-        for (k, sl) in slots.iter().enumerate() {
-            if !picks[k].1 {
+        for (&(token, _, advance), sl) in picks.iter().zip(slots) {
+            if advance {
                 active.push(sl.slot_index);
                 embeds.push(decoder::embed_tokens(
                     &self.w.embed,
                     cfg.vocab_size,
                     cfg.hidden_size,
-                    &[picks[k].0],
+                    &[token],
                 )?);
                 positions.push(sl.position);
             }
@@ -1742,26 +1748,20 @@ impl batch_scheduler::BatchStep for DenseDecoderBatchStep<'_> {
         } else {
             qwen2_batched_decode_step(self.w, &mut self.caches, &active, &embeds, &positions)?
         };
-        // 3. Assemble StreamOuts (EOS streams carry a dummy hidden the
-        //    scheduler never reads).
-        let mut li = 0usize;
+        let mut logits = logits.into_iter();
         Ok(picks
             .into_iter()
-            .map(|(token, is_eos)| {
-                if is_eos {
-                    batch_scheduler::StreamOut {
-                        token,
-                        is_eos,
-                        new_hidden: Mat::from_vec(1, 1, vec![0.0]),
-                    }
+            .map(|(token, is_eos, advance)| {
+                let new_hidden = if advance {
+                    let row = logits.next().expect("one logits row per advanced stream");
+                    Mat::from_vec(1, cfg.vocab_size, row)
                 } else {
-                    let row = Mat::from_vec(1, cfg.vocab_size, logits[li].clone());
-                    li += 1;
-                    batch_scheduler::StreamOut {
-                        token,
-                        is_eos: false,
-                        new_hidden: row,
-                    }
+                    Mat::default()
+                };
+                batch_scheduler::StreamOut {
+                    token,
+                    is_eos,
+                    new_hidden,
                 }
             })
             .collect())
@@ -1850,6 +1850,7 @@ fn generate_greedy_batched_with(
     let mut step = DenseDecoderBatchStep {
         w,
         caches: BatchedQwen2KvCache::from_streams(stream_caches),
+        caps: caps.iter().copied().filter(|&cap| cap > 0).collect(),
         eos,
     };
     let out = sched.run(pages, &mut step)?;
@@ -1906,6 +1907,9 @@ pub(super) fn generate_greedy_kvcache_with_table(
     max_new: usize,
     eos: u32,
 ) -> FocrResult<Vec<u32>> {
+    if max_new == 0 {
+        return Ok(Vec::new());
+    }
     let w = GotDecodeWeights::build(weights, cfg, table)?;
     generate_greedy_kvcache_with(&w, inputs_embeds, max_new, eos)
 }
@@ -1938,7 +1942,7 @@ fn generate_greedy_kvcache_with(
     for _ in 0..max_new {
         crate::cancel_checkpoint()?;
         ids.push(next);
-        if next == eos {
+        if next == eos || ids.len() == max_new {
             break;
         }
         let te = decoder::embed_tokens(&w.embed, cfg.vocab_size, cfg.hidden_size, &[next])?;
@@ -2482,6 +2486,35 @@ mod tests {
         assert_eq!(batch, [standalone]);
         let wrong = Mat::from_vec(1, 1, vec![0.0]);
         assert!(GotDecodeWeights::build(&weights, &cfg, Some(&wrong)).is_err());
+    }
+
+    #[test]
+    fn terminal_dense_picks_do_not_require_another_learned_position() {
+        let mut w = synth_weights(DecoderFamily::Opt, false);
+        let hidden = w.cfg.hidden_size;
+        let full = Mat::from_vec(4, hidden, vec![0.25; 4 * hidden]);
+        let short = Mat::from_vec(3, hidden, vec![-0.25; 3 * hidden]);
+        let (positions, offset) = w.embed_positions.as_mut().unwrap();
+        positions.truncate((full.rows + *offset) * hidden);
+        // Both prompts can emit their final token from already-computed
+        // logits. Computing a further hidden would exceed the learned table.
+        let one = generate_greedy_kvcache_with(&w, &full, 1, u32::MAX).unwrap();
+        let two = generate_greedy_kvcache_with(&w, &short, 2, u32::MAX).unwrap();
+        assert_eq!((one.len(), two.len()), (1, 2));
+        assert!(generate_greedy_kvcache_with(&w, &full, 2, u32::MAX).is_err());
+        let pages = [Mat::default(), full, short];
+        let batch = generate_greedy_batched_with(&w, &pages, &[0, 1, 2], u32::MAX).unwrap();
+        assert_eq!(batch, [vec![], one, two]);
+    }
+
+    #[test]
+    fn zero_dense_cap_skips_weight_loading_and_prefill() {
+        use crate::quant::focrq::WriteDType;
+        let mut cfg = synth_weights(DecoderFamily::QwenLlama, false).cfg;
+        cfg.embed_tokens = "unused.for.zero.cap";
+        let weights = Weights::from_bytes(tiny_got_blob(|_| WriteDType::QInt8PerChan)).unwrap();
+        let tokens = generate_greedy_kvcache(&weights, &cfg, &Mat::default(), 0, u32::MAX).unwrap();
+        assert!(tokens.is_empty());
     }
 
     /// bd-kd75: the KV-cache decode keeps attention in the precision its file
