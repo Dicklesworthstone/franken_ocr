@@ -512,10 +512,10 @@
           check a SHA-256 you have not finished reading, and WebCrypto's digest API cannot be
           streamed.</p>
           <p data-kind="fix">The weight bytes are never materialized JavaScript-side. Each fetch
-          chunk is fed to an incremental SHA-256, pushed into the wasm staging sink, and teed into
-          the Cache API in the same pass. Peak JS residency is one chunk plus a 4 MiB header
-          prefix. The digest is checked per part <em>and</em> across the whole stream; a failure
-          deletes the cache entry rather than hydrating unverified bytes.</p>
+          chunk feeds an incremental SHA-256 and the wasm staging sink. Completed 4 MiB blocks
+          are saved in the browser cache. After an interruption, the next download reuses those
+          blocks and requests the missing bytes. Per-part and whole-file hashes are checked
+          before the model loads.</p>
         </li>
         <li data-stat="two modules" data-rail="threads">
           <h3>Threads are a link-time decision</h3>

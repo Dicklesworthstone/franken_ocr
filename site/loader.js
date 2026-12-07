@@ -8,8 +8,8 @@
 //   ArrayBuffer ("Array buffer allocation failed", measured at 3.0 GB), so the
 //   weight bytes are never materialized JS-side: each fetch chunk is hashed
 //   incrementally (site/sha256.js — WebCrypto cannot stream), handed to the
-//   wasm staging sink, and teed into the Cache API, which spools to disk.
-//   Peak JS-side residency is one chunk plus the 4 MiB plan prefix.
+//   wasm staging sink, and saved in bounded, resumable Cache API blocks.
+//   Each cache write completes before the stream advances.
 //
 // The sink contract (implemented by the engine worker over ModelStaging):
 //   sink.begin(prefix, totalBytes)  — called once with the first >=PREFIX
@@ -24,6 +24,7 @@
 import { Sha256 } from "./sha256.js";
 
 const CACHE_NAME = "focr-models-v1";
+const BLOCK_BYTES = 4 * 1024 * 1024;
 const PREFIX_BYTES = 4 * 1024 * 1024;
 
 // Where a model file comes from, best source first.
@@ -114,10 +115,11 @@ async function fetchVerifiedSmall(modelId, spec, onProgress) {
   if ((await sha256HexOneShot(buf)) !== spec.sha256) {
     throw new Error(`${spec.name}: SHA-256 mismatch`);
   }
-  await cache.put(
-    url,
-    new Response(buf, { headers: { "content-type": "application/octet-stream" } }),
-  );
+  try {
+    await cache.put(url, new Response(buf, { headers: { "content-type": "application/octet-stream" } }));
+  } catch (error) {
+    console.warn(`cache.put(${spec.name}) failed: ${error.message}`);
+  }
   onProgress?.(spec.bytes, false);
   return buf;
 }
@@ -151,38 +153,17 @@ class WeightsPump {
     this.began = true;
   }
 
-  /** Stream one part's reader. `partSpec` pins that part's bytes + sha256. */
-  async drain(reader, partSpec, fromCache) {
-    const partHash = new Sha256();
-    let partReceived = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (partReceived + value.length > partSpec.bytes) {
-        throw new Error(
-          `${partSpec.name}: server sent more than the pinned ${partSpec.bytes} bytes`,
-        );
-      }
-      partHash.update(value);
-      partReceived += value.length;
-      this.hash.update(value);
-      this.received += value.length;
-      if (!this.began) {
-        this.prefixChunks.push(value);
-        this.prefixLen += value.length;
-        this.beginIfReady(false);
-      } else {
-        this.sink.push(value);
-      }
-      this.onProgress?.(this.received, fromCache);
+  push(value, fromCache) {
+    this.hash.update(value);
+    this.received += value.length;
+    if (!this.began) {
+      this.prefixChunks.push(value);
+      this.prefixLen += value.length;
+      this.beginIfReady(false);
+    } else {
+      this.sink.push(value);
     }
-    if (partReceived !== partSpec.bytes) {
-      throw new Error(`${partSpec.name}: got ${partReceived} of ${partSpec.bytes} bytes`);
-    }
-    const hex = partHash.hex();
-    if (hex !== partSpec.sha256) {
-      throw new Error(`${partSpec.name}: SHA-256 mismatch (got ${hex.slice(0, 12)}…)`);
-    }
+    this.onProgress?.(this.received, fromCache);
   }
 
   finish() {
@@ -197,58 +178,157 @@ class WeightsPump {
   }
 }
 
-/** Get one part's reader: cache hit, else fetch teed into the cache. */
-async function partReader(cache, url, modelId, partName) {
-  const cached = await cache.match(url);
-  if (cached?.body) return { reader: cached.body.getReader(), fromCache: true, cachePut: null };
-  const resp = await fetchFromAnySource(modelId, partName);
-  if (!resp.body) throw new Error(`fetch ${partName}: no response body`);
-  const [toSink, toCache] = resp.body.tee();
-  const cachePut = cache
-    .put(url, new Response(toCache, { headers: { "content-type": "application/octet-stream" } }))
-    .catch((err) => ({ cacheError: err }));
-  return { reader: toSink.getReader(), fromCache: false, cachePut };
+// Content-addressed checkpoints cannot be reused with a different manifest.
+function blockKey(url, part, offset) {
+  return `${url}?sha256=${part.sha256}&offset=${offset}`;
 }
 
-/**
- * Big-asset lane: stream into `sink`, tee into the cache, verify by stream.
- * A `spec.parts` array (the GitHub 2 GiB asset-cap split) streams as one
- * logical byte stream: per-part pins verified as each part completes, the
- * whole-asset pin at the end. A spec without `parts` is a single-part asset.
- */
+async function* responseBytes(response) {
+  if (!response.body) throw new Error("empty response body");
+  const reader = response.body.getReader();
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        return;
+      }
+      if (value.length) yield value;
+    }
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+// Keep the final block until EOF confirms the exact response length. On a
+// broken connection the next mirror can continue at the last block boundary
+// without replaying any bytes into the wasm staging sink.
+async function* downloadBlocks(source, size, offset) {
+  const response = await fetch(source, offset ? { headers: { Range: `bytes=${offset}-` } } : {});
+  const range = response.headers.get("content-range");
+  if (response.status !== 200 &&
+      !(response.status === 206 && range === `bytes ${offset}-${size - 1}/${size}`)) {
+    await response.body?.cancel();
+    throw new Error(`unexpected HTTP ${response.status}${range ? ` (${range})` : ""}`);
+  }
+  // An origin may ignore Range. Skip its prefix on the wire; staging and
+  // hashing have already consumed those bytes from disk.
+  let skip = response.status === 200 ? offset : 0;
+  let block = new Uint8Array(Math.min(BLOCK_BYTES, size - offset));
+  let filled = 0;
+  for await (const bytes of responseBytes(response)) {
+    const discard = Math.min(skip, bytes.length);
+    skip -= discard;
+    let pos = discard;
+    while (pos < bytes.length) {
+      if (offset + filled === size) throw new Error("body exceeds pinned size");
+      const count = Math.min(block.length - filled, bytes.length - pos);
+      block.set(bytes.subarray(pos, pos + count), filled);
+      filled += count;
+      pos += count;
+      if (filled === block.length && offset + filled < size) {
+        yield block;
+        offset += filled;
+        block = new Uint8Array(Math.min(BLOCK_BYTES, size - offset));
+        filled = 0;
+      }
+    }
+  }
+  if (skip || offset + filled !== size) throw new Error("incomplete response body");
+  if (filled) yield block;
+}
+
+async function streamPart(cache, modelId, part, pump) {
+  const url = assetUrl(modelId, part.name);
+  const hash = new Sha256();
+  let offset = 0;
+  function accept(bytes, cached) {
+    if (offset + bytes.length > part.bytes) throw new Error("body exceeds pinned size");
+    hash.update(bytes);
+    pump.push(bytes, cached);
+    offset += bytes.length;
+  }
+
+  // Existing complete downloads remain usable offline.
+  const legacy = await cache.match(url);
+  if (legacy?.body) {
+    for await (const bytes of responseBytes(legacy)) {
+      if (offset + bytes.length > part.bytes) {
+        await cache.delete(url);
+        throw new Error(`cached ${part.name} exceeds its pinned size; retry the load`);
+      }
+      accept(bytes, true);
+    }
+    if (offset !== part.bytes || hash.hex() !== part.sha256) {
+      await cache.delete(url);
+      throw new Error(`cached ${part.name} failed verification; retry the load`);
+    }
+    return;
+  }
+
+  while (offset < part.bytes) {
+    const key = blockKey(url, part, offset);
+    const hit = await cache.match(key);
+    if (!hit) break;
+    const bytes = new Uint8Array(await hit.arrayBuffer());
+    if (bytes.length !== Math.min(BLOCK_BYTES, part.bytes - offset)) {
+      await cache.delete(key);
+      break;
+    }
+    accept(bytes, true);
+  }
+
+  let cacheWritable = true;
+  let lastError;
+  for (const source of assetSources(modelId, part.name)) {
+    if (offset === part.bytes) break;
+    const blocks = downloadBlocks(source, part.bytes, offset);
+    try {
+      for (;;) {
+        let next;
+        try {
+          next = await blocks.next();
+        } catch (error) {
+          lastError = error;
+          break;
+        }
+        if (next.done) break;
+        if (cacheWritable) {
+          try {
+            await cache.put(blockKey(url, part, offset), new Response(next.value));
+          } catch (error) {
+            // A full cache limits resume to the saved prefix; OCR can proceed.
+            cacheWritable = false;
+            console.warn(`cache.put(${part.name}) failed: ${error.message}`);
+          }
+        }
+        // Sink errors must abort. A retry could double-feed a block.
+        accept(next.value, false);
+      }
+    } finally {
+      await blocks.return();
+    }
+  }
+  if (offset !== part.bytes) {
+    throw new Error(`${part.name}: received ${offset} of ${part.bytes} bytes: ${lastError?.message ?? "incomplete download"}`);
+  }
+  if (hash.hex() !== part.sha256) {
+    // The publisher pins the part, so discard all of this part on mismatch.
+    for (let pos = 0; pos < part.bytes; pos += BLOCK_BYTES) {
+      await cache.delete(blockKey(url, part, pos));
+    }
+    throw new Error(`${part.name}: SHA-256 mismatch; retry the load`);
+  }
+}
+
 async function streamWeights(modelId, spec, sink, onProgress) {
   const cache = await caches.open(CACHE_NAME);
-  const parts = spec.parts ?? [{ name: spec.name, bytes: spec.bytes, sha256: spec.sha256 }];
+  const parts = spec.parts ?? [spec];
   const pump = new WeightsPump(spec, sink, onProgress);
-  const puts = [];
-  for (const part of parts) {
-    const url = assetUrl(modelId, part.name);
-    let src;
-    try {
-      src = await partReader(cache, url, modelId, part.name);
-      await pump.drain(src.reader, part, src.fromCache);
-    } catch (err) {
-      if (src?.cachePut) await src.cachePut;
-      await cache.delete(url).catch(() => {}); // never keep bytes that failed verification
-      const flavor = src?.fromCache
-        ? `cached ${part.name} failed verification (${err.message}); cache cleared — retry the load`
-        : String(err.message ?? err);
-      throw new Error(flavor);
-    }
-    if (src.cachePut) puts.push({ url, name: part.name, cachePut: src.cachePut });
-  }
+  for (const part of parts) await streamPart(cache, modelId, part, pump);
   pump.finish();
-  for (const { url, name, cachePut } of puts) {
-    const putResult = await cachePut;
-    if (putResult?.cacheError) {
-      // Cache write failed (quota). The verified stream still reached the sink —
-      // the model runs; it just won't be cached for next time.
-      await cache.delete(url).catch(() => {});
-      console.warn(
-        `cache.put(${name}) failed: ${putResult.cacheError} — model will re-download next visit`,
-      );
-    }
-  }
 }
 
 /**

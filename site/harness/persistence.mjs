@@ -89,7 +89,7 @@ try {
   result.load_status = await page.textContent("#status");
 
   const ptLog = await page.evaluate(() => window.__ptLog);
-  result.from_cache = ptLog.some((t) => t.includes("verified from cache"));
+  result.from_cache = ptLog.some((t) => t.startsWith("reading cache"));
   result.progress_samples = ptLog.slice(-3);
   result.cache_put_warnings = consoleLog.filter((l) => l.includes("cache.put"));
   result.speedup =

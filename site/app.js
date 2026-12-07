@@ -86,7 +86,7 @@ function onProgress({ loaded, total, fromCache }) {
   $("progress-wrap").hidden = false;
   $("progress-bar").style.width = `${(loaded / total) * 100}%`;
   if (fromCache) {
-    $("progress-text").textContent = `verified from cache · ${fmtMB(total)} MB`;
+    $("progress-text").textContent = `reading cache · ${fmtMB(loaded)} / ${fmtMB(total)} MB`;
     return;
   }
   const now = performance.now();
@@ -256,7 +256,7 @@ function refreshModelUi() {
   $("model-size").textContent = mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(0)} MB`;
   $("consent-text").textContent =
     `This downloads the ${$("model-size").textContent} ${model.label} model into your ` +
-    `browser's cache. After that it works offline.` +
+    `browser's cache. Interrupted downloads resume when you retry. Once verified, the model works offline.` +
     (model.desktopOnly
       ? " It needs several GB of memory to hydrate, so it is desktop-only and the download is large."
       : "") +
