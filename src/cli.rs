@@ -166,6 +166,20 @@ pub enum Command {
         #[arg(long, requires = "ocr_fallback")]
         model: Option<PathBuf>,
     },
+    /// Recover Markdown or structured pages from a saved --page-results stream.
+    RecoverPages {
+        /// Existing NDJSON file, or - to read the stream from stdin.
+        stream: PathBuf,
+        /// Select a 1-based run. Defaults to the latest run with decoded pages.
+        #[arg(long)]
+        run: Option<usize>,
+        /// Include page identities, layout, skipped pages and completion status.
+        #[arg(long)]
+        json: bool,
+        /// Destination file. A .json extension selects structured output.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Offline weight transformation: safetensors → `.focrq` (plan §5).
     Convert(ConvertArgs),
     /// Download the model weights (int8 `.focrq` + tokenizer) into the cache.
@@ -1339,6 +1353,12 @@ pub fn run(cli: Cli) -> FocrResult<()> {
             glyphs_jsonl,
             model.as_deref(),
         ),
+        Command::RecoverPages {
+            stream,
+            run,
+            json,
+            output,
+        } => run_recover_pages(&stream, run, json, output.as_deref()),
         Command::Convert(args) => run_convert(&args),
         Command::Pull(args) => run_pull(&args),
         Command::Models(args) => run_models(&args),
@@ -1347,6 +1367,40 @@ pub fn run(cli: Cli) -> FocrResult<()> {
         Command::Doctor(args) => run_doctor(&args),
         Command::ResidentDaemon(args) => crate::resident::run_daemon(&args.model_root),
     }
+}
+
+fn run_recover_pages(
+    stream: &Path,
+    run: Option<usize>,
+    json: bool,
+    output: Option<&Path>,
+) -> FocrResult<()> {
+    use std::io::{BufReader, Write as _};
+    let recovered = if stream == Path::new("-") {
+        crate::page_recovery::recover(std::io::stdin().lock(), run)?
+    } else {
+        if output.is_some_and(|path| crate::page_results::same_file(stream, path)) {
+            return Err(FocrError::Usage(
+                "choose an output separate from the page-results file".into(),
+            ));
+        }
+        let file = std::fs::File::open(stream)
+            .map_err(|e| FocrError::InputDecode(format!("opening {}: {e}", stream.display())))?;
+        crate::page_recovery::recover(BufReader::new(file), run)?
+    };
+    let write = |sink: &mut dyn std::io::Write| -> std::io::Result<()> {
+        if json || output_is_json(output) {
+            serde_json::to_writer_pretty(&mut *sink, &recovered.json())?;
+        } else {
+            sink.write_all(recovered.markdown().as_bytes())?;
+        }
+        sink.write_all(b"\n")
+    };
+    match output {
+        Some(path) => write_conversion_output(path, |f| write(f)),
+        None => write(&mut std::io::stdout().lock()),
+    }
+    .map_err(|e| FocrError::Other(anyhow::anyhow!("writing recovered document: {e}")))
 }
 
 /// The result of one OCR run — a single image, or a multi-page PDF or directory

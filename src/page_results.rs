@@ -12,7 +12,7 @@ use crate::native_engine::{LayoutSpan, RecognizedDocument};
 use crate::page_source::PageStep;
 use crate::{FocrError, FocrResult, Half, PageResult, StreamedPage};
 
-const FORMAT: &str = "focr.page-results.v1";
+pub(crate) const FORMAT: &str = "focr.page-results.v1";
 
 struct Stream {
     file: File,
@@ -218,7 +218,7 @@ impl PageResults {
     }
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }

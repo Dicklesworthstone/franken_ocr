@@ -49,6 +49,11 @@ focr ocr-batch --timing SetTrue
 focr pdf-text
 focr pdf-text <path> Set value=PATH required
 focr pdf-text --pages Set value=PAGES
+focr recover-pages
+focr recover-pages <stream> Set value=STREAM required
+focr recover-pages --run Set value=RUN
+focr recover-pages --json SetTrue
+focr recover-pages -o --output Set value=OUTPUT
 focr convert
 focr convert <input> Set value=INPUT required
 focr convert -o --output Set value=OUTPUT required

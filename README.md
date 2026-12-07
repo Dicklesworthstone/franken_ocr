@@ -659,6 +659,12 @@ resumed document can therefore report pages again within its new section.
 An `end` record carries the process outcome and exit code. An unfinished run
 can leave complete pages without an `end` record.
 
+`focr recover-pages pages.ndjson -o recovered.md` rebuilds the latest run
+that contains decoded pages, even if the process stopped before writing the
+final document. It works offline without model weights. Add `--run 2` to
+select an earlier run or `--json` to keep source-page identities, layout,
+skipped-page diagnostics and the run outcome.
+
 **Tall captures (full-page screenshots).** A full-page browser capture (e.g. the
 Awesome Screenshot extension) is one extremely tall image — 1:4 to 1:10 aspect.
 A single model pass over such an image squashes glyphs below legibility and used
