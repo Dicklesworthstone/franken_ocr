@@ -21,8 +21,6 @@ use crate::error::{FocrError, FocrResult};
 /// reader with a stricter parse is over-approximated, which only refuses more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Armed {
-    /// Any value, `0` and the empty string included (`var_os(..).is_some()`).
-    Present,
     /// `1`, `true`, `on` or `yes` ([`crate::quant::recipe::is_truthy`]).
     Truthy,
     /// Anything but empty, `0`, `off`, `false` or `no`.
@@ -34,7 +32,6 @@ impl Armed {
     pub(crate) fn by(self, value: &str) -> bool {
         let value = value.trim().to_ascii_lowercase();
         match self {
-            Self::Present => true,
             Self::Truthy => crate::quant::recipe::is_truthy(&value),
             Self::NotFalsy => {
                 !value.is_empty() && !matches!(value.as_str(), "0" | "off" | "false" | "no")
@@ -200,10 +197,7 @@ pub(crate) static UOCR2_LEVER_POLICY: LeverPolicy = LeverPolicy {
         lever("FOCR_PARITY_IMAGES", AllowListed("parity-ladder tests")),
         lever(
             "FOCR_PREFILL_CHUNK",
-            Refuse(
-                Armed::Present,
-                "chunked prefill assumes R-SWA attention (until U2-F2)",
-            ),
+            Supported("tiles the cached SR-SWA prefill using the full forward router window"),
         ),
         lever(
             "FOCR_PROFILE_DECODE",
@@ -506,7 +500,6 @@ mod tests {
     /// A value that arms `decision` (or merely sets it).
     fn armed_sample(decision: Decision) -> &'static str {
         match decision {
-            Refuse(Armed::Present, _) => "0",
             Refuse(Armed::Truthy | Armed::NotFalsy, _) => "1",
             Supported(_) | Ignored(_) | NotApplicable(_) | AllowListed(_) => "1",
         }
@@ -620,8 +613,8 @@ mod tests {
     const MATRIX: &[(&str, &str, Expect)] = &[
         ("FOCR_DECODE_INT8", "1", Expect::Refused),
         ("FOCR_DECODE_INT8", "0", Expect::Ignored),
-        ("FOCR_PREFILL_CHUNK", "512", Expect::Refused),
-        ("FOCR_PREFILL_CHUNK", "0", Expect::Refused),
+        ("FOCR_PREFILL_CHUNK", "512", Expect::Silent),
+        ("FOCR_PREFILL_CHUNK", "0", Expect::Silent),
         ("FOCR_LMHEAD_SHARD", "0", Expect::Silent),
         ("FOCR_BATCH_SPINE", "1", Expect::Refused),
         ("FOCR_BATCH_SPINE", "0", Expect::Ignored),
@@ -793,14 +786,14 @@ mod tests {
         );
         assert!(message.ends_with("; remove it"), "{message}");
 
-        let one = admit_with(v2(), &[("FOCR_PREFILL_CHUNK", "64")], false);
+        let one = admit_with(v2(), &[("FOCR_DECODE_INT8", "1")], false);
         let message = one.verdict.expect_err("refused").to_string();
         assert!(message.ends_with("; unset it"), "{message}");
 
         let several = admit_with(
             v2(),
             &[
-                ("FOCR_PREFILL_CHUNK", "64"),
+                ("FOCR_DECODE_INT8", "1"),
                 ("FOCR_BATCH_SPINE", "1"),
                 ("FOCR_QKV_FUSED", "0"),
             ],
@@ -809,7 +802,7 @@ mod tests {
         let message = several.verdict.expect_err("refused").to_string();
         for name in [
             "--experimental-full-int8",
-            "FOCR_PREFILL_CHUNK",
+            "FOCR_DECODE_INT8",
             "FOCR_BATCH_SPINE",
         ] {
             assert!(message.contains(name), "{message}");
@@ -884,10 +877,10 @@ mod tests {
         assert_eq!(json["kind"], "ignored_lever");
         assert_eq!(json["env"], "FOCR_QKV_FUSED");
         assert!(super::super::RUN_WARNING_KINDS.contains(&"ignored_lever"));
-        let refused = admit_with(&PlannedV2, &[("FOCR_PREFILL_CHUNK", "")], false);
+        let refused = admit_with(&PlannedV2, &[("FOCR_DECODE_INT8", "1")], false);
         assert!(
             matches!(refused.verdict, Err(FocrError::Usage(ref m))
-                if m.contains("FOCR_PREFILL_CHUNK") && !m.contains(NOT_IMPLEMENTED)),
+                if m.contains("FOCR_DECODE_INT8") && !m.contains(NOT_IMPLEMENTED)),
             "{refused:?}"
         );
     }
@@ -895,8 +888,6 @@ mod tests {
     #[test]
     fn armed_matches_each_reader_parse() {
         let cases = [
-            (Armed::Present, "", true),
-            (Armed::Present, "0", true),
             (Armed::Truthy, " YES ", true),
             (Armed::Truthy, "2", false),
             (Armed::Truthy, "off", false),

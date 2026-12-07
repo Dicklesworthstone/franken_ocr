@@ -1072,11 +1072,15 @@ fn prefill_row_route(
             .iter()
             .copied()
             .take_while(|&c| c + LOCAL_BLOCKS <= qb);
-        if let Some(route) = route_admitted(iq, sums, remote, p, domain) {
+        if let Some(route) = route_admitted(iq, sums, remote, blocks.nblk(), p, domain) {
             return route;
         }
     }
-    route(&scores(iq, q_pos, sums), None, p, domain)
+    let mut sc = scores(iq, q_pos, sums);
+    // Future chunks contribute masked slots to this forward's top-M, even
+    // on an open row. No future summary can be remote from this query.
+    sc.resize(blocks.nblk(), SCORE_NEG);
+    route(&sc, None, p, domain)
 }
 
 /// All indices here already satisfy the page gate and the remote-window
@@ -1085,6 +1089,7 @@ fn route_admitted(
     iq: &[f32],
     sums: &BlockSummaries,
     indices: impl Iterator<Item = usize>,
+    logical_blocks: usize,
     p: &RouterParams,
     domain: EntmaxDomain,
 ) -> Option<Route> {
@@ -1102,7 +1107,7 @@ fn route_admitted(
         return None;
     }
     Some(match domain {
-        EntmaxDomain::TopM => route_topm_candidates(&inputs, sums.nblk(), p),
+        EntmaxDomain::TopM => route_topm_candidates(&inputs, logical_blocks, p),
         EntmaxDomain::AllCandidates => {
             all_candidate_slots(inputs.into_iter().map(|(c, x)| (x, c)).collect(), p)
         }
@@ -1580,6 +1585,24 @@ pub struct DecodeStep {
     pub forced: bool,
 }
 
+/// Page gate and logical extent shared by every chunk and layer of one prefill.
+/// An extension begins after the rows already copied into each cache.
+pub(super) struct PrefillPrompt<'a> {
+    coords: &'a PageCoords,
+    blocks: BlockPages,
+    start: usize,
+}
+
+impl<'a> PrefillPrompt<'a> {
+    pub(super) fn new(coords: &'a PageCoords, start: usize) -> Self {
+        Self {
+            coords,
+            blocks: BlockPages::build(&coords.img_page),
+            start,
+        }
+    }
+}
+
 /// One v2 sequence's attention state between decode steps (U2-B5): each
 /// layer's cache, the page coordinates of the next fed token, and the
 /// routing settings, all fixed at prefill.
@@ -1637,14 +1660,13 @@ impl SrSwaTrace {
         p: &RouterParams,
         last: Option<&Route>,
     ) {
-        self.pad_sensitive[layer] = (start..start + iq.rows)
-            .filter(|&q| {
-                let sc = scores(iq.row(q - start), q, sums);
-                let allow = page_gate_prefill(blocks, coords.query_page[q]);
-                let cand = candidates(&sc, Some(&allow));
-                window_pad_sensitive(&entmax_inputs(&sc, &cand, p), &cand)
-            })
-            .collect();
+        self.pad_sensitive[layer].extend((start..start + iq.rows).filter(|&q| {
+            let mut sc = scores(iq.row(q - start), q, sums);
+            sc.resize(blocks.nblk(), SCORE_NEG);
+            let allow = page_gate_prefill(blocks, coords.query_page[q]);
+            let cand = candidates(&sc, Some(&allow));
+            window_pad_sensitive(&entmax_inputs(&sc, &cand, p), &cand)
+        }));
         self.prefill_last[layer] = last.cloned();
     }
 }
@@ -1728,14 +1750,34 @@ impl SrSwaState {
                 coords.bucket.len()
             )));
         }
-        let (iq, ik) = project(rows.normed, w, rope)?;
+        let prompt = PrefillPrompt::new(coords, start);
+        self.prefill_chunk(layer, w, rows, rope, &prompt)
+    }
+
+    /// Only completed remote blocks are scored. The tail of this chunk can
+    /// still grow, but it is inside the local window of every query that can
+    /// see it. Every row uses the full prompt's gate and logical pad count.
+    pub(super) fn prefill_chunk(
+        &mut self,
+        layer: usize,
+        w: &SrSwaLayerWeights,
+        rows: LayerRows<'_>,
+        rope: &RopeTable,
+        prompt: &PrefillPrompt<'_>,
+    ) -> FocrResult<Mat> {
         let cache = &mut self.layers[layer];
-        cache.append(rows.k, rows.v, &ik, &coords.img_page[start..])?;
-        let blocks = BlockPages::build(&coords.img_page);
+        let start = cache.rows();
+        let end = start + rows.q.rows;
+        let (coords, blocks) = (prompt.coords, &prompt.blocks);
+        let (iq, ik) = project(rows.normed, w, rope)?;
+        cache.append(rows.k, rows.v, &ik, &coords.img_page[start..end])?;
         let (p, domain) = (&self.params, self.domain);
-        let routes = prefill_rows_routes(&iq, start, cache.summaries(), &blocks, coords, p, domain);
+        let routes = prefill_rows_routes(&iq, start, cache.summaries(), blocks, coords, p, domain);
         if let Some(trace) = &mut self.trace {
-            let sums = (cache.summaries(), &blocks);
+            if start == prompt.start {
+                trace.pad_sensitive[layer].clear();
+            }
+            let sums = (cache.summaries(), blocks);
             trace.record_prefill(layer, &iq, start, sums, coords, p, routes.last());
         }
         let sel: Vec<BlockSelection> = routes.into_iter().map(BlockSelection::from).collect();
@@ -2305,7 +2347,8 @@ impl SrSwaLayerCache {
                     lo >= 0 && lo <= qp && qp <= hi && self.slabs[c].is_some()
                 })
                 .map(|(c, _)| c);
-            if let Some(selection) = route_admitted(iq, &self.sums, remote, p, domain) {
+            if let Some(selection) = route_admitted(iq, &self.sums, remote, self.nblk(), p, domain)
+            {
                 return Ok(selection);
             }
         }
@@ -3373,10 +3416,20 @@ mod tests {
             }
             for domain in [EntmaxDomain::TopM, EntmaxDomain::AllCandidates] {
                 let want = route(&scores, Some(&allow), &p, domain);
-                let got = prefill_row_route(&iq, pos, &sums, &blocks, qp, &p, domain);
-                assert_eq!(got.blocks, want.blocks);
-                assert_eq!(got.support, want.support);
-                assert_eq!(bits(&got.bias), bits(&want.bias));
+                // A chunk ending at this query has not appended future blocks.
+                // Its partial tail is local. Both shapes must route exactly
+                // like the full forward, even when pad slots outrank a key.
+                let visible = pos / BLOCK_SIZE + 1;
+                let prefix = BlockSummaries {
+                    kbar: sums.kbar[..visible * HEAD_DIM].to_vec(),
+                    valid: sums.valid[..visible].to_vec(),
+                };
+                for cached in [&sums, &prefix] {
+                    let got = prefill_row_route(&iq, pos, cached, &blocks, qp, &p, domain);
+                    assert_eq!(got.blocks, want.blocks);
+                    assert_eq!(got.support, want.support);
+                    assert_eq!(bits(&got.bias), bits(&want.bias));
+                }
             }
         }
     }
@@ -4658,6 +4711,43 @@ mod tests {
             whole.layers[0].nblk() > 16,
             "the router window is capped, so M depends on the split"
         );
+        // Fresh prefill in chunks that cut blocks, pages and the final tail.
+        // Every query's attention, trace and persisted index summaries match.
+        let slice_rope = |r: Range<usize>| {
+            page2d_rope_table(&coords.tok_pos[r.clone()], &coords.rope_pages(page_base)[r])
+        };
+        let mut chunks = SrSwaState::new(router, &coords, page_base).unwrap();
+        chunks.trace = Some(SrSwaTrace::new(1));
+        let prompt = PrefillPrompt::new(&coords, 0);
+        for lo in (0..s).step_by(97) {
+            let hi = (lo + 97).min(s);
+            let [n, q, k, v] = layer_rows(lo..hi);
+            let rows = LayerRows {
+                normed: &n,
+                q: &q,
+                k: &k,
+                v: &v,
+            };
+            let got = chunks
+                .prefill_chunk(0, &w, rows, &slice_rope(lo..hi), &prompt)
+                .unwrap();
+            assert_eq!(
+                bits(&got.data),
+                bits(&want.data[lo * width..hi * width]),
+                "chunk {lo}..{hi}"
+            );
+        }
+        assert_eq!(chunks.trace.as_ref(), Some(&trace));
+        assert_same_summaries(
+            whole.layers[0].summaries(),
+            chunks.layers[0].summaries(),
+            "chunked",
+        );
+        let complete = [0..s];
+        assert_eq!(
+            whole.layers[0].serialize_tail(&complete).unwrap(),
+            chunks.layers[0].serialize_tail(&complete).unwrap()
+        );
         let (_, ik) = project(&normed, &w, &rope).unwrap();
         // 425: where a reused window's new pages start; the others land
         // mid-page, mid-block and one row from either end.
@@ -4672,20 +4762,28 @@ mod tests {
                     &coords.img_page[..split],
                 )
                 .unwrap();
-            let [nn, nq, nk, nv] = layer_rows(split..s);
-            let new = LayerRows {
-                normed: &nn,
-                q: &nq,
-                k: &nk,
-                v: &nv,
-            };
-            let new_rope = page2d_rope_table(
-                &coords.tok_pos[split..],
-                &coords.rope_pages(page_base)[split..],
-            );
-            let got = st.prefill_layer(0, &w, new, &new_rope, &coords).unwrap();
+            // At the real rewritten-window boundary, resume a partially
+            // filled block and tile the remaining rows. Other splits also
+            // exercise a single extension over the copied prefix.
+            let chunk = if split == 425 { 97 } else { s - split };
+            let prompt = PrefillPrompt::new(&coords, split);
+            let mut got = Vec::new();
+            for lo in (split..s).step_by(chunk) {
+                let hi = (lo + chunk).min(s);
+                let [n, q, k, v] = layer_rows(lo..hi);
+                let rows = LayerRows {
+                    normed: &n,
+                    q: &q,
+                    k: &k,
+                    v: &v,
+                };
+                let out = st
+                    .prefill_chunk(0, &w, rows, &slice_rope(lo..hi), &prompt)
+                    .unwrap();
+                got.extend(out.data);
+            }
             assert_eq!(
-                bits(&got.data),
+                bits(&got),
                 bits(&want.data[split * width..]),
                 "split {split}: the new rows' outputs"
             );

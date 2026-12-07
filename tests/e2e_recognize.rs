@@ -2048,7 +2048,7 @@ fn cli_judges_unlimited_ocr_2_levers_then_its_sidecar_before_weights() {
             "prefill_chunk",
             &["ocr"],
             &[("FOCR_PREFILL_CHUNK", "64")],
-            Some("FOCR_PREFILL_CHUNK"),
+            None,
             &[],
         ),
         (
@@ -2321,7 +2321,7 @@ fn cli_holds_v2_focrq_to_its_recipe_by_path_and_by_short_name() {
             "untouched",
             |_, _| {},
             2,
-            vec!["FOCR_PREFILL_CHUNK is not supported for unlimited-ocr-2".into()],
+            vec!["FOCR_DECODE_INT8 is not supported for unlimited-ocr-2".into()],
         ),
         (
             "v1_recipe_id",
@@ -2396,7 +2396,7 @@ fn cli_holds_v2_focrq_to_its_recipe_by_path_and_by_short_name() {
         // An armed refused lever stops the untouched copy at admission (exit
         // 2), right after the gate, so its sparse payload is never decoded;
         // a tampered copy is refused by the gate first (exit 7).
-        let lever = ("FOCR_PREFILL_CHUNK", "64".to_owned());
+        let lever = ("FOCR_DECODE_INT8", "1".to_owned());
         for (route, spec, envs) in [
             ("path", file_spec.as_str(), vec![lever.clone()]),
             (

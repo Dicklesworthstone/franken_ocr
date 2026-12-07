@@ -1681,7 +1681,7 @@ pub fn prefill_with_cache_chunked(
 
     // Intercept (k, v) to seed the ring cache's reference block before the
     // prefill SDPA.
-    let x = prefill_layers(wc, inputs_embeds, &rope, |layer, _, q, k, v| {
+    let x = prefill_layers(wc, inputs_embeds.clone(), &rope, |layer, _, q, k, v| {
         let (kh, vh) = token_major_to_head_major(k, v, seq, num_heads, head_dim)?;
         caches[layer].record_prefill(&kh, &vh, seq)?;
         prefill_attention(q, k, v, num_heads, head_dim)
@@ -1696,11 +1696,13 @@ pub fn prefill_with_cache_chunked(
 /// hidden]` and the state [`decode_step_with_cache_srswa`] continues from.
 /// `coords` describes the prompt rows of an unwindowed run (page base 0);
 /// `domain` is the router's entmax (D21) for the prefill and every step.
+/// `FOCR_PREFILL_CHUNK` limits the hidden, projection and MoE activations to
+/// that many new rows at a time. Each chunk uses the whole prompt's page gate
+/// and router window, including when the cache holds a copied window prefix.
 ///
 /// # Errors
 /// As [`prefill_with_cache`]; if `wc` holds no router ([`DecoderWeightCache::
-/// build_srswa`]) or `coords` does not describe one row per embedding; or
-/// under `FOCR_PREFILL_CHUNK`, whose chunked schedule is R-SWA only (U2-F2).
+/// build_srswa`]) or `coords` does not describe one row per embedding.
 pub fn prefill_with_cache_srswa(
     wc: &DecoderWeightCache,
     inputs_embeds: &Mat,
@@ -1759,12 +1761,19 @@ pub fn extend_with_cache_srswa(
     inputs_embeds: &Mat,
     coords: &srswa::PageCoords,
 ) -> FocrResult<Mat> {
-    if prefill_chunk_size().is_some() {
-        return Err(FocrError::Usage(format!(
-            "{PREFILL_CHUNK_ENV} is not supported for unlimited-ocr-2: chunked prefill \
-             assumes R-SWA attention (until U2-F2); unset it"
-        )));
-    }
+    extend_with_cache_srswa_chunked(wc, state, inputs_embeds, coords, prefill_chunk_size())
+}
+
+/// Cached SR-SWA prefill with the row budget supplied explicitly. Each chunk
+/// runs through all layers before the next chunk starts. Only K/V, index keys
+/// and the returned hidden rows survive between chunks.
+fn extend_with_cache_srswa_chunked(
+    wc: &DecoderWeightCache,
+    state: &mut srswa::SrSwaState,
+    inputs_embeds: &Mat,
+    coords: &srswa::PageCoords,
+    chunk: Option<usize>,
+) -> FocrResult<Mat> {
     check_embeds("decoder::extend_with_cache_srswa", inputs_embeds)?;
     let router = wc.router()?;
     if state.layers.len() != config::NUM_HIDDEN_LAYERS {
@@ -1775,28 +1784,55 @@ pub fn extend_with_cache_srswa(
         )));
     }
     let start = state.rows();
-    if start + inputs_embeds.rows != coords.bucket.len() {
+    let total = coords.bucket.len();
+    if total.checked_sub(start) != Some(inputs_embeds.rows)
+        || [
+            coords.img_page.len(),
+            coords.query_page.len(),
+            coords.tok_pos.len(),
+        ] != [total; 3]
+        || state
+            .layers
+            .iter()
+            .any(|cache| srswa::BlockKv::rows(cache) != start)
+    {
         return Err(FocrError::Other(anyhow::anyhow!(
-            "decoder::extend_with_cache_srswa: {start} cached and {} new rows, {} page \
-             coordinates",
-            inputs_embeds.rows,
-            coords.bucket.len()
+            "decoder::extend_with_cache_srswa: inconsistent cache or page coordinates ({start} cached rows, {} new, {total} coordinates)",
+            inputs_embeds.rows
         )));
     }
     let rope_pages = coords.rope_pages(state.page.page_base());
-    let rope = srswa::page2d_rope_table(&coords.tok_pos[start..], &rope_pages[start..]);
-    prefill_layers(wc, inputs_embeds, &rope, |layer, normed, q, k, v| {
-        let rows = srswa::LayerRows { normed, q, k, v };
-        state.prefill_layer(layer, &router[layer], rows, &rope, coords)
-    })
+    let prompt = srswa::PrefillPrompt::new(coords, start);
+    let mut run = |x: Mat, offset: usize| {
+        let span = start + offset..start + offset + x.rows;
+        let rope = srswa::page2d_rope_table(&coords.tok_pos[span.clone()], &rope_pages[span]);
+        prefill_layers(wc, x, &rope, |layer, normed, q, k, v| {
+            let rows = srswa::LayerRows { normed, q, k, v };
+            state.prefill_chunk(layer, &router[layer], rows, &rope, &prompt)
+        })
+    };
+    let Some(chunk) = chunk.filter(|&size| size.max(1) < inputs_embeds.rows) else {
+        return run(inputs_embeds.clone(), 0);
+    };
+    let cols = inputs_embeds.cols;
+    let mut hidden = Vec::with_capacity(inputs_embeds.data.len());
+    for (lo, hi) in prefill_chunk_bounds(inputs_embeds.rows, chunk) {
+        let rows = Mat::from_vec(
+            hi - lo,
+            cols,
+            inputs_embeds.data[lo * cols..hi * cols].to_vec(),
+        );
+        hidden.append(&mut run(rows, lo)?.data);
+    }
+    Ok(Mat::from_vec(inputs_embeds.rows, cols, hidden))
 }
 
-/// The 12 cached decoder layers of a monolithic prefill over `inputs_embeds`
+/// The 12 cached decoder layers over a prompt or chunk of hidden rows `x`
 /// with RoPE table `rope`. `attend(layer, normed, q, k, v)` returns the
 /// layer's pre-`o_proj` context; it also captures whatever its cache keeps.
 fn prefill_layers<A>(
     wc: &DecoderWeightCache,
-    inputs_embeds: &Mat,
+    mut x: Mat,
     rope: &RopeTable,
     mut attend: A,
 ) -> FocrResult<Mat>
@@ -1811,7 +1847,6 @@ where
         "num_heads*head_dim",
     )?;
     let eps = config::RMS_NORM_EPS;
-    let mut x = inputs_embeds.clone();
     for layer in 0..config::NUM_HIDDEN_LAYERS {
         let cl = &wc.layers[layer];
         let lw = cached_layer_weights(cl);
@@ -5292,6 +5327,73 @@ mod tests {
     }
 
     // ── Chunked prefill kill-switch + tiling (FOCR_PREFILL_CHUNK, bd-1azu.9) ──────
+
+    /// On the committed S1/S2/S3 inputs, compare every prefill hidden bit,
+    /// the full first-step logits and the serialized K/V/index keys in each
+    /// layer. Matching the cache and logits seeds the same incremental decode.
+    #[test]
+    fn real_v2_chunked_prefill_matches_logits_and_cache() {
+        use crate::native_engine::OcrModel;
+        use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+
+        let Some(dir) = std::env::var_os("FOCR_UOCR2_SOURCE_DIR") else {
+            eprintln!("skip_no_model: FOCR_UOCR2_SOURCE_DIR unset");
+            return;
+        };
+        let corpus = std::env::var_os("FOCR_CORPUS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+                    .join(".cache/franken_ocr/corpus/pages")
+            });
+        let names = ["page_0009.png", "page_0014.png", "page_0019.png"];
+        if let Some(missing) = names
+            .iter()
+            .map(|name| corpus.join(name))
+            .find(|path| !path.is_file())
+        {
+            eprintln!("skip_no_model: corpus page {} absent", missing.display());
+            return;
+        }
+        let model = OcrModel::load(std::path::Path::new(&dir)).expect("load v2");
+        let wc = model.decoder_cache().unwrap();
+        let pages: Vec<_> = names
+            .iter()
+            .map(|name| {
+                model
+                    .document_page(image::open(corpus.join(name)).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        for (case, n) in [("S1-page_0009", 1), ("S2-p9_p14_p19", 3), ("S3-p9_p14", 2)] {
+            let (embeds, ids) = model.document_inputs(&pages[..n]).unwrap();
+            let coords = srswa::PageCoords::build(&ids).unwrap();
+            let run = |chunk| {
+                let mut state = srswa::SrSwaState::new(wc.router().unwrap(), &coords, 0).unwrap();
+                let hidden =
+                    extend_with_cache_srswa_chunked(wc, &mut state, &embeds, &coords, chunk)
+                        .unwrap();
+                let logits =
+                    lm_head_cached(wc, &OcrModel::last_hidden_row(&hidden).unwrap()).unwrap();
+                let layers: Vec<_> = state
+                    .layers
+                    .iter()
+                    .map(|cache| {
+                        let whole = 0..ids.len();
+                        Sha256::digest(cache.serialize_tail(std::slice::from_ref(&whole)).unwrap())
+                    })
+                    .collect();
+                let bits = |m: Mat| m.data.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                (bits(hidden), bits(logits), layers)
+            };
+            let expected = run(None);
+            let chunked = run(Some(127));
+            assert!(chunked.0 == expected.0, "{case}: prefill hidden");
+            assert!(chunked.1 == expected.1, "{case}: vocabulary logits");
+            assert_eq!(chunked.2, expected.2, "{case}: K/V and index keys");
+        }
+    }
 
     /// `FOCR_PREFILL_CHUNK` defaults to the monolithic schedule (`None`) when the
     /// environment is unset — the lever is additive, default-OFF (Doctrine #3).

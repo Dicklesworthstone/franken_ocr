@@ -11509,7 +11509,7 @@ mod tests {
             lever_policy::admit(
                 arch,
                 &lever_policy::LeverInputs {
-                    var: &|name| (name == "FOCR_PREFILL_CHUNK").then(|| "64".to_owned()),
+                    var: &|name| (name == "FOCR_DECODE_INT8").then(|| "1".to_owned()),
                     full_int8_forced: false,
                 },
             )
@@ -11522,7 +11522,7 @@ mod tests {
         let message = error.to_string();
         assert!(matches!(error, FocrError::Usage(_)), "{error:?}");
         assert!(
-            message.contains("FOCR_PREFILL_CHUNK is not supported for unlimited-ocr-2"),
+            message.contains("FOCR_DECODE_INT8 is not supported for unlimited-ocr-2"),
             "{message}"
         );
         assert!(

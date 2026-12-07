@@ -562,7 +562,6 @@ def step_j_levers(step: Step) -> None:
     image = CJK_PAGES / "page_1.png"
     step.inputs.append(image)
     for lever, value in (
-        ("FOCR_PREFILL_CHUNK", "64"),
         ("FOCR_DECODE_INT8", "1"),
         ("FOCR_MOE_SCORE_ORDER", "1"),
         ("FOCR_BATCH_SPINE", "1"),
@@ -570,6 +569,9 @@ def step_j_levers(step: Step) -> None:
         run = step.focr("ocr", image, "--model", stand_in, env={lever: value})
         step.exits(run, 2)
         step.check(lever in run.stderr, f"the refusal does not name {lever}")
+    run = step.focr("ocr", image, "--model", stand_in, env={"FOCR_PREFILL_CHUNK": "64"})
+    step.exits(run, 7)
+    step.check("tokenizer.json has sha256" in run.stderr, "chunked prefill did not reach the sidecar check")
     run = step.focr("ocr", image, "--model", stand_in, env={"FOCR_QKV_FUSED": "0"})
     step.exits(run, 7)
     step.check("FOCR_QKV_FUSED" in run.stderr, "the ignored lever was not reported")
