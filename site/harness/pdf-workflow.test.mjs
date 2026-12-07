@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 async function verifyPdfWorkflow(source) {
   // The real app's picker, Run, Cancel and download handlers drive each case.
   // The worker returns page-number bytes so recognition can only see a rendered page.
-  async function playground({ pageStore, pages, model = "unlimited-ocr", render, recognize, workerFailure, sharedCancel = false, isolated = true }) {
+  async function playground({ pageStore, pages, model = "unlimited-ocr", render, recognize, workerFailure, embeddedText, modelLoaded = true, sharedCancel = false, isolated = true }) {
     const elements = new Map();
     const downloads = [];
     const reads = [];
@@ -62,9 +62,16 @@ async function verifyPdfWorkflow(source) {
             if (type === "load") payload.model_id = model;
             if (type === "pdf-open") {
               sourceDigest = createHash("sha256").update(new Uint8Array(bytes)).digest("hex");
-              payload.info = { pages };
+              payload.info = { pages, embeddedText: Boolean(embeddedText) };
+              if (embeddedText) payload.info.sha256 = sourceDigest;
             }
             if (type === "pdf-identity") payload.sha256 = sourceDigest;
+            if (type === "pdf-embedded-text") {
+              if (!embeddedText) throw new Error("unavailable");
+              payload.text = embeddedText(page);
+              if (payload.text === "crash") return this.onerror({ message: "worker crashed" });
+              if (payload.text === "timeout") return [...timers.values()].at(-1)();
+            }
             if (type === "pdf-render-page") {
               render?.(page);
               payload.png = Uint8Array.of(page);
@@ -103,7 +110,7 @@ async function verifyPdfWorkflow(source) {
     const code = source.replace('import("./page-storage.js?v=@SITEV@")', "Promise.resolve(testPageStore)").replace(/^import .*model-manifest.*$/m, "").replace(/\bboot\(\);\s*$/, "return boot();");
     el("model-select").value = model;
     await new Function(...Object.keys(dependencies), code)(...Object.values(dependencies));
-    await el("consent-yes").click();
+    if (modelLoaded) await el("consent-yes").click();
     const select = async (name, arrayBuffer = async () => new ArrayBuffer(1)) => {
       const picker = el("file-input");
       picker.files = [{ name, type: name.endsWith(".pdf") ? "application/pdf" : "image/png", arrayBuffer }];
@@ -118,6 +125,47 @@ async function verifyPdfWorkflow(source) {
   function check(ok, reason) {
     if (!ok) throw new Error(reason);
   }
+  // A born-digital page can be read even when another page cannot render
+  // and the visitor never agreed to download a model.
+  const digital = await playground({
+    pages: 6, modelLoaded: false, render() { throw new Error("unsupported paint"); },
+    embeddedText(page) {
+      if (page === 3) throw new Error("unsupported text stream");
+      return page === 2 ? "" : `digital ${page}`;
+    },
+  });
+  await digital.select("mixed.pdf");
+  check(!digital.el("extract-pdf-text").hidden && digital.el("run").disabled, "text extraction requires a model");
+  digital.el("pdf-range").value = "2-4";
+  await digital.el("extract-pdf-text").click();
+  await digital.el("save-pdf-text").click();
+  const downloaded = digital.downloads.at(-1);
+  const content = downloaded.blob.parts[0];
+  check(downloaded.name === "mixed-text.txt" && content.includes("Page 2") && content.includes("No embedded text") &&
+    content.includes("unsupported text stream") && content.includes("digital 4") && !content.includes("digital 5"),
+    "selected page order, errors or extracted text lost in download");
+  check(!digital.requests.some(type => ["recognize", "load"].includes(type)), "text extraction loaded a model");
+  await digital.select("next.png");
+  check(digital.el("pdf-text-result").hidden && digital.el("extract-pdf-text").hidden, "stale text on a different input");
+
+  for (const failure of ["crash", "timeout"]) {
+    const stopped = await playground({ pages: 8, embeddedText(page) {
+      if (page === 2) throw new Error("bad page");
+      return page === 3 ? failure : "saved first page";
+    } });
+    await stopped.select("book.pdf");
+    await stopped.run();
+    const previous = stopped.save().blob.parts[0];
+    await stopped.el("extract-pdf-text").click();
+    const status = stopped.el("status").textContent;
+    check(stopped.requests.filter(type => type === "pdf-embedded-text").length === 3 &&
+      status.includes("Page 3") && status.includes(failure === "timeout" ? "60s" : "worker crashed"),
+      "lost worker caused repeated timeouts or suppressed the failure");
+    await stopped.el("save-pdf-text").click();
+    check(stopped.downloads.at(-1).blob.parts[0].includes("saved first page"), "a worker failure lost completed text");
+    check(stopped.save().blob.parts[0] === previous, "embedded text extraction replaced OCR results");
+  }
+
   // Losing the worker while rendering or recognizing a page stops the document.
   for (const operation of ["pdf-render-page", "recognize"]) {
     for (const fault of ["crash", "timeout"]) {

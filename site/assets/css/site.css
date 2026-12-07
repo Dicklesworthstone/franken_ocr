@@ -1066,7 +1066,7 @@ section.hero {
 }
 /* The placeholder explains what will appear in the empty right-hand column, and
    retires itself the moment app.js unhides the real result. */
-.pg-col:has(#result-wrap:not([hidden])) #result-placeholder {
+.pg-col:has(#result-wrap:not([hidden]), #pdf-text-result:not([hidden])) #result-placeholder {
   display: none;
 }
 #progress-wrap {

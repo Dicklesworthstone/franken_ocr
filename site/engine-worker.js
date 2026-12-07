@@ -89,11 +89,27 @@ let threads = 1; // rayon's ACTUAL worker count, straight from rayon
 let pkg = null;
 let engine = null; // WasmEngine
 let modelId = null;
-// The open document's bytes, held once for the whole run (see `pdf-open`).
+// Older cached modules expose only the byte-oriented PDF API.
+let pdfDocument = null;
+let serialPdfClass;
 let pdfBytes = null;
 // The manifest key the page asked for. `modelId` is the engine's own id for the
 // hydrated artifact, which need not be spelled the same way.
 let modelKey = null;
+
+async function initializeModule(bindings, dir) {
+  const module = await WebAssembly.compileStreaming(fetch(`${dir}/focr_wasm_bg.wasm?v=@SITEV@`));
+  await bindings.default({ module_or_path: module });
+}
+
+// A cached threaded model can coexist with a newer serial PDF renderer.
+// Import just the serial glue first; an old module needs no second wasm instance.
+async function loadSerialPdfClass() {
+  const bindings = await import(`${SERIAL_PKG_DIR}/focr_wasm.js?v=@SITEV@`);
+  if (!bindings.WasmPdfDocument) return null;
+  await initializeModule(bindings, SERIAL_PKG_DIR);
+  return bindings.WasmPdfDocument;
+}
 
 function post(msg) {
   self.postMessage(msg);
@@ -158,10 +174,7 @@ async function dispatch(data) {
       const wantThreads = blinkAllowsThreads() && (await blobModuleWorkerWorks());
       pkgDir = wantThreads ? THREADED_PKG_DIR : SERIAL_PKG_DIR;
       pkg = await import(`${pkgDir}/focr_wasm.js?v=@SITEV@`);
-      const module = await WebAssembly.compileStreaming(
-        fetch(`${pkgDir}/focr_wasm_bg.wasm?v=@SITEV@`),
-      );
-      await pkg.default({ module_or_path: module });
+      await initializeModule(pkg, pkgDir);
       // The build flags are a claim; the instantiated memory is the receipt.
       // A "threaded" module whose memory is a plain ArrayBuffer would run, and
       // run single-threaded, and never say so.
@@ -315,42 +328,45 @@ async function dispatch(data) {
       pkg?.request_cancel();
       return {};
     }
-    // ── PDF support ──────────────────────────────────────────────────────
-    // The same pure-Rust rasterizer the CLI uses (page /Rotate + placement
-    // matrix normalization included). Pages with codecs that have no pure-Rust
-    // decoder (JPXDecode, JBIG2) reject with the engine's precise error string —
-    // surface it verbatim so a document walk can skip that page with a reason.
-    //
-    // The bytes are held HERE, once, rather than crossing per page. Recognizing
-    // a whole 300-page scan would otherwise structured-clone the entire document
-    // three hundred times, which for a 50 MB book is 15 GB of pure copying.
     case "pdf-open": {
-      if (typeof pkg?.pdf_info !== "function") {
-        throw new Error("this build has no PDF support (module predates it)");
+      const bytes = new Uint8Array(data.bytes);
+      let PdfDocument = pkg?.WasmPdfDocument;
+      if (!PdfDocument && pkgDir === THREADED_PKG_DIR) {
+        serialPdfClass ??= loadSerialPdfClass().catch(() => null);
+        PdfDocument = await serialPdfClass;
       }
-      // Parse FIRST, commit second: a document that fails to open must not be
-      // left resident, and must not replace a document that opened fine.
-      const candidate = new Uint8Array(data.bytes);
-      const info = JSON.parse(pkg.pdf_info(candidate));
-      pdfBytes = candidate;
+      if (PdfDocument) {
+        const doc = new PdfDocument(bytes);
+        pdfDocument?.free();
+        pdfDocument = doc;
+        pdfBytes = null;
+        return { info: { pages: doc.page_count(), sha256: doc.source_sha256(), embeddedText: true } };
+      }
+      if (typeof pkg?.pdf_info !== "function") throw new Error("this build has no PDF support");
+      const info = JSON.parse(pkg.pdf_info(bytes));
+      pdfBytes = bytes;
       return { info };
     }
     case "pdf-identity": {
+      if (pdfDocument) return { sha256: pdfDocument.source_sha256() };
       if (!pdfBytes) throw new Error("no PDF is open");
       const { Sha256 } = await import("./sha256.js");
       return { sha256: new Sha256().update(pdfBytes).hex() };
     }
     case "pdf-close": {
+      pdfDocument?.free();
+      pdfDocument = null;
       pdfBytes = null;
       return {};
     }
     case "pdf-render-page": {
-      if (typeof pkg?.pdf_render_page !== "function") {
-        throw new Error("this build has no PDF support (module predates it)");
-      }
+      if (pdfDocument) return { png: pdfDocument.render_page(data.page) };
       if (!pdfBytes) throw new Error("no PDF is open");
-      // Structured-clone copies the PNG back (a few MB per page; fine).
       return { png: pkg.pdf_render_page(pdfBytes, data.page) };
+    }
+    case "pdf-embedded-text": {
+      if (!pdfDocument) throw new Error("embedded text requires an open PDF");
+      return { text: pdfDocument.embedded_text(data.page) };
     }
     default:
       throw new Error(`unknown message type ${data.type}`);

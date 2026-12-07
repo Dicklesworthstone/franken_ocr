@@ -232,50 +232,68 @@ pub fn set_smolvlm2_question(question: &str) {
     });
 }
 
-/// Sniff + parse a PDF and report its shape as JSON: `{"pages": N}`.
-///
-/// The playground calls this once per uploaded PDF to drive its page picker;
-/// the bytes cross the boundary per call (no session object — a scanned PDF is
-/// a few MB, and statelessness keeps the worker protocol trivial).
-///
-/// # Errors
-/// A non-PDF payload (no `%PDF-` magic) or a parse failure, each named.
+/// A parsed PDF shared by preview, text extraction, and recognition on a worker.
 #[wasm_bindgen]
-pub fn pdf_info(bytes: &[u8]) -> Result<String, JsValue> {
-    if !franken_ocr::pdf::looks_like_pdf_bytes(bytes) {
-        return Err(js_err(
-            "pdf.sniff",
-            "not a PDF: missing the %PDF- magic prefix",
-        ));
-    }
-    let pages =
-        franken_ocr::pdf::PdfPages::from_bytes(bytes).map_err(|e| js_err("pdf.parse", e))?;
-    Ok(serde_json::json!({ "pages": pages.len() }).to_string())
+pub struct WasmPdfDocument {
+    pages: franken_ocr::pdf::PdfPages,
 }
 
-/// Rasterize one PDF page (1-based, matching the CLI's `--pages` convention)
-/// to PNG bytes.
-///
-/// Scans retain their native pixels. Mixed and vector pages use the same bounded
-/// high-resolution raster as the CLI document path. The PNG can be previewed
-/// or passed to [`WasmEngine::recognize`].
-///
-/// # Errors
-/// Returns the page-specific parse, range, or rendering error.
+#[wasm_bindgen]
+impl WasmPdfDocument {
+    /// Parse the document once. Page methods use 1-based source page numbers.
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: &[u8]) -> Result<WasmPdfDocument, JsValue> {
+        if !franken_ocr::pdf::looks_like_pdf_bytes(bytes) {
+            return Err(js_err("pdf.sniff", "not a PDF: missing the %PDF- magic prefix"));
+        }
+        let pages = franken_ocr::pdf::PdfPages::from_bytes(bytes).map_err(|e| js_err("pdf.parse", e))?;
+        Ok(Self { pages })
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn source_sha256(&self) -> String {
+        use std::fmt::Write as _;
+        let mut digest = String::with_capacity(64);
+        for byte in self.pages.source_sha256() {
+            write!(digest, "{byte:02x}").expect("writing into a String");
+        }
+        digest
+    }
+
+    /// Extract a digital page's text. A scanned page has an empty text layer.
+    pub fn embedded_text(&self, page: u32) -> Result<String, JsValue> {
+        let idx = page.checked_sub(1).ok_or_else(|| js_err("pdf.text", "page numbers are 1-based"))?;
+        self.pages.extract_text(idx as usize).map_err(|e| js_err("pdf.text", e))
+    }
+
+    pub fn render_page(&self, page: u32) -> Result<Vec<u8>, JsValue> {
+        let idx = page.checked_sub(1).ok_or_else(|| js_err("pdf.render", "page numbers are 1-based"))?;
+        let img = self.pages.render_for_ocr(idx as usize).map_err(|e| js_err("pdf.render", e))?;
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| js_err("pdf.encode_png", e))?;
+        Ok(png)
+    }
+}
+
+/// Sniff and parse a PDF and report its page count as JSON.
+#[wasm_bindgen]
+pub fn pdf_info(bytes: &[u8]) -> Result<String, JsValue> {
+    let pdf = WasmPdfDocument::new(bytes)?;
+    Ok(serde_json::json!({ "pages": pdf.page_count() }).to_string())
+}
+
+/// Rasterize one 1-based PDF page to PNG. Scans retain their native pixels.
+/// Mixed and vector pages use the same bounded high-resolution raster as the CLI.
 #[wasm_bindgen]
 pub fn pdf_render_page(bytes: &[u8], page: u32) -> Result<Vec<u8>, JsValue> {
     if page == 0 {
         return Err(js_err("pdf.render", "page numbers are 1-based"));
     }
-    let pages =
-        franken_ocr::pdf::PdfPages::from_bytes(bytes).map_err(|e| js_err("pdf.parse", e))?;
-    let img = pages
-        .render_for_ocr(page as usize - 1)
-        .map_err(|e| js_err("pdf.render", e))?;
-    let mut png = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|e| js_err("pdf.encode_png", e))?;
-    Ok(png)
+    WasmPdfDocument::new(bytes)?.render_page(page)
 }
 
 /// Staging area for a model arriving over the network as chunks: exactly one

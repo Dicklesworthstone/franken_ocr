@@ -383,7 +383,7 @@ async function acceptPdf(file, selection) {
     // per page.
     const { info } = await call("pdf-open", { bytes }, [bytes]);
     if (input !== selection) return;
-    currentPdf = { name: file.name, pages: info.pages };
+    currentPdf = { name: file.name, pages: info.pages, embeddedText: info.embeddedText === true, sha256: info.sha256 };
     $("pdf-count").textContent = String(info.pages);
     $("pdf-page").max = String(info.pages);
     $("pdf-page").value = "1";
@@ -427,8 +427,6 @@ async function loadPdfPage(pageNo) {
     refreshRunButton();
     return true;
   } catch (err) {
-    // JPXDecode/JBIG2/vector pages come back with the engine's precise
-    // error string; show it verbatim rather than a vague failure.
     if (current()) {
       setStatus(`Page ${pageNo}: ${err.message}. Recognize can still read other pages.`, "warn");
     }
@@ -748,6 +746,8 @@ async function acceptFile(file) {
   $("overlay").hidden = true;
   $("drop-hint").hidden = false;
   $("pdf-bar").hidden = true;
+  $("pdf-text-result").hidden = true;
+  $("pdf-text-output").textContent = "";
   $("pdf-range").value = "";
   clearResult();
   resetLedger([]);
@@ -801,10 +801,67 @@ function refreshRunButton() {
   $("continue-pdf").hidden = busy || !canContinue();
   $("continue-pdf").disabled = !engineReady;
   $("save-progress").hidden = $("continue-pdf").hidden;
+  $("extract-pdf-text").hidden = !currentPdf?.embeddedText;
+  $("extract-pdf-text").disabled = busy;
   $("restore-pdf").disabled = busy;
   $("local-page-controls").hidden = !currentPdf || typeof indexedDB === "undefined";
   for (const id of ["keep-local", "recover-local", "forget-local"]) $(id).disabled = busy;
 }
+
+$("extract-pdf-text").addEventListener("click", async () => {
+  if (busy || !currentPdf?.embeddedText) return;
+  let pages;
+  try { pages = selectedPages(); }
+  catch (error) { setStatus(error.message, "err"); return; }
+  busy = true;
+  cancelled = false;
+  ++previewRequest;
+  ++restoreVersion;
+  $("cancel").hidden = false;
+  $("model-select").disabled = true;
+  $("pdf-text-result").hidden = true;
+  $("pdf-text-output").textContent = "";
+  refreshRunButton();
+
+  const sections = [];
+  let withText = 0;
+  let firstError = "";
+  let fatal = "";
+  try {
+    for (const page of pages) {
+      if (cancelled) break;
+      setStatus(`Reading embedded text on page ${page} of ${currentPdf.pages}…`);
+      let body;
+      try {
+        const { text } = await call("pdf-embedded-text", { page });
+        if (text.trim()) { body = text; withText++; }
+        else body = "[No embedded text on this page.]";
+      } catch (error) {
+        body = `[Could not extract text: ${error.message}]`;
+        if (error instanceof WorkerUnavailableError) fatal = `Page ${page}: ${error.message}`;
+        else firstError ||= `Page ${page}: ${error.message}`;
+      }
+      sections.push(pages.length === 1 ? body : `===== Page ${page} =====\n\n${body}`);
+      if (fatal) break;
+    }
+    $("pdf-text-output").textContent = sections.join("\n\n");
+    $("pdf-text-result").hidden = sections.length === 0;
+    const progress = `Read embedded text on ${withText} of ${pages.length} selected pages.`;
+    const detail = fatal || firstError || (!withText && !cancelled ? "Use Recognize to read scanned pages." : "");
+    setStatus([cancelled || fatal ? "Stopped." : "", progress, detail].filter(Boolean).join(" "),
+      fatal || firstError || cancelled || !withText ? "warn" : "ok");
+  } finally {
+    busy = false;
+    $("model-select").disabled = false;
+    $("cancel").hidden = true;
+    refreshRunButton();
+  }
+});
+$("save-pdf-text").addEventListener("click", () => {
+  if (!currentPdf || $("pdf-text-result").hidden) return;
+  saveBlob(new Blob([$("pdf-text-output").textContent], { type: "text/plain;charset=utf-8" }),
+    currentPdf.name.replace(/\.pdf$/i, "") + "-text.txt");
+});
 
 // ── recognition ─────────────────────────────────────────────────────────────
 $("run").addEventListener("click", () => startRecognition(false));

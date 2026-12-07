@@ -147,7 +147,7 @@
             <p class="label">02 · The page</p>
             <div id="drop" class="drop" role="button" tabindex="0"
               aria-label="Drop an image here, or activate to choose a file">
-              <span id="drop-hint">Drop an image or scanned PDF here (PNG, JPEG, PDF), click to pick a file,
+              <span id="drop-hint">Drop an image or PDF here (PNG, JPEG, PDF), click to pick a file,
                 or paste one from the clipboard.</span>
               <div class="preview-stack">
                 <img id="preview" alt="the page you are about to recognize" hidden>
@@ -163,14 +163,12 @@
               <button id="pdf-load" class="btn">Show</button>
               <span class="kv">Pages
                 <input id="pdf-range" type="text" placeholder="all"
-                  style="width:7rem" aria-label="Pages to recognize, e.g. 3,5-9"></span>
+                  style="width:7rem" aria-label="Selected PDF pages, e.g. 3,5-9"></span>
+              <button id="extract-pdf-text" class="btn" title="Read the text layer without loading model weights" hidden>Extract embedded text</button>
               <button id="restore-pdf" class="btn" title="Restore completed pages from a saved progress file">Open progress file</button>
               <input id="progress-file" type="file" accept=".json,application/json" hidden>
-              <span class="kv">Recognize reads the whole document. Leave Pages empty
-                for every page, or give a range like 3,5-9. Pages using
-                JPEG&nbsp;2000 or JBIG2 are skipped with a named reason rather
-                than returning a wrong result. Save progress downloads the completed text so you can
-                reopen the PDF and continue on a later visit.</span>
+              <span class="kv">Leave Pages empty for the whole document, or enter a range like 3,5-9.
+                Save progress lets you reopen the PDF and continue recognition later.</span>
             </div>
             <div id="local-page-controls" class="row" hidden>
               <label class="kv"><input id="keep-local" type="checkbox"> Keep completed OCR pages on this device</label>
@@ -211,6 +209,13 @@
           <!-- One row per page of a document run: what happened, and why if it
                did not. Visible while the walk is running, not only after. -->
           <ul id="page-ledger" class="page-ledger" hidden aria-label="Per-page status"></ul>
+          <section id="pdf-text-result" aria-label="Embedded PDF text" hidden>
+            <div class="row spread">
+              <strong>Embedded text</strong>
+              <button id="save-pdf-text" class="btn">Download text</button>
+            </div>
+            <pre id="pdf-text-output" class="output"></pre>
+          </section>
           <div id="result-wrap" hidden>
             <div class="row spread">
               <div id="result-meta" class="kv"></div>

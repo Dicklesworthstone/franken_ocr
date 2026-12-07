@@ -1,13 +1,10 @@
 // Multi-page PDF smoke: loads the site through serve.mjs, opens a real
 // multi-page PDF, and asserts that the whole-document plumbing is wired —
-// page count, the per-page ledger, the page-range grammar, and that the worker
-// holds the bytes instead of re-receiving them per page.
+// page count, the per-page ledger, page selection, recovery, rendering and text extraction.
 //
-// Deliberately does NOT download a model: `pdf_info`/`pdf_render_page` are
-// module-level wasm exports, so the entire PDF path is testable without the
-// multi-gigabyte artifact. Recognition itself is covered by browser.mjs.
+// The PDF path runs without model weights. Recognition itself is covered by browser.mjs.
 //
-// Usage: node site/harness/pdf-document.mjs [--headed] [path/to.pdf]
+// Usage: node site/harness/pdf-document.mjs [--headed] [--serial | --threaded] path/to.pdf
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -42,7 +39,9 @@ const check = (name, ok, detail = "") => {
 
 const browser = await chromium.launch({ headless: !headed, executablePath: process.env.FOCR_CHROMIUM });
 try {
-  const page = await browser.newPage();
+  const page = await browser.newPage(process.argv.includes("--serial") ? {
+    userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15",
+  } : {});
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   page.on("console", (m) => {
@@ -52,10 +51,16 @@ try {
   await page.goto(`http://localhost:${PORT}/`, { waitUntil: "load" });
   // The engine module reports itself once the worker has booted.
   await page.waitForFunction(
-    () => document.getElementById("route")?.textContent?.trim().length > 0,
+    () => document.getElementById("load-model")?.disabled === false,
     { timeout: 60_000 },
   );
   check("page boots and the worker reports an int8 route", true);
+  const engine = page.workers().find(w => w.url().includes("/engine-worker.js"));
+  const loaded = await engine.evaluate(() => performance.getEntriesByType("resource")
+    .map(r => new URL(r.name).pathname).find(path => path.endsWith("/focr_wasm_bg.wasm")));
+  const expected = process.argv.includes("--serial") ? "/pkg/" :
+    process.argv.includes("--threaded") ? "/pkg-threaded/" : null;
+  if (expected) check("requested browser module loaded", loaded?.startsWith(expected), loaded);
 
   // The new controls exist.
   check("page-range input present", (await page.locator("#pdf-range").count()) === 1);
@@ -169,7 +174,7 @@ try {
     await savePage(scope, { page: 2, output: "Recovered across reload", ms: 12 });
   }, scope);
   await page.reload();
-  await page.waitForFunction(() => document.getElementById("route")?.textContent?.trim().length > 0);
+  await page.waitForFunction(() => document.getElementById("load-model")?.disabled === false);
   await page.setInputFiles("#file-input", pdfPath);
   await page.locator("#recover-local").waitFor({ state: "visible" });
   await page.locator("#recover-local").click();
@@ -180,6 +185,34 @@ try {
   await page.locator("#recover-local").click();
   await page.waitForFunction(() => /No saved pages/.test(document.getElementById("page-storage-note").textContent));
   check("local page deletion keeps the on-screen transcript", (await page.locator("#output").textContent()).includes("Recovered across reload"));
+
+  // Open two known raster fixtures through the installed browser module.
+  for (const [name, width, height] of [
+    ["jbig2_book_scans.pdf", 19, 12], ["ocr_fine_detail.pdf", 300, 150],
+  ]) {
+    await page.setInputFiles("#file-input", new URL(`../../tests/fixtures/${name}`, import.meta.url).pathname);
+    await page.waitForFunction(([w, h]) => {
+      const img = document.getElementById("preview");
+      return !img.hidden && img.complete && img.naturalWidth === w && img.naturalHeight === h;
+    }, [width, height]);
+    check(`${name} renders at ${width}×${height}`, true);
+  }
+
+  const mixed = new URL("../../tests/fixtures/mixed_text_and_scan.pdf", import.meta.url);
+  await page.setInputFiles("#file-input", mixed.pathname);
+  await page.locator("#extract-pdf-text").waitFor({ state: "visible" });
+  await page.fill("#pdf-range", "2,4");
+  await page.locator("#extract-pdf-text").click();
+  await page.locator("#pdf-text-result").waitFor({ state: "visible" });
+  const embedded = await page.locator("#pdf-text-output").textContent();
+  check("selected digital pages extract without model weights", embedded.includes("===== Page 2 =====") &&
+    embedded.includes("[No embedded text on this page.]") && embedded.includes("===== Page 4 =====") &&
+    embedded.includes("Embedded text") && !embedded.includes("Page 1"));
+  const downloadText = page.waitForEvent("download");
+  await page.locator("#save-pdf-text").click();
+  const text = await downloadText;
+  check("UTF-8 download retains page boundaries", text.suggestedFilename() === "mixed_text_and_scan-text.txt" &&
+    await readFile(await text.path(), "utf8") === embedded);
 
   check("no console errors", errors.length === 0, errors.join(" | "));
 } finally {
