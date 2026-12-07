@@ -21,15 +21,18 @@ const pending = new Map(); // id -> {resolve, reject, timer}
 // recognize: hard archive pages measured at up to ~15 min in-tab (int4 wasm), so the ceiling is 30 min.
 const CEILINGS_MS = { init: 60_000, load: 10 * 60_000, recognize: 30 * 60_000 };
 
+class WorkerUnavailableError extends Error {}
+
 function call(type, payload = {}, transfer = []) {
   return new Promise((resolve, reject) => {
     const id = nextId++;
+    const ceiling = CEILINGS_MS[type] ?? 60_000;
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(
-        new Error(`${type}: no reply within ${CEILINGS_MS[type] / 1000}s (worker hung or killed)`),
+        new WorkerUnavailableError(`${type}: no reply within ${ceiling / 1000}s (worker hung or killed)`),
       );
-    }, CEILINGS_MS[type] ?? 60_000);
+    }, ceiling);
     pending.set(id, { resolve, reject, timer });
     worker.postMessage({ id, type, ...payload }, transfer);
   });
@@ -55,7 +58,15 @@ worker.onmessage = ({ data }) => {
   if (data.type.endsWith(":err")) entry.reject(new Error(data.error));
   else entry.resolve(data);
 };
-worker.onerror = (e) => setStatus(`worker error: ${e.message}`, "err");
+worker.onerror = (event) => {
+  const error = new WorkerUnavailableError(`Worker failed: ${event.message}`);
+  for (const entry of pending.values()) {
+    clearTimeout(entry.timer);
+    entry.reject(error);
+  }
+  pending.clear();
+  setStatus(error.message, "err");
+};
 
 // ── UI state ────────────────────────────────────────────────────────────────
 // Baidu Unlimited-OCR is the default lane: it is the headline capability, and
@@ -920,6 +931,12 @@ async function runDocument(resume) {
       ({ png } = await call("pdf-render-page", { page }));
     } catch (err) {
       if (cancelled) break;
+      if (err instanceof WorkerUnavailableError) {
+        row.state = "failed";
+        row.reason = err.message;
+        failure = row;
+        break;
+      }
       row.state = "skipped";
       row.reason = err.message;
       pagesVisited++;
@@ -965,7 +982,7 @@ async function runDocument(resume) {
     } catch (err) {
       if (cancelled) break;
       // A document-level failure ends the run; a page-level one skips the page.
-      if (isFatalToDocument(err.message)) {
+      if (err instanceof WorkerUnavailableError || isFatalToDocument(err.message)) {
         row.state = "failed";
         row.reason = err.message;
         failure = row;

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 async function verifyPdfWorkflow(source) {
   // The real app's picker, Run, Cancel and download handlers drive each case.
   // The worker returns page-number bytes so recognition can only see a rendered page.
-  async function playground({ pageStore, pages, model = "unlimited-ocr", render, recognize, sharedCancel = false, isolated = true }) {
+  async function playground({ pageStore, pages, model = "unlimited-ocr", render, recognize, workerFailure, sharedCancel = false, isolated = true }) {
     const elements = new Map();
     const downloads = [];
     const reads = [];
@@ -47,11 +47,16 @@ async function verifyPdfWorkflow(source) {
       async arrayBuffer() { return this.parts[0].buffer; }
     }
     let sourceDigest;
+    const timers = new Map();
     class Worker {
       postMessage({ id, type, page, bytes, cancelBuffer }) {
         requests.push(type);
         Promise.resolve().then(() => {
           try {
+            const pageNumber = type === "recognize" ? new Uint8Array(bytes)[0] : page;
+            const failure = workerFailure?.(type, pageNumber);
+            if (failure === "crash") return this.onerror({ message: "worker crashed" });
+            if (failure === "timeout") return [...timers.values()].at(-1)();
             let payload = {};
             if (type === "init") payload = { info: {}, sharedCancel };
             if (type === "load") payload.model_id = model;
@@ -92,7 +97,8 @@ async function verifyPdfWorkflow(source) {
       },
       performance: { now: () => ++seq },
       MODELS: { [model]: { label: model, weights: { sha256: "a".repeat(64) } } }, totalBytes: () => 0,
-      setTimeout: () => 1, clearTimeout() {},
+      setTimeout(fn) { const id = ++seq; timers.set(id, fn); return id; },
+      clearTimeout(id) { timers.delete(id); },
     };
     const code = source.replace('import("./page-storage.js?v=@SITEV@")', "Promise.resolve(testPageStore)").replace(/^import .*model-manifest.*$/m, "").replace(/\bboot\(\);\s*$/, "return boot();");
     el("model-select").value = model;
@@ -112,6 +118,22 @@ async function verifyPdfWorkflow(source) {
   function check(ok, reason) {
     if (!ok) throw new Error(reason);
   }
+  // Losing the worker while rendering or recognizing a page stops the document.
+  for (const operation of ["pdf-render-page", "recognize"]) {
+    for (const fault of ["crash", "timeout"]) {
+      const job = await playground({ pages: 8, workerFailure(type, page) {
+        if (type === operation && page === 2) return fault;
+      } });
+      await job.select("interrupted.pdf");
+      await job.run();
+      const status = job.el("status").textContent;
+      const reason = fault === "crash" ? "worker crashed" : (operation === "recognize" ? "1800s" : "60s");
+      check(status.includes("Page 2 failed after 1 of 8") && status.includes(reason), "wrong worker failure: " + status);
+      check(job.reads.join(",") === "1" && job.save().blob.parts[0].includes("transcript 1"),
+        "lost a finished page or kept recognizing after worker loss");
+    }
+  }
+
   // Simulate losing the whole tab after page 1 was saved. Only the page store is shared.
   const records = new Map();
   const key = (scope, page) => JSON.stringify([scope.pdf, scope.model, scope.weights, scope.variant, scope.guard, scope.question, page]);
