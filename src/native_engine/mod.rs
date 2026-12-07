@@ -869,8 +869,9 @@ impl DecodeReport {
     #[must_use]
     pub fn run_finish_reason(&self) -> FinishReason {
         match (self.length_stops, self.finish_reason) {
+            (_, FinishReason::Cancelled) => FinishReason::Cancelled,
             (0, _) => FinishReason::Stop,
-            (_, stop @ (FinishReason::Budget | FinishReason::Cancelled)) => stop,
+            (_, FinishReason::Budget) => FinishReason::Budget,
             _ if self.runaway_stops > 0 => FinishReason::Runaway,
             _ => FinishReason::Length,
         }
@@ -1286,11 +1287,12 @@ fn page_reread_warning(replaced: &[usize], kept: &[(usize, String)]) -> Option<R
 /// one. `reread` returns the page's replacement, or why the document's page
 /// stays. A shutdown request ends the re-reads, and the pages left keep
 /// their text. Returns the document and its `v2_page_reread` warning, `None`
-/// when no page was capped.
+/// when no page was capped, and whether shutdown interrupted the re-reads.
 fn reread_capped_pages(
     document: DocumentPages,
+    mut stopping: impl FnMut() -> bool,
     mut reread: impl FnMut(&PageResult) -> Result<PageResult, String>,
-) -> (DocumentPages, Option<RunWarning>) {
+) -> (DocumentPages, Option<RunWarning>, bool) {
     let DocumentPages {
         markdown,
         raw,
@@ -1298,14 +1300,18 @@ fn reread_capped_pages(
     } = document;
     let mut replaced = Vec::new();
     let mut kept = Vec::new();
+    let mut interrupted = false;
     for page in pages
         .iter_mut()
         .filter(|page| matches!(page.finish, Some(PageFinish::PageCap | PageFinish::Runaway)))
     {
-        let fresh = if crate::shutdown_requested() {
+        interrupted |= stopping();
+        let fresh = if interrupted {
             Err("a shutdown was requested before its re-read".to_owned())
         } else {
-            reread(page)
+            let result = reread(page);
+            interrupted = stopping();
+            result
         };
         match fresh {
             Ok(fresh) => {
@@ -1325,7 +1331,7 @@ fn reread_capped_pages(
     } else {
         DocumentPages::joined(pages)
     };
-    (document, warning)
+    (document, warning, interrupted)
 }
 
 /// An Unlimited-OCR-2 document decode's warnings (U2-B6), never v1's: the
@@ -5951,7 +5957,7 @@ impl OcrModel {
             }
         };
         // Every parse records a report; a poisoned slot leaves an EOS default.
-        let report = self.last_decode.lock().ok().and_then(|slot| slot.clone());
+        let mut report = self.last_decode.lock().ok().and_then(|slot| slot.clone());
         // The capped pages read again alone, when asked (bd-yrr1). Each
         // re-read records its own report; the run's stays the document's.
         let (
@@ -5962,11 +5968,17 @@ impl OcrModel {
             },
             reread,
         ) = if options.reread_capped {
-            let reread = reread_capped_pages(document, |page| self.reread_page(source, page));
+            let (document, warning, interrupted) =
+                reread_capped_pages(document, crate::shutdown_requested, |page| {
+                    self.reread_page(source, page)
+                });
+            if interrupted && let Some(report) = &mut report {
+                report.finish_reason = FinishReason::Cancelled;
+            }
             if let Ok(mut slot) = self.last_decode.lock() {
                 slot.clone_from(&report);
             }
-            reread
+            (document, warning)
         } else {
             (document, None)
         };
@@ -9329,10 +9341,14 @@ mod tests {
         };
 
         let mut calls = Vec::new();
-        let (document, warning) = reread_capped_pages(capped(), |p| {
-            calls.push(p.run_index);
-            Ok(page(p.run_index, "A table, read alone.", Eos))
-        });
+        let (document, warning, _) = reread_capped_pages(
+            capped(),
+            || false,
+            |p| {
+                calls.push(p.run_index);
+                Ok(page(p.run_index, "A table, read alone.", Eos))
+            },
+        );
         assert_eq!(calls, [2], "one re-read, of page 2");
         let before = capped();
         assert_eq!(document.pages[0], before.pages[0]);
@@ -9348,9 +9364,11 @@ mod tests {
             (&serde_json::json!([2]), &serde_json::json!([]))
         );
 
-        let (kept, warning) = reread_capped_pages(capped(), |_| {
-            Err("its re-read reached the cap again".to_owned())
-        });
+        let (kept, warning, _) = reread_capped_pages(
+            capped(),
+            || false,
+            |_| Err("its re-read reached the cap again".to_owned()),
+        );
         assert_eq!(kept.pages, before.pages);
         assert_eq!((kept.markdown, kept.raw), (before.markdown, before.raw));
         let w = warning.expect("a kept page warns").to_json();
@@ -9359,9 +9377,29 @@ mod tests {
             (&serde_json::json!([]), &serde_json::json!([2]))
         );
 
+        let stopping = std::cell::Cell::new(false);
+        let candidates = DocumentPages::joined(vec![
+            page(1, "First pass A", PageCap),
+            page(2, "First pass B", PageCap),
+        ]);
+        let (partial, warning, interrupted) = reread_capped_pages(
+            candidates,
+            || stopping.get(),
+            |p| {
+                assert_eq!(p.run_index, 1);
+                stopping.set(true);
+                Ok(page(1, "Finished reread A", Eos))
+            },
+        );
+        assert!(interrupted);
+        assert_eq!(partial.pages[0], page(1, "Finished reread A", Eos));
+        assert_eq!(partial.pages[1], page(2, "First pass B", PageCap));
+        assert_eq!(warning.unwrap().to_json()["kept"], serde_json::json!([2]));
+
         let plain =
             || DocumentPages::joined(vec![page(1, "First page.", Marker), page(2, "Last.", Eos)]);
-        let (same, warning) = reread_capped_pages(plain(), |_| panic!("no capped page to read"));
+        let (same, warning, _) =
+            reread_capped_pages(plain(), || false, |_| panic!("no capped page to read"));
         assert_eq!(
             (same.pages, same.markdown),
             (plain().pages, plain().markdown)
@@ -9374,10 +9412,14 @@ mod tests {
             page(2, "814 815 816 817 818", PageFinish::Runaway),
         ]);
         let mut calls = Vec::new();
-        let (document, warning) = reread_capped_pages(ran_away, |p| {
-            calls.push(p.run_index);
-            Ok(page(p.run_index, "A table, read alone.", Eos))
-        });
+        let (document, warning, _) = reread_capped_pages(
+            ran_away,
+            || false,
+            |p| {
+                calls.push(p.run_index);
+                Ok(page(p.run_index, "A table, read alone.", Eos))
+            },
+        );
         assert_eq!(calls, [2]);
         assert_eq!(document.pages[1], page(2, "A table, read alone.", Eos));
         assert_eq!(
@@ -9431,6 +9473,10 @@ mod tests {
             source_sha256: None,
         };
         assert!(partial_output(&capped, &warnings, &model).is_none());
+        let mut interrupted = capped.clone();
+        interrupted.finish_reason = FinishReason::Cancelled;
+        let error = partial_output(&interrupted, &warnings, &model).expect("cancelled reread");
+        assert!(matches!(error, FocrError::Partial(partial) if partial.cancelled() && partial.pages_out == 5));
 
         let two = decode_warnings(&report(vec![PageCap, Marker, Marker, PageCap, Eos]));
         assert_eq!(two.len(), 1);

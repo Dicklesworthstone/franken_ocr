@@ -1706,6 +1706,45 @@ fn with_trailing_slash(s: &str) -> String {
     }
 }
 
+/// Figures saved before extraction finished or failed. OCR text survives
+/// a failure to re-open, crop or write a figure after recognition.
+#[derive(Default)]
+struct DocumentFigures {
+    written: Vec<WrittenFigure>,
+    error: Option<FocrError>,
+}
+
+/// Preserve the figure failure's exit code. A document interrupted during
+/// extraction also reports the number of page bodies already available.
+fn figure_extraction_error(
+    error: FocrError,
+    recognition: &Recognition,
+    model: Option<&native_engine::ModelIdentity>,
+    warnings: &[native_engine::RunWarning],
+) -> FocrError {
+    let (FocrError::Cancelled, Recognition::Document(document), Some(model)) =
+        (&error, recognition, model)
+    else {
+        return error;
+    };
+    let pages_out = match &document.pages {
+        DocumentPageList::Layouts(pages) => pages.len(),
+        DocumentPageList::Read(pages) => pages.len(),
+    };
+    FocrError::Partial(Box::new(crate::error::PartialOutput {
+        finish_reason: "cancelled",
+        pages_out,
+        warnings: warnings.iter().map(native_engine::RunWarning::to_json).collect(),
+        model_id: model.model_id,
+        source_sha256: model.source_sha256.clone(),
+        message: format!(
+            "figure extraction was interrupted after OCR produced {pages_out} page bodies"
+        ),
+        checkpoint: None,
+        resumed_from: None,
+    }))
+}
+
 /// Writes a run's figures to disk (creating the dir lazily on the first one) and
 /// rewrites each page's `![](images/…)` token to a real `![figure N](path)`,
 /// accumulating the [`WrittenFigure`] records for the JSON output.
@@ -1743,6 +1782,17 @@ impl FigureWriter {
         figures: Vec<native_engine::ExtractedFigure>,
     ) -> FocrResult<String> {
         let mut md = markdown.to_string();
+        self.write_page(page, half, &mut md, figures)?;
+        Ok(md)
+    }
+
+    fn write_page(
+        &mut self,
+        page: usize,
+        half: Option<Half>,
+        markdown: &mut String,
+        figures: Vec<native_engine::ExtractedFigure>,
+    ) -> FocrResult<()> {
         let side = half
             .map(Half::initial)
             .map(String::from)
@@ -1754,7 +1804,7 @@ impl FigureWriter {
             self.ensure_dir()?;
             write_figure(&fig.image, &self.dir.join(&name), fmt)?;
             let rel = format!("{}{name}", self.ref_prefix);
-            md = md.replace(&fig.markdown_ref, &format!("![figure {fignum}]({rel})"));
+            *markdown = markdown.replace(&fig.markdown_ref, &format!("![figure {fignum}]({rel})"));
             self.written.push(WrittenFigure {
                 label: fig.label,
                 page,
@@ -1763,7 +1813,7 @@ impl FigureWriter {
                 path: rel,
             });
         }
-        Ok(md)
+        Ok(())
     }
 
     /// Ground each figure on its strip, then crop it from the upright source.
@@ -1807,9 +1857,11 @@ impl FigureWriter {
         figures: &[native_engine::postprocess::FigureRef],
     ) -> FocrResult<()> {
         if !figures.is_empty() {
+            crate::cancel_checkpoint()?;
             let raster = source.fetch(page, half)?;
             let crops = native_engine::crop_figure_refs(figures, &raster);
-            *markdown = self.process_page(page, half, markdown, crops)?;
+            self.write_page(page, half, markdown, crops)?;
+            crate::cancel_checkpoint()?;
         }
         Ok(())
     }
@@ -2342,6 +2394,7 @@ fn run_ocr_inner(
         && request.region.is_none()
         && image_dims.is_some_and(|(w, h)| crate::tall::is_tall(w, h));
     let mut document_outcome = DocumentOutcome::default();
+    let mut figure_error = None;
     let (recognition, figures): (Recognition, Vec<WrittenFigure>) = match (&figure_plan, source) {
         (plan, Some(source)) if request.multi_page => {
             let (document, figs, outcome) = recognize_document_multi_page(
@@ -2357,7 +2410,8 @@ fn run_ocr_inner(
                 run_files.as_ref(),
             )?;
             document_outcome = outcome;
-            (Recognition::Document(document), figs)
+            figure_error = figs.error;
+            (Recognition::Document(document), figs.written)
         }
         (plan, Some(source)) => {
             let (pages, figs, ends) = recognize_document_pages(
@@ -2372,7 +2426,8 @@ fn run_ocr_inner(
                 plan.as_ref(),
             )?;
             document_outcome.independent = ends;
-            (Recognition::Document(pages), figs)
+            figure_error = figs.error;
+            (Recognition::Document(pages), figs.written)
         }
         (plan, None) if strip_ocr => {
             let (doc, figures) =
@@ -2419,11 +2474,15 @@ fn run_ocr_inner(
     // zoo models).
     let decode_report = resident_report.or_else(|| engine.take_last_decode_report());
     let mut ends = document_outcome.independent;
-    let finish_reason = ends.finish_reason().or_else(|| {
-        decode_report
-            .as_ref()
-            .map(native_engine::DecodeReport::run_finish_reason)
-    });
+    let finish_reason = if matches!(figure_error, Some(FocrError::Cancelled)) {
+        Some(native_engine::FinishReason::Cancelled)
+    } else {
+        ends.finish_reason().or_else(|| {
+            decode_report
+                .as_ref()
+                .map(native_engine::DecodeReport::run_finish_reason)
+        })
+    };
     let model = resident_model.or_else(|| engine.loaded_model_identity());
     ran.clone_from(&model);
     let mut run_warnings = early_warnings;
@@ -2443,14 +2502,18 @@ fn run_ocr_inner(
     // decode report comes with the model that ran it, here or in the daemon,
     // so `model` is known whenever there is one. Its journal and checkpoint
     // stay (U2-D4).
-    let partial = model.as_ref().and_then(|model| {
-        ends.partial(model, &run_warnings).or_else(|| {
-            decode_report.as_ref().and_then(|report| {
-                native_engine::partial_output(report, &run_warnings, model)
+    let partial = if let Some(error) = figure_error {
+        Some(figure_extraction_error(error, &recognition, model.as_ref(), &run_warnings))
+    } else {
+        model.as_ref().and_then(|model| {
+            ends.partial(model, &run_warnings).or_else(|| {
+                decode_report.as_ref().and_then(|report| {
+                    native_engine::partial_output(report, &run_warnings, model)
+                })
             })
         })
-    })
-        .map(|stopped| with_resume_fields(stopped, run_files.as_ref(), resumed_from));
+    }
+    .map(|stopped| with_resume_fields(stopped, run_files.as_ref(), resumed_from));
     if !robot_mode {
         print_run_warnings(&run_warnings);
     }
@@ -3523,7 +3586,7 @@ fn recognize_document_multi_page(
     run: DocumentRun,
     figures: Option<&FigurePlan>,
     files: Option<&native_engine::checkpoint::RunFiles>,
-) -> FocrResult<(DocumentRecognition, Vec<WrittenFigure>, DocumentOutcome)> {
+) -> FocrResult<(DocumentRecognition, DocumentFigures, DocumentOutcome)> {
     let DocumentRun {
         robot_mode,
         show_progress,
@@ -3663,13 +3726,13 @@ fn recognize_document_multi_page(
     } = document;
     // Reopening a TIFF or refetching its figure pages also observes shutdown.
     // Publish completed text immediately when the document was cancelled.
-    let written = match figures {
+    let extracted = match figures {
         Some(plan) if document.finish_reason != native_engine::FinishReason::Cancelled => {
-            write_page_figures(request, &mut pages, plan)?
+            write_page_figures(request, &mut pages, plan)
         }
-        _ => Vec::new(),
+        _ => DocumentFigures::default(),
     };
-    if !written.is_empty() {
+    if !extracted.written.is_empty() {
         markdown = native_engine::postprocess::join_page_texts(pages.iter().map(|p| &p.text));
     }
     Ok((
@@ -3678,7 +3741,7 @@ fn recognize_document_multi_page(
             raw,
             pages: DocumentPageList::Read(pages),
         },
-        written,
+        extracted,
         DocumentOutcome {
             resumed_from,
             warnings: warnings
@@ -3702,28 +3765,32 @@ fn recognize_document_multi_page(
 /// markdown is rewritten to reference them. Opens the source only when a
 /// page has a figure.
 ///
-/// # Errors
-/// The source's open or a page's re-fetch error, or a write error.
+/// A source or write error stops extraction. The caller publishes the OCR
+/// text and any figures already written before surfacing the error.
 fn write_page_figures(
     request: &OcrRequest,
     pages: &mut [native_engine::PageResult],
     plan: &FigurePlan,
-) -> FocrResult<Vec<WrittenFigure>> {
+) -> DocumentFigures {
     if pages.iter().all(|p| p.figures.is_empty()) {
-        return Ok(Vec::new());
+        return DocumentFigures::default();
     }
-    let rasters = open_page_source(request)?;
     let mut writer = plan.writer();
-    for page in pages {
-        writer.write_refs(
-            &rasters,
-            page.source_page,
-            page.half,
-            &mut page.text,
-            &page.figures,
-        )?;
+    let result = open_page_source(request).and_then(|rasters| {
+        pages.iter_mut().try_for_each(|page| {
+            writer.write_refs(
+                &rasters,
+                page.source_page,
+                page.half,
+                &mut page.text,
+                &page.figures,
+            )
+        })
+    });
+    DocumentFigures {
+        written: writer.into_written(),
+        error: result.err(),
     }
-    Ok(writer.into_written())
 }
 
 /// Recognize every page of a PDF or a directory of page images, concatenating
@@ -3758,7 +3825,7 @@ fn recognize_document_pages(
     source: PageSource,
     run: DocumentRun,
     figures: Option<&FigurePlan>,
-) -> FocrResult<(DocumentRecognition, Vec<WrittenFigure>, IndependentPageEnds)> {
+) -> FocrResult<(DocumentRecognition, DocumentFigures, IndependentPageEnds)> {
     let opened = std::cell::Cell::new(Some(source));
     let noun = page_noun(request);
     let (source, read, ends) = recognize_with_autodownload(request, run.robot_mode, |model| {
@@ -3799,7 +3866,7 @@ fn recognize_document_pages(
 
     let figures =
         figures.filter(|_| ends.finish_reason() != Some(native_engine::FinishReason::Cancelled));
-    let (document, figures) = assemble_independent_pages(&source, read, figures)?;
+    let (document, figures) = assemble_independent_pages(&source, read, figures);
     Ok((document, figures, ends))
 }
 
@@ -3807,24 +3874,29 @@ fn assemble_independent_pages(
     source: &PageSource,
     read: crate::page_source::PagesRead<(native_engine::RecognizedDocument, (u32, u32))>,
     figures: Option<&FigurePlan>,
-) -> FocrResult<(DocumentRecognition, Vec<WrittenFigure>)> {
+) -> (DocumentRecognition, DocumentFigures) {
     // Keep only the decode and its source dimensions through the retryable
     // pass. Re-fetch and crop one figure-bearing page at a time afterwards.
     let mut writer = figures.map(FigurePlan::writer);
+    let mut error = None;
     let mut markdown = String::new();
     let mut raw = String::new();
     let mut pages = Vec::with_capacity(read.pages.len());
     for page in read.pages {
         let (mut doc, (w, h)) = page.value;
-        if let Some(writer) = &mut writer {
+        if error.is_none()
+            && let Some(writer) = &mut writer
+        {
             let refs = native_engine::postprocess::figure_refs(&doc.raw, w, h, "");
-            writer.write_refs(
-                source,
-                page.source_page,
-                page.half,
-                &mut doc.markdown,
-                &refs,
-            )?;
+            error = writer
+                .write_refs(
+                    source,
+                    page.source_page,
+                    page.half,
+                    &mut doc.markdown,
+                    &refs,
+                )
+                .err();
         }
         if !pages.is_empty() {
             markdown.push_str("\n\n");
@@ -3839,14 +3911,17 @@ fn assemble_independent_pages(
             layout: doc.layout,
         });
     }
-    Ok((
+    (
         DocumentRecognition {
             markdown,
             raw,
             pages: DocumentPageList::Layouts(pages),
         },
-        writer.map(FigureWriter::into_written).unwrap_or_default(),
-    ))
+        DocumentFigures {
+            written: writer.map(FigureWriter::into_written).unwrap_or_default(),
+            error,
+        },
+    )
 }
 
 /// How one `ocr-batch` image's decode ended, in the terms `focr ocr` reports
@@ -7053,7 +7128,9 @@ mod tests {
         assert!(read.skipped.is_empty());
         let mut ends = IndependentPageEnds::default();
         ends.interrupted(step, read.pages.len());
-        let (doc, figures) = assemble_independent_pages(&source, read, None).unwrap();
+        let (doc, output) = assemble_independent_pages(&source, read, None);
+        assert!(output.error.is_none());
+        let figures = output.written;
         assert_eq!(doc.markdown, "kept page");
         assert_eq!(doc.raw, "raw kept page");
         assert!(figures.is_empty());
@@ -7321,7 +7398,18 @@ mod tests {
             dir: dir.join("figs"),
             ref_prefix: "figs/".to_string(),
         };
-        let written = write_page_figures(&request, &mut pages, &plan).expect("figures");
+        let mut unavailable = pages.clone();
+        unavailable[1].source_page = usize::MAX;
+        let output = write_page_figures(&request, &mut unavailable, &plan);
+        assert!(output.error.is_some());
+        assert_eq!(output.written.len(), 1);
+        assert!(unavailable[0].text.contains(&output.written[0].path));
+        for (observed, original) in unavailable[1..].iter().zip(&pages[1..]) {
+            assert_eq!(observed.text, original.text);
+        }
+        let output = write_page_figures(&request, &mut pages, &plan);
+        assert!(output.error.is_none());
+        let written = output.written;
         let names: Vec<&str> = written.iter().map(|w| w.path.as_str()).collect();
         assert_eq!(
             names,
@@ -7380,7 +7468,9 @@ mod tests {
             dir: dir.clone(),
             ref_prefix: "figs/".to_string(),
         };
-        let (doc, figures) = assemble_independent_pages(&source, read, Some(&plan)).expect("write");
+        let (doc, output) = assemble_independent_pages(&source, read, Some(&plan));
+        assert!(output.error.is_none());
+        let figures = output.written;
         assert_eq!(figures.len(), 2);
         let DocumentPageList::Layouts(pages) = doc.pages else {
             panic!("expected independent page layouts");
