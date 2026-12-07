@@ -708,24 +708,31 @@ impl PageSource {
         observer: &mut dyn FnMut(PageEvent<'_>),
         mut on_result: impl FnMut(PageStep, &T),
     ) -> FocrResult<PagesRead<T>> {
-        self.read_pages_while(read, observer, |step, value| {
+        let (read, interrupted) = self.read_pages_while(read, observer, |step, value| {
             on_result(step, value);
             PageDecision::COMPLETE
-        })
+        })?;
+        match interrupted {
+            Some(_) => Err(FocrError::Cancelled),
+            None => Ok(read),
+        }
     }
 
     /// A reader whose decode returned a final partial page can stop here
-    /// and still publish that page and its predecessors.
+    /// and still publish that page and its predecessors. If a later raster or
+    /// forward returns `Cancelled` before producing a value, return the prefix
+    /// and the interrupted page. Cancellation without any output remains an error.
     pub(crate) fn read_pages_while<T>(
         &mut self,
         mut read: impl FnMut(DynamicImage) -> FocrResult<T>,
         observer: &mut dyn FnMut(PageEvent<'_>),
         mut decide: impl FnMut(PageStep, &T) -> PageDecision,
-    ) -> FocrResult<PagesRead<T>> {
+    ) -> FocrResult<(PagesRead<T>, Option<PageStep>)> {
         let mut pages = Vec::new();
         let mut skipped = Vec::new();
         let mut first_error = None;
         let mut any_read = false;
+        let mut interrupted = None;
         loop {
             let started = Instant::now();
             let Some(item) = self.next() else { break };
@@ -753,6 +760,10 @@ impl PageSource {
                         break;
                     }
                 }
+                Err(FocrError::Cancelled) if !pages.is_empty() => {
+                    interrupted = Some(step);
+                    break;
+                }
                 Err(error) if is_fatal_to_document(&error) => return Err(error),
                 Err(error) => {
                     observer(PageEvent::Skipped(step, &error));
@@ -769,11 +780,14 @@ impl PageSource {
                 FocrError::InputDecode("the page source has no pages left to read".to_owned())
             }));
         }
-        Ok(PagesRead {
-            pages,
-            skipped,
-            source_pages: self.source_len(),
-        })
+        Ok((
+            PagesRead {
+                pages,
+                skipped,
+                source_pages: self.source_len(),
+            },
+            interrupted,
+        ))
     }
 
     /// Record `source_page` (or its half) in the map and hand it out.

@@ -2430,11 +2430,13 @@ fn run_ocr_inner(
     // decode report comes with the model that ran it, here or in the daemon,
     // so `model` is known whenever there is one. Its journal and checkpoint
     // stay (U2-D4).
-    let partial = decode_report
-        .as_ref()
-        .zip(model.as_ref())
-        .and_then(|(report, model)| native_engine::partial_output(report, &run_warnings, model))
-        .or_else(|| ends.partial(model.as_ref()?, &run_warnings))
+    let partial = model.as_ref().and_then(|model| {
+        ends.partial(model, &run_warnings).or_else(|| {
+            decode_report.as_ref().and_then(|report| {
+                native_engine::partial_output(report, &run_warnings, model)
+            })
+        })
+    })
         .map(|stopped| with_resume_fields(stopped, run_files.as_ref(), resumed_from));
     if !robot_mode {
         print_run_warnings(&run_warnings);
@@ -3245,6 +3247,12 @@ impl IndependentPageEnds {
         }
     }
 
+    /// No decode report exists when rasterization or preparation is cancelled.
+    fn interrupted(&mut self, step: PageStep, completed: usize) {
+        self.bodies = Some(completed);
+        self.stopped = Some((native_engine::FinishReason::Cancelled, step));
+    }
+
     fn source_name(step: PageStep) -> String {
         match step.half {
             Some(half) => format!("source page {} ({})", step.source_page, half.as_str()),
@@ -3557,9 +3565,13 @@ fn recognize_document_multi_page(
         warnings,
         ..
     } = document;
+    // Reopening a TIFF or refetching its figure pages also observes shutdown.
+    // Publish completed text immediately when the document was cancelled.
     let written = match figures {
-        Some(plan) => write_page_figures(request, &mut pages, plan)?,
-        None => Vec::new(),
+        Some(plan) if document.finish_reason != native_engine::FinishReason::Cancelled => {
+            write_page_figures(request, &mut pages, plan)?
+        }
+        _ => Vec::new(),
     };
     if !written.is_empty() {
         markdown = native_engine::postprocess::join_page_texts(pages.iter().map(|p| &p.text));
@@ -3658,7 +3670,7 @@ fn recognize_document_pages(
         let page_count = source.source_len();
         let bar = progress::Progress::new("ocr", source.len(), run.show_progress);
         let mut ends = IndependentPageEnds::default();
-        let read = source.read_pages_while(
+        let (read, interrupted) = source.read_pages_while(
             |image| {
                 let size = (image.width(), image.height());
                 let doc = match model {
@@ -3682,10 +3694,15 @@ fn recognize_document_pages(
                 decision
             },
         )?;
+        if let Some(step) = interrupted {
+            ends.interrupted(step, read.pages.len());
+        }
         bar.finish();
         Ok((source, read, ends))
     })?;
 
+    let figures =
+        figures.filter(|_| ends.finish_reason() != Some(native_engine::FinishReason::Cancelled));
     let (document, figures) = assemble_independent_pages(&source, read, figures)?;
     Ok((document, figures, ends))
 }
@@ -6827,6 +6844,46 @@ mod tests {
     }
 
     #[test]
+    fn independent_page_cancellation_publishes_text_from_before_the_interrupted_raster() {
+        let mut source = crate::page_source::tests::cancelled_raster_source();
+        let (read, interrupted) = source
+            .read_pages_while(
+                |image| {
+                    let doc = native_engine::RecognizedDocument {
+                        markdown: "kept page".into(),
+                        raw: "raw kept page".into(),
+                        layout: Vec::new(),
+                    };
+                    Ok((doc, (image.width(), image.height())))
+                },
+                &mut |_| {},
+                |_, _| PageDecision::COMPLETE,
+            )
+            .unwrap();
+        let step = interrupted.expect("page 2 cancelled during rasterization");
+        assert_eq!(step.source_page, 2);
+        assert!(read.skipped.is_empty());
+        let mut ends = IndependentPageEnds::default();
+        ends.interrupted(step, read.pages.len());
+        let (doc, figures) = assemble_independent_pages(&source, read, None).unwrap();
+        assert_eq!(doc.markdown, "kept page");
+        assert_eq!(doc.raw, "raw kept page");
+        assert!(figures.is_empty());
+        let model = native_engine::ModelIdentity {
+            model_id: "unlimited-ocr",
+            source_sha256: None,
+        };
+        let error = ends.partial(&model, &[]).unwrap();
+        assert_eq!(error.exit_code(), 6);
+        let FocrError::Partial(p) = error else {
+            panic!("expected partial output")
+        };
+        assert!(p.cancelled());
+        assert_eq!(p.pages_out, 1);
+        assert!(p.message.contains("source page 2"));
+    }
+
+    #[test]
     fn each_decoded_spread_half_names_its_source() {
         for (index, half) in [Half::Left, Half::Right].into_iter().enumerate() {
             let step = PageStep {
@@ -6868,7 +6925,7 @@ mod tests {
             source_sha256: None,
         };
         let mut ends = IndependentPageEnds::default();
-        let read = PageSource::rasters(
+        let (read, interrupted) = PageSource::rasters(
             (0..6)
                 .map(|_| image::DynamicImage::new_luma8(2, 2))
                 .collect(),
@@ -6903,6 +6960,7 @@ mod tests {
             },
         )
         .expect("retain the text before cancellation");
+        assert!(interrupted.is_none(), "the decoder supplied a report");
         assert_eq!(read.pages.len(), 3);
         let err = ends.partial(&model, &ends.warnings).expect("cancelled");
         assert_eq!(err.exit_code(), 6);
