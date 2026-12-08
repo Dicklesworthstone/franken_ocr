@@ -553,6 +553,12 @@ even when a document omits its fonts. It honors PDF encoding differences and exp
 Image-free pages can also render embedded glyph outlines, including LilyPond scores. The renderer honors PDF glyph advances and CID-to-glyph maps in
 embedded TrueType fonts, including compressed font programs. It handles
 grayscale, RGB, and device CMYK fills and strokes, including white overpainting.
+Named graphics states (`gs` / `ExtGState`) can set line widths, caps, joins,
+miter limits and dash patterns, and may explicitly declare ordinary opaque
+painting (`CA`/`ca` of 1, `BM` of `Normal`, `SMask` of `None`). Their settings
+accumulate and follow graphics-state save/restore, including inside text objects
+and nested Forms. Translucent graphics states and other unsupported blend or
+overprint settings still produce a diagnostic rather than an inaccurate raster.
 Vector clipping paths use nonzero or even-odd winding (`W`/`W*`), intersect with
 the active clip, and survive graphics-state save/restore. Clipping applies to
 fills, strokes, and embedded glyphs on the same antialiased sample grid; saved

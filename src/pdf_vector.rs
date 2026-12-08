@@ -318,6 +318,7 @@ struct GraphicsState {
     dash_phase: f64,
     line_cap: LineCap,
     line_join: LineJoin,
+    miter_limit: f64,
 }
 
 impl Default for GraphicsState {
@@ -333,6 +334,7 @@ impl Default for GraphicsState {
             dash_phase: 0.0,
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
+            miter_limit: 10.0,
         }
     }
 }
@@ -349,6 +351,16 @@ enum LineJoin {
     Miter,
     Round,
     Bevel,
+}
+
+#[derive(Clone, Copy)]
+struct StrokeParameters<'a> {
+    width: f64,
+    dash: &'a [f64],
+    dash_phase: f64,
+    line_cap: LineCap,
+    line_join: LineJoin,
+    miter_limit: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -652,15 +664,15 @@ impl SupersampledRaster {
         Ok(mask)
     }
 
-    fn stroke(
-        &mut self,
-        path: &PaintPath,
-        width: f64,
-        dash: &[f64],
-        dash_phase: f64,
-        line_cap: LineCap,
-        line_join: LineJoin,
-    ) -> Result<(), String> {
+    fn stroke(&mut self, path: &PaintPath, parameters: StrokeParameters<'_>) -> Result<(), String> {
+        let StrokeParameters {
+            width,
+            dash,
+            dash_phase,
+            line_cap,
+            line_join,
+            miter_limit,
+        } = parameters;
         if !width.is_finite() || width < 0.0 {
             return Err(format!("invalid vector stroke width {width}"));
         }
@@ -710,7 +722,14 @@ impl SupersampledRaster {
             }
             if pattern.is_none() {
                 for points in contour.points.windows(3) {
-                    self.draw_join(points[0], points[1], points[2], width, line_join)?;
+                    self.draw_join(
+                        points[0],
+                        points[1],
+                        points[2],
+                        width,
+                        line_join,
+                        miter_limit,
+                    )?;
                 }
                 if contour.closed && contour.points.len() >= 3 {
                     let last = contour.points.len() - 1;
@@ -720,6 +739,7 @@ impl SupersampledRaster {
                         contour.points[0],
                         width,
                         line_join,
+                        miter_limit,
                     )?;
                     self.draw_join(
                         contour.points[last],
@@ -727,6 +747,7 @@ impl SupersampledRaster {
                         contour.points[1],
                         width,
                         line_join,
+                        miter_limit,
                     )?;
                 }
             }
@@ -849,6 +870,7 @@ impl SupersampledRaster {
         next: Point,
         width: f64,
         join: LineJoin,
+        miter_limit: f64,
     ) -> Result<(), String> {
         let previous_dx = vertex.x - previous.x;
         let previous_dy = vertex.y - previous.y;
@@ -896,7 +918,8 @@ impl SupersampledRaster {
                 x: previous_outer.x + previous_direction.x * t,
                 y: previous_outer.y + previous_direction.y * t,
             };
-            if (intersection.x - vertex.x).hypot(intersection.y - vertex.y) <= radius * 10.0 {
+            if (intersection.x - vertex.x).hypot(intersection.y - vertex.y) <= radius * miter_limit
+            {
                 contour.push(intersection);
             }
         }
@@ -1412,6 +1435,10 @@ pub(super) fn render_page(
                     graphics.line_join = line_join_operand(&operation.operands)?;
                     Ok(())
                 }
+                "M" => {
+                    graphics.miter_limit = miter_limit_operand(&operation.operands)?;
+                    Ok(())
+                }
                 "d" => {
                     let (dash, phase) = dash_operands(&operation.operands)?;
                     graphics.dash = dash;
@@ -1653,12 +1680,16 @@ pub(super) fn render_page(
                         .ok_or("invalid image binding")?;
                     image_budget.paint(&mut raster, graphics.ctm, graphics.fill, doc, *source)
                 }
-                "gs" => match operation.operands.as_slice() {
-                    [Object::Name(name)] if expanded.states.contains_key(name) => {
-                        validate_ext_gstate(expanded.states[name], name)
-                    }
-                    operands => apply_lilypond_ext_gstate(doc, page_id, operands),
-                },
+                "gs" => {
+                    let [Object::Name(name)] = operation.operands.as_slice() else {
+                        return Err("gs expects one graphics-state resource name".to_owned());
+                    };
+                    let state = match expanded.states.get(name) {
+                        Some(state) => *state,
+                        None => page_ext_gstate(doc, page_id, name)?,
+                    };
+                    apply_opaque_ext_gstate(doc, state, name, &mut graphics)
+                }
                 "g" | "rg" | "k" => {
                     graphics.fill = device_color(&operation.operator, &operation.operands)?;
                     Ok(())
@@ -1712,7 +1743,14 @@ fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String
     }
     let color = matches!(operator, "g" | "G" | "rg" | "RG" | "k" | "K");
     let text_parameter = matches!(operator, "Tf" | "TL" | "Tc" | "Tw" | "Tz" | "Ts" | "Tr");
-    if in_text && operator != "ET" && !text_body_operator && !text_parameter && !color {
+    let graphics_parameter = matches!(operator, "w" | "J" | "j" | "M" | "d" | "gs");
+    if in_text
+        && operator != "ET"
+        && !text_body_operator
+        && !text_parameter
+        && !graphics_parameter
+        && !color
+    {
         return Err(format!(
             "operator {operator} is not admitted inside a vector text object"
         ));
@@ -1741,11 +1779,14 @@ fn stroke_current_path(
     let (width, dash, dash_phase) = page_space_stroke_parameters(graphics)?;
     raster.stroke(
         path,
-        width,
-        &dash,
-        dash_phase,
-        graphics.line_cap,
-        graphics.line_join,
+        StrokeParameters {
+            width,
+            dash: &dash,
+            dash_phase,
+            line_cap: graphics.line_cap,
+            line_join: graphics.line_join,
+            miter_limit: graphics.miter_limit,
+        },
     )
 }
 
@@ -2889,6 +2930,14 @@ fn line_join_operand(operands: &[Object]) -> Result<LineJoin, String> {
     }
 }
 
+fn miter_limit_operand(operands: &[Object]) -> Result<f64, String> {
+    let limit = one_number(operands, "M")?;
+    if limit < 1.0 {
+        return Err(format!("M miter limit {limit} must be at least 1"));
+    }
+    Ok(limit)
+}
+
 fn append_rectangle(path: &mut PaintPath, ctm: Matrix, operands: &[Object]) -> Result<(), String> {
     let [x, y, width, height] = operands else {
         return Err("re expects four numeric operands".to_owned());
@@ -2920,17 +2969,116 @@ pub(super) fn apply_lilypond_ext_gstate(
     let [Object::Name(name)] = operands else {
         return Err("gs expects one graphics-state resource name".to_owned());
     };
+    validate_ext_gstate(page_ext_gstate(doc, page_id, name)?, name)
+}
+
+fn page_ext_gstate<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+    name: &[u8],
+) -> Result<&'a Dictionary, String> {
     let state = page_resources(doc, page_id)?
         .map(|resources| find_ext_gstate(doc, resources, name))
         .transpose()?
         .flatten();
-    let state = state.ok_or_else(|| {
+    state.ok_or_else(|| {
         format!(
             "page has no ExtGState resource /{}",
             String::from_utf8_lossy(name)
         )
-    })?;
-    validate_ext_gstate(state, name)
+    })
+}
+
+/// ISO 32000-1, 8.4.5 (Table 58): entries are optional and cumulative.
+/// A producer can set line geometry through `gs` instead of `w/J/j/M/d`.
+/// Explicit opaque transparency defaults are equivalent to the initial
+/// graphics state; other transparency and device-dependent operations still
+/// refuse, rather than silently changing the page's appearance.
+fn apply_opaque_ext_gstate(
+    doc: &Document,
+    state: &Dictionary,
+    name: &[u8],
+    graphics: &mut GraphicsState,
+) -> Result<(), String> {
+    for (key, value) in state.iter() {
+        let result = (|| -> Result<(), String> {
+            let value = doc
+                .dereference(value)
+                .map_err(|error| format!("invalid value: {error}"))?
+                .1;
+            let operands = std::slice::from_ref(value);
+            match key.as_slice() {
+                b"Type" if value.as_name().is_ok_and(|name| name == b"ExtGState") => Ok(()),
+                b"LW" => {
+                    let width = one_number(operands, "LW")?;
+                    if width < 0.0 {
+                        return Err("line width must be nonnegative".to_owned());
+                    }
+                    graphics.line_width = width;
+                    Ok(())
+                }
+                b"LC" => {
+                    graphics.line_cap = line_cap_operand(operands)?;
+                    Ok(())
+                }
+                b"LJ" => {
+                    graphics.line_join = line_join_operand(operands)?;
+                    Ok(())
+                }
+                b"ML" => {
+                    graphics.miter_limit = miter_limit_operand(operands)?;
+                    Ok(())
+                }
+                b"D" => {
+                    let (dash, phase) = ext_gstate_dash(doc, value)?;
+                    graphics.dash = dash;
+                    graphics.dash_phase = phase;
+                    Ok(())
+                }
+                b"CA" | b"ca" if one_number(operands, "alpha constant")? == 1.0 => Ok(()),
+                b"BM" if value.as_name().is_ok_and(|name| name == b"Normal") => Ok(()),
+                b"SMask" if value.as_name().is_ok_and(|name| name == b"None") => Ok(()),
+                b"SA" | b"AIS" | b"OP" | b"op" if value.as_bool().is_ok_and(|v| !v) => Ok(()),
+                b"TK" if value.as_bool().is_ok_and(|v| v) => Ok(()),
+                b"OPM" if value.as_i64().is_ok_and(|v| v == 0) => Ok(()),
+                _ => Err("unsupported value for the opaque vector renderer".to_owned()),
+            }
+        })();
+        result.map_err(|error| {
+            format!(
+                "ExtGState /{} key /{}: {error}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(key)
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn ext_gstate_dash(doc: &Document, value: &Object) -> Result<(Vec<f64>, f64), String> {
+    fn resolved<'a>(doc: &'a Document, object: &'a Object) -> Result<&'a Object, String> {
+        doc.dereference(object)
+            .map(|(_, object)| object)
+            .map_err(|error| format!("invalid dash value: {error}"))
+    }
+    let [pattern, phase] = value
+        .as_array()
+        .map_err(|error| format!("D expects [dashArray dashPhase]: {error}"))?
+        .as_slice()
+    else {
+        return Err("D expects [dashArray dashPhase]".to_owned());
+    };
+    let pattern = resolved(doc, pattern)?
+        .as_array()
+        .map_err(|error| format!("D expects a dash array: {error}"))?;
+    if pattern.len() > 64 {
+        return Err("dash array exceeds 64 entries".to_owned());
+    }
+    let pattern = pattern
+        .iter()
+        .map(|entry| resolved(doc, entry).cloned())
+        .collect::<Result<Vec<_>, _>>()?;
+    dash_operands(&[Object::Array(pattern), resolved(doc, phase)?.clone()])
 }
 
 fn validate_ext_gstate(state: &Dictionary, name: &[u8]) -> Result<(), String> {
@@ -3188,7 +3336,7 @@ mod tests {
             "SA" => false,
         };
         if extra_ext_gstate_key {
-            ext_gstate.set("ca", 1);
+            ext_gstate.set("ca", Object::Real(0.5));
         }
         let ext_gstate_id = doc.add_object(ext_gstate);
         let resources_id = doc.add_object(dictionary! {
@@ -3979,6 +4127,198 @@ mod tests {
         let error = pages.render(0).expect_err("fill alpha must not be ignored");
         let message = error.to_string();
         assert!(message.contains("operation 1 (gs)"), "{message}");
-        assert!(message.contains("unsupported key /ca"), "{message}");
+        assert!(
+            message.contains("key /ca") && message.contains("unsupported"),
+            "{message}"
+        );
+    }
+
+    fn pdf_with_states(mut doc: Document, states: Dictionary, content: &[u8]) -> Vec<u8> {
+        let page = doc.get_pages()[&1];
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("ExtGState", states);
+        let content = doc.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set("Resources", resources);
+        page.set("Contents", content);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn opaque_ext_gstate_defaults_and_empty_dictionaries_preserve_paint() {
+        let base = type1c_pdf(false);
+        let doc = Document::load_mem(&base).unwrap();
+        // /Type and /SA are optional. Explicit opaque defaults must not make
+        // a page unreadable merely because its producer writes them out.
+        let states = dictionary! {
+            "Opaque" => dictionary! {
+                "CA" => 1, "ca" => Object::Real(1.0), "BM" => "Normal", "SMask" => "None",
+                "SA" => false, "AIS" => false, "OP" => false, "op" => false, "OPM" => 0,
+                "TK" => true,
+            },
+            "Empty" => Dictionary::new(),
+            "Typed" => dictionary! { "Type" => "ExtGState" },
+        };
+        let paint = b"2 w 10 10 30 10 re S BT /F1 20 Tf 20 60 Td <00> Tj ET";
+        let content = [b"/Opaque gs /Empty gs /Typed gs ".as_slice(), paint].concat();
+        let actual = PdfPages::from_bytes(&pdf_with_states(doc, states, &content)).unwrap();
+        let reference = PdfPages::from_bytes(&pdf_with_states(
+            Document::load_mem(&base).unwrap(),
+            Dictionary::new(),
+            paint,
+        ))
+        .unwrap();
+        assert_eq!(actual.render(0).unwrap(), reference.render(0).unwrap());
+        assert_eq!(
+            actual.render_for_ocr(0).unwrap(),
+            reference.render_for_ocr(0).unwrap()
+        );
+    }
+
+    #[test]
+    fn ext_gstate_line_parameters_are_cumulative_scoped_and_dereferenced() {
+        let base = type1c_pdf(false);
+        let mut doc = Document::load_mem(&base).unwrap();
+        let width = doc.add_object(Object::Integer(4));
+        let dash_length = doc.add_object(Object::Integer(5));
+        let dash = doc.add_object(Object::Array(vec![dash_length.into(), 3.into()]));
+        let phase = doc.add_object(Object::Integer(1));
+        let state = doc.add_object(dictionary! {
+            "LW" => width, "LC" => 2, "LJ" => 0, "ML" => 2,
+            "D" => vec![dash.into(), phase.into()],
+        });
+        let states = dictionary! {
+            "Wide" => state,
+            "Thin" => dictionary! { "LW" => 2 },
+        };
+        let content = b"/Wide gs 10 20 m 80 20 l S
+            q /Thin gs 10 40 m 80 40 l S Q
+            10 60 m 80 60 l S
+            BT /F1 12 Tf 10 75 Td /Thin gs 1 Tr <00> Tj ET
+            30 90 m 80 90 l S";
+        let explicit = b"4 w 2 J 0 j 2 M [5 3] 1 d 10 20 m 80 20 l S
+            q 2 w 10 40 m 80 40 l S Q
+            10 60 m 80 60 l S
+            BT /F1 12 Tf 10 75 Td 2 w 1 Tr <00> Tj ET
+            30 90 m 80 90 l S";
+        let pages = PdfPages::from_bytes(&pdf_with_states(doc, states, content)).unwrap();
+        let reference = render_with_text_content(&base, explicit);
+        assert!(reference.as_raw().contains(&0));
+        assert_eq!(pages.render(0).unwrap().into_luma8(), reference);
+    }
+
+    #[test]
+    fn miter_limit_changes_join_geometry_and_restores_with_q() {
+        let base = type1c_pdf(false);
+        let path = b"8 w 20 20 m 20 50 l 50 50 l S";
+        let render = |prefix: &[u8]| render_with_text_content(&base, &[prefix, path].concat());
+        let default = render(b"");
+        let bevel = render(b"2 j ");
+        let limited = render(b"1 M ");
+        assert_eq!(limited, bevel, "a right-angle miter exceeds the unit limit");
+        assert_ne!(
+            limited, default,
+            "the limit must change the raster, not just state"
+        );
+        assert!(default.get_pixel(17, 47)[0] < limited.get_pixel(17, 47)[0]);
+        assert_eq!(render(b"q 1 M Q "), default);
+        let states = dictionary! { "Limit" => dictionary! { "ML" => 1 } };
+        let content = [b"/Limit gs ".as_slice(), path].concat();
+        let pages = PdfPages::from_bytes(&pdf_with_states(
+            Document::load_mem(&base).unwrap(),
+            states,
+            &content,
+        ))
+        .unwrap();
+        assert_eq!(pages.render(0).unwrap().into_luma8(), limited);
+    }
+
+    #[test]
+    fn form_ext_gstate_uses_local_resources_and_restores_caller_geometry() {
+        let base = type1c_pdf(false);
+        let mut doc = Document::load_mem(&base).unwrap();
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "ExtGState" => dictionary! { "Line" => dictionary! { "LW" => 6 } },
+                },
+            },
+            b"/Line gs 10 20 m 80 20 l S".to_vec(),
+        ));
+        let page = doc.get_pages()[&1];
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("XObject", dictionary! { "Box" => form });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let states = dictionary! { "Line" => dictionary! { "LW" => 2 } };
+        let bytes = pdf_with_states(doc, states, b"/Line gs /Box Do 10 60 m 80 60 l S");
+        let pages = PdfPages::from_bytes(&bytes).unwrap();
+        let reference =
+            render_with_text_content(&base, b"6 w 10 20 m 80 20 l S 2 w 10 60 m 80 60 l S");
+        assert_eq!(pages.render(0).unwrap().into_luma8(), reference);
+    }
+
+    #[test]
+    fn ext_gstate_rejects_malformed_and_unimplemented_paint_parameters() {
+        let base = type1c_pdf(false);
+        for (key, value) in [
+            ("Type", Object::Name(b"Other".to_vec())),
+            ("LW", Object::Integer(-1)),
+            ("LC", Object::Integer(3)),
+            ("LJ", Object::Integer(-1)),
+            ("ML", Object::Real(0.5)),
+            (
+                "D",
+                Object::Array(vec![Object::Array(vec![0.into()]), 0.into()]),
+            ),
+            (
+                "D",
+                Object::Array(vec![Object::Array(vec![1.into(); 65]), 0.into()]),
+            ),
+            ("CA", Object::Real(0.5)),
+            ("ca", Object::Real(0.0)),
+            ("BM", Object::Name(b"Multiply".to_vec())),
+            ("SMask", Object::Dictionary(Dictionary::new())),
+            ("SA", Object::Boolean(true)),
+            ("AIS", Object::Boolean(true)),
+            ("OP", Object::Boolean(true)),
+            ("op", Object::Boolean(true)),
+            ("TK", Object::Boolean(false)),
+            ("Unknown", Object::Integer(0)),
+        ] {
+            let mut state = Dictionary::new();
+            state.set(key, value);
+            let bytes = pdf_with_states(
+                Document::load_mem(&base).unwrap(),
+                dictionary! { "Bad" => state },
+                b"/Bad gs 10 10 20 20 re f",
+            );
+            let error = PdfPages::from_bytes(&bytes)
+                .unwrap()
+                .render(0)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("operation 0 (gs)") && error.contains(&format!("/{key}")),
+                "{error}"
+            );
+        }
+        for value in [Object::Real(f32::INFINITY), Object::Real(f32::NAN)] {
+            let state = dictionary! { "LW" => value };
+            assert!(
+                apply_opaque_ext_gstate(
+                    &Document::new(),
+                    &state,
+                    b"NonFinite",
+                    &mut GraphicsState::default(),
+                )
+                .is_err()
+            );
+        }
     }
 }

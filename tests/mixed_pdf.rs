@@ -19,7 +19,10 @@ fn mixed_pages_prefer_embedded_text_and_recognize_only_the_scan() {
         })
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(pages, ["Embedded text", "Recognized scan", "", "Embedded text"]);
+    assert_eq!(
+        pages,
+        ["Embedded text", "Recognized scan", "", "Embedded text"]
+    );
     assert_eq!(calls, 1);
 }
 
@@ -32,13 +35,15 @@ fn recognition_errors_keep_their_category_and_invalid_indices_do_not_invoke_ocr(
     assert!(matches!(invalid, Err(FocrError::InputDecode(_))));
 }
 
-
 #[test]
 fn unreadable_text_recovers_only_if_the_page_has_a_painted_scan() {
     // Break the shared font resource without changing any xref offsets.
     let mut bytes = MIXED.to_vec();
     let font = b"/F1 7 0 R";
-    let at = bytes.windows(font.len()).position(|window| window == font).unwrap();
+    let at = bytes
+        .windows(font.len())
+        .position(|window| window == font)
+        .unwrap();
     bytes[at + 2] = b'9';
     let doc = PdfPages::from_bytes(&bytes).unwrap();
     let err = doc.extract_text(0).unwrap_err().to_string();
@@ -53,14 +58,21 @@ fn unreadable_text_recovers_only_if_the_page_has_a_painted_scan() {
     assert_eq!(recovered.unwrap(), "Recovered from scan");
 }
 
-
 #[test]
 fn a_uniform_scan_skips_the_model_but_one_faint_pixel_reaches_it() {
-    let sample = MIXED.windows(4).position(|window| window == b"AzzA").unwrap();
+    let sample = MIXED
+        .windows(4)
+        .position(|window| window == b"AzzA")
+        .unwrap();
     let mut bytes = MIXED.to_vec();
     bytes[sample..sample + 4].fill(250);
     let blank = PdfPages::from_bytes(&bytes).unwrap();
-    assert_eq!(blank.extract_text_or_ocr(1, |_| panic!("uniform page")).unwrap(), "");
+    assert_eq!(
+        blank
+            .extract_text_or_ocr(1, |_| panic!("uniform page"))
+            .unwrap(),
+        ""
+    );
 
     bytes[sample + 3] -= 1;
     let faint = PdfPages::from_bytes(&bytes).unwrap();
@@ -73,7 +85,7 @@ fn a_uniform_scan_skips_the_model_but_one_faint_pixel_reaches_it() {
 
 #[test]
 fn outlined_letters_and_mixed_paint_reach_ocr_as_the_complete_page() {
-    use lopdf::{dictionary, Document, Object, Stream};
+    use lopdf::{Document, Object, Stream, dictionary};
     // An outlined H has no text operators. Its stems must survive both on
     // their own and beside a scan in the composite raster.
     for with_image in [false, true] {
@@ -84,22 +96,106 @@ fn outlined_letters_and_mixed_paint_reach_ocr_as_the_complete_page() {
             ops.extend_from_slice(b"q 40 0 0 40 45 40 cm /Scan Do Q\n");
         }
         let content = doc.add_object(Stream::new(dictionary! {}, ops));
-        doc.get_dictionary_mut(id).unwrap().set("Contents", Object::Reference(content));
+        doc.get_dictionary_mut(id)
+            .unwrap()
+            .set("Contents", Object::Reference(content));
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         let pdf = PdfPages::from_bytes(&bytes).unwrap();
         assert!(pdf.extract_text(0).unwrap().trim().is_empty());
         let expected = pdf.render_for_ocr(0).unwrap().into_rgb8();
-        let text = pdf.extract_text_or_ocr(0, |raster| {
-            let raster = raster.into_rgb8();
-            assert_eq!(raster.dimensions(), (417, 417));
-            assert_eq!(raster, expected);
-            assert!(raster[(46, 350)][0] < 32, "letter stem was lost");
+        let text = pdf
+            .extract_text_or_ocr(0, |raster| {
+                let raster = raster.into_rgb8();
+                assert_eq!(raster.dimensions(), (417, 417));
+                assert_eq!(raster, expected);
+                assert!(raster[(46, 350)][0] < 32, "letter stem was lost");
+                if with_image {
+                    assert!(raster[(230, 120)][0] < 220, "scan was lost");
+                }
+                Ok("H".into())
+            })
+            .unwrap();
+        assert_eq!(text, "H");
+    }
+}
+
+#[test]
+fn opaque_graphics_states_keep_outlined_text_and_scans_in_the_ocr_raster() {
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    for with_image in [false, true] {
+        let make_pdf = |named_state| {
+            let mut doc = Document::load_mem(MIXED).unwrap();
+            let page = doc.get_pages()[&1];
+            let parent = doc
+                .get_dictionary(page)
+                .unwrap()
+                .get(b"Parent")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            // /Type is optional. These settings are common in generated PDFs,
+            // including documents that never use transparency.
+            let state = doc.add_object(dictionary! {
+                "CA" => 1,
+                "ca" => 1,
+                "BM" => "Normal",
+                "SMask" => "None",
+                "LW" => 4,
+                "LC" => 1,
+                "LJ" => 2,
+                "ML" => 2,
+                "D" => vec![Object::Array(Vec::new()), Object::Integer(0)],
+            });
+            doc.get_dictionary_mut(parent)
+                .unwrap()
+                .get_mut(b"Resources")
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("ExtGState", dictionary! { "Opaque" => state });
+            let setup = if named_state {
+                "/Opaque gs"
+            } else {
+                "4 w 1 J 2 j 2 M [] 0 d"
+            };
+            let mut ops = format!(
+                "q {setup} 0 g 0 G \
+                 10 10 2 12 re 18 10 2 12 re 12 15 6 2 re f \
+                 30 10 m 37 25 l 40 10 l S Q\n"
+            )
+            .into_bytes();
             if with_image {
-                assert!(raster[(230, 120)][0] < 220, "scan was lost");
+                ops.extend_from_slice(b"q 40 0 0 40 45 40 cm /Scan Do Q\n");
             }
-            Ok("H".into())
-        }).unwrap();
+            let content = doc.add_object(Stream::new(dictionary! {}, ops));
+            doc.get_dictionary_mut(page)
+                .unwrap()
+                .set("Contents", Object::Reference(content));
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            PdfPages::from_bytes(&bytes).unwrap()
+        };
+
+        let explicit = make_pdf(false);
+        let named = make_pdf(true);
+        assert_eq!(named.extract_text(0).unwrap(), "");
+        assert_eq!(named.render(0).unwrap(), explicit.render(0).unwrap());
+        let expected = explicit.render_for_ocr(0).unwrap().into_rgb8();
+        assert_eq!(named.render_for_ocr(0).unwrap().into_rgb8(), expected);
+        let text = named
+            .extract_text_or_ocr(0, |raster| {
+                let raster = raster.into_rgb8();
+                assert_eq!(raster.dimensions(), (417, 417));
+                assert_eq!(raster, expected, "OCR must receive the complete page");
+                assert!(raster[(46, 350)][0] < 32, "outlined letter stem was lost");
+                if with_image {
+                    assert!(raster[(230, 120)][0] < 220, "scan was lost");
+                }
+                Ok("H".into())
+            })
+            .unwrap();
         assert_eq!(text, "H");
     }
 }
@@ -109,8 +205,14 @@ mod cli {
     use std::fs::File;
     use std::process::Command;
 
-    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mixed_text_and_scan.pdf");
-    const ABSENT_MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/absent-hybrid-model.focrq");
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mixed_text_and_scan.pdf"
+    );
+    const ABSENT_MODEL: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/absent-hybrid-model.focrq"
+    );
 
     #[test]
     fn glyphs_jsonl_emits_the_same_versioned_record_as_the_library() {
@@ -156,11 +258,23 @@ mod cli {
     #[test]
     fn selected_digital_and_blank_pages_from_stdin_need_no_weights() {
         let output = Command::new(env!("CARGO_BIN_EXE_focr"))
-            .args(["pdf-text", "-", "--pages", "1,3-4", "--ocr-fallback", "--model", ABSENT_MODEL])
+            .args([
+                "pdf-text",
+                "-",
+                "--pages",
+                "1,3-4",
+                "--ocr-fallback",
+                "--model",
+                ABSENT_MODEL,
+            ])
             .stdin(File::open(FIXTURE).unwrap())
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(output.stdout, b"Embedded text\x0c\x0cEmbedded text");
     }
 
@@ -170,14 +284,29 @@ mod cli {
             .args(["pdf-text", FIXTURE])
             .output()
             .unwrap();
-        assert!(basic.status.success(), "{}", String::from_utf8_lossy(&basic.stderr));
+        assert!(
+            basic.status.success(),
+            "{}",
+            String::from_utf8_lossy(&basic.stderr)
+        );
         assert_eq!(basic.stdout, b"Embedded text\x0c\x0c\x0cEmbedded text");
 
         let fallback = Command::new(env!("CARGO_BIN_EXE_focr"))
-            .args(["pdf-text", FIXTURE, "--ocr-fallback", "--model", ABSENT_MODEL])
+            .args([
+                "pdf-text",
+                FIXTURE,
+                "--ocr-fallback",
+                "--model",
+                ABSENT_MODEL,
+            ])
             .output()
             .unwrap();
-        assert_eq!(fallback.status.code(), Some(3), "{}", String::from_utf8_lossy(&fallback.stderr));
+        assert_eq!(
+            fallback.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&fallback.stderr)
+        );
         assert_eq!(fallback.stdout, b"Embedded text");
         assert!(String::from_utf8_lossy(&fallback.stderr).contains("PDF page 2"));
     }
