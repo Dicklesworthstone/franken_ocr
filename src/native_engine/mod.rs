@@ -7045,6 +7045,8 @@ impl OcrModel {
     /// the scheduler's active streams. Neither batch backend may retain a
     /// corpus's worth of raster or KV storage before its first decode starts.
     /// Only completed text and per-page metadata accumulate across groups.
+    /// A cooperative stop keeps those completed groups and fills the remaining
+    /// input slots with the stop error, matching the sequential batch path.
     fn recognize_bounded_batch(
         &self,
         image_paths: &[&Path],
@@ -7057,12 +7059,23 @@ impl OcrModel {
         let mut charts = vec![None; image_paths.len()];
         let result = (|| {
             for (group, paths) in image_paths.chunks(batch_size).enumerate() {
-                crate::cancel_checkpoint()?;
-                // A backend may produce only one kind of metadata. Clear both
-                // slots so the previous group cannot leak into this one's rows.
-                self.set_batch_decodes(vec![None; paths.len()]);
-                self.set_batch_charts(vec![None; paths.len()]);
-                let rows = recognize(paths)?;
+                let rows = match crate::cancel_checkpoint().and_then(|()| {
+                    // A backend may produce only one kind of metadata. Clear both
+                    // slots so the previous group cannot leak into this one's rows.
+                    self.set_batch_decodes(vec![None; paths.len()]);
+                    self.set_batch_charts(vec![None; paths.len()]);
+                    recognize(paths)
+                }) {
+                    Ok(rows) => rows,
+                    Err(stop @ (FocrError::Cancelled | FocrError::Timeout(_))) => {
+                        // A stopped group returned no completed rows. Preserve
+                        // earlier groups, but never publish this group's partial
+                        // metadata or prepare another input after the stop.
+                        results.extend(stop.batch_rows(image_paths.len() - results.len()));
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if rows.len() != paths.len() {
                     return Err(FocrError::Other(anyhow::anyhow!(
                         "batch backend returned {} rows for {} inputs",
@@ -12105,6 +12118,109 @@ mod tests {
     }
 
     #[test]
+    fn bounded_batch_backend_stop_keeps_completed_groups_and_discards_partial_metadata() {
+        for timeout in [false, true] {
+            for stopped_group in [1, 2] {
+                let model = OcrModel::assemble(
+                    PathBuf::from("<bounded-batch-backend-stop>"),
+                    SidecarBundle::default(),
+                    model_arch::default_arch(),
+                    Weights::default(),
+                    None,
+                );
+                let paths = [
+                    "bad",
+                    "completed",
+                    "interrupted",
+                    "also-interrupted",
+                    "unstarted",
+                ]
+                .map(Path::new);
+                let mut calls = 0;
+                let rows = model
+                    .recognize_bounded_batch(&paths, 2, |group| {
+                        calls += 1;
+                        // Even a backend that wrote metadata before stopping
+                        // must not attach it to the replacement error rows.
+                        model.set_batch_decodes(
+                            group
+                                .iter()
+                                .map(|p| {
+                                    (*p != paths[0]).then(|| {
+                                        DecodeReport::v1_decode(
+                                            vec![calls as u32],
+                                            &model.decode_params,
+                                            false,
+                                        )
+                                    })
+                                })
+                                .collect(),
+                        );
+                        model.set_batch_charts(
+                            group
+                                .iter()
+                                .map(|p| {
+                                    (*p != paths[0]).then_some(ChartPageMeta {
+                                        pred_locs: Vec::new(),
+                                        reliable_distance: None,
+                                        reliable: Some(true),
+                                    })
+                                })
+                                .collect(),
+                        );
+                        if calls == stopped_group {
+                            return Err(if timeout {
+                                FocrError::Timeout("stage budget".into())
+                            } else {
+                                FocrError::Cancelled
+                            });
+                        }
+                        Ok(group
+                            .iter()
+                            .map(|p| {
+                                if *p == paths[0] {
+                                    Err(FocrError::InputDecode("bad image".into()))
+                                } else {
+                                    Ok(p.display().to_string())
+                                }
+                            })
+                            .collect())
+                    })
+                    .expect("cooperative stops retain the completed rows");
+                assert_eq!(calls, stopped_group, "no group starts after the stop");
+                assert_eq!(rows.len(), paths.len());
+                let completed = 2 * (stopped_group - 1);
+                for (index, row) in rows.iter().enumerate() {
+                    if index >= completed {
+                        let error = row.as_ref().expect_err("the page did not complete");
+                        if timeout {
+                            assert!(matches!(error, FocrError::Timeout(s) if s == "stage budget"));
+                        } else {
+                            assert!(matches!(error, FocrError::Cancelled));
+                        }
+                    } else if index == 0 {
+                        assert!(matches!(row, Err(FocrError::InputDecode(_))));
+                    } else {
+                        assert_eq!(row.as_ref().unwrap(), "completed");
+                    }
+                }
+                let reports = model.take_batch_decodes();
+                let charts = model.take_batch_charts();
+                assert_eq!(reports.len(), paths.len());
+                assert_eq!(charts.len(), paths.len());
+                for index in 0..paths.len() {
+                    let finished = index < completed && index != 0;
+                    assert_eq!(reports[index].is_some(), finished);
+                    assert_eq!(charts[index].is_some(), finished);
+                    if let Some(report) = &reports[index] {
+                        assert_eq!(report.ids, [1], "the completed group's own report");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn bounded_batch_rejects_a_backend_that_loses_input_rows() {
         let model = OcrModel::assemble(
             PathBuf::from("<bounded-batch-cardinality>"),
@@ -12197,16 +12313,50 @@ mod tests {
         let _running = crate::RunningStage::enter(stage.clone());
         let paths = ["one", "two", "never-opened"].map(Path::new);
         let mut calls = 0;
-        let error = model
+        let rows = model
             .recognize_bounded_batch(&paths, 2, |group| {
                 calls += 1;
+                model.set_batch_decodes(vec![
+                    Some(DecodeReport::v1_decode(
+                        vec![7],
+                        &model.decode_params,
+                        false,
+                    ));
+                    group.len()
+                ]);
+                model.set_batch_charts(vec![
+                    Some(ChartPageMeta {
+                        pred_locs: Vec::new(),
+                        reliable_distance: None,
+                        reliable: Some(true),
+                    });
+                    group.len()
+                ]);
                 stage.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(group.iter().map(|_| Ok("finished".into())).collect())
             })
-            .expect_err("the next group must not start after cancellation");
-        assert!(matches!(error, FocrError::Timeout(_)), "{error}");
+            .expect("the completed group survives the stop");
+        assert_eq!(rows.len(), paths.len());
+        assert_eq!(rows[0].as_ref().unwrap(), "finished");
+        assert_eq!(rows[1].as_ref().unwrap(), "finished");
+        assert!(matches!(rows[2], Err(FocrError::Timeout(_))));
         assert_eq!(calls, 1);
-        assert_eq!(model.take_batch_decodes(), vec![None; paths.len()]);
+        assert_eq!(
+            model
+                .take_batch_decodes()
+                .iter()
+                .map(|report| report.as_ref().map(|r| r.ids.clone()))
+                .collect::<Vec<_>>(),
+            [Some(vec![7]), Some(vec![7]), None]
+        );
+        assert_eq!(
+            model
+                .take_batch_charts()
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            [true, true, false]
+        );
     }
 
     #[cfg(feature = "native")]
