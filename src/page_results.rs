@@ -259,10 +259,49 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
             return (a.dev(), a.ino()) == (b.dev(), b.ino());
         }
     }
-    std::fs::canonicalize(a)
-        .ok()
-        .zip(std::fs::canonicalize(b).ok())
-        .is_some_and(|(a, b)| a == b)
+    output_target(a)
+        .zip(output_target(b))
+        .is_some_and(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
+/// Resolve an output's existing ancestors too: two destinations can alias
+/// before either leaf exists, including through a symlinked output directory.
+/// Resolve links one component at a time, including dangling links and links
+/// reached after a missing directory followed by `..`. A symlink followed by
+/// `..` must keep its filesystem meaning, even before the output is created.
+pub(crate) fn output_target(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    fn resolve(path: &Path, links_left: &mut usize) -> Option<PathBuf> {
+        let absolute = std::path::absolute(path).ok()?;
+        let mut target = PathBuf::new();
+        for part in absolute.components() {
+            match part {
+                Component::Normal(name) => {
+                    target.push(name);
+                    match std::fs::symlink_metadata(&target) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            *links_left = links_left.checked_sub(1)?;
+                            let link = std::fs::read_link(&target).ok()?;
+                            target.pop();
+                            target = resolve(&target.join(link), links_left)?;
+                        }
+                        Ok(_) => target = std::fs::canonicalize(&target).ok()?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return None,
+                    }
+                }
+                Component::ParentDir => {
+                    target.pop();
+                }
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => target.push(part.as_os_str()),
+            }
+        }
+        Some(target)
+    }
+
+    resolve(path, &mut 40)
 }
 
 fn last_newline(file: &mut File, mut end: u64) -> std::io::Result<u64> {

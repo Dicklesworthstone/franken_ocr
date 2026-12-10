@@ -1806,7 +1806,10 @@ fn figure_extraction_error(
     FocrError::Partial(Box::new(crate::error::PartialOutput {
         finish_reason: "cancelled",
         pages_out,
-        warnings: warnings.iter().map(native_engine::RunWarning::to_json).collect(),
+        warnings: warnings
+            .iter()
+            .map(native_engine::RunWarning::to_json)
+            .collect(),
         model_id: model.model_id,
         source_sha256: model.source_sha256.clone(),
         message: format!(
@@ -2470,9 +2473,15 @@ fn run_ocr_inner(
         };
         let mut protected = vec![request.image.as_path()];
         protected.extend(args.output.as_deref());
+        let checkpoint_temp = run_files
+            .as_ref()
+            .map(|files| native_engine::checkpoint::temp_sibling(&files.checkpoint));
         if let Some(files) = &run_files {
             protected.extend([files.journal.as_path(), files.checkpoint.as_path()]);
         }
+        // Checkpoint publication truncates this sibling, then renames it. A
+        // live page-results writer there would otherwise corrupt the checkpoint.
+        protected.extend(checkpoint_temp.as_deref());
         Some(crate::page_results::PageResults::open(
             path,
             &args.request.image,
@@ -2650,9 +2659,9 @@ fn run_ocr_inner(
     } else {
         model.as_ref().and_then(|model| {
             ends.partial(model, &run_warnings).or_else(|| {
-                decode_report.as_ref().and_then(|report| {
-                    native_engine::partial_output(report, &run_warnings, model)
-                })
+                decode_report
+                    .as_ref()
+                    .and_then(|report| native_engine::partial_output(report, &run_warnings, model))
             })
         })
     }
@@ -3636,15 +3645,24 @@ fn batch_resume_key(
         .with(SELECTION_FIELD, "batch-image-list-v1"))
 }
 
-/// Keep one writer for the journal through publication of the final output.
-/// The lock inode stays in the cache, so contenders always lock the same file.
-fn open_batch_resume(
+/// Compute the resume identity before any output is opened, so the event log
+/// cannot overwrite the journal, checkpoint, or writer lock it will need.
+fn batch_run_files(
     root: &Path,
     images: &[PathBuf],
     pages: Option<&str>,
+) -> FocrResult<native_engine::checkpoint::RunFiles> {
+    Ok(
+        native_engine::checkpoint::RunFiles::keyed(root, batch_resume_key(images, pages)?)
+            .with_command(resume_command()),
+    )
+}
+
+/// Keep one writer for the journal through publication of the final output.
+/// The lock inode stays in the cache, so contenders always lock the same file.
+fn open_batch_resume(
+    files: native_engine::checkpoint::RunFiles,
 ) -> FocrResult<(native_engine::checkpoint::RunFiles, std::fs::File)> {
-    let files = native_engine::checkpoint::RunFiles::keyed(root, batch_resume_key(images, pages)?)
-        .with_command(resume_command());
     let dir = files.journal.parent().expect("keyed directory");
     let path = dir.join(".batch.lock");
     std::fs::create_dir_all(dir)
@@ -4407,6 +4425,204 @@ fn batch_output_paths(dir: &Path, images: &[PathBuf]) -> FocrResult<Vec<PathBuf>
         .collect()
 }
 
+/// Preflight a corpus in linear time, including existing hard-link aliases on
+/// Unix and destinations whose leaf or output directory does not exist yet.
+/// As with output stems, ASCII-case variants count as collisions even on a
+/// case-sensitive filesystem. This protects future files on ordinary macOS
+/// and Windows volumes without claiming full Unicode case equivalence.
+#[derive(Default)]
+struct BatchPathSet {
+    targets: std::collections::HashMap<PathBuf, PathBuf>,
+    #[cfg(unix)]
+    inodes: std::collections::HashMap<(u64, u64), PathBuf>,
+}
+
+impl BatchPathSet {
+    fn key(path: &Path) -> FocrResult<PathBuf> {
+        crate::page_results::output_target(path)
+            .map(|target| PathBuf::from(target.as_os_str().to_ascii_lowercase()))
+            .ok_or_else(|| {
+                FocrError::Usage(format!(
+                    "cannot resolve {} while checking batch output collisions; \
+                     choose paths without unresolved or excessive symbolic links",
+                    path.display()
+                ))
+            })
+    }
+
+    fn insert(&mut self, path: &Path) -> FocrResult<()> {
+        self.targets
+            .entry(Self::key(path)?)
+            .or_insert_with(|| path.to_owned());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let Ok(meta) = path.metadata() {
+                self.inodes
+                    .entry((meta.dev(), meta.ino()))
+                    .or_insert_with(|| path.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn alias_of(&self, path: &Path) -> FocrResult<Option<&Path>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let Ok(meta) = path.metadata()
+                && let Some(other) = self.inodes.get(&(meta.dev(), meta.ino()))
+            {
+                return Ok(Some(other));
+            }
+        }
+        Ok(self.targets.get(&Self::key(path)?).map(PathBuf::as_path))
+    }
+}
+
+/// Protect the artifact selected by the actual model resolver, every indexed
+/// shard, and its tokenizer sidecars without loading any weight payload. Keep
+/// the resolver's path spelling: sidecars live beside a model symlink, not
+/// necessarily beside its canonical target.
+fn protect_batch_model_files(protected: &mut Vec<PathBuf>, spec: &Path) -> FocrResult<()> {
+    use native_engine::shards;
+
+    protected.push(spec.to_owned());
+    // A missing model still follows the normal batch error path. In particular,
+    // preflight must not create an event file at the requested missing path.
+    let resolved = native_engine::OcrModel::resolve_model(spec).unwrap_or_else(|_| spec.to_owned());
+    protected.push(resolved.clone());
+    let directory = if resolved.is_dir() {
+        resolved.as_path()
+    } else {
+        resolved.parent().unwrap_or_else(|| Path::new("."))
+    };
+    if shards::is_index_path(&resolved) && resolved.is_file() {
+        let index = shards::read_index(&resolved)?;
+        protected.extend(index.shards().iter().map(|name| directory.join(name)));
+    }
+    // Union of the runtime's tokenizer formats. Protect absent sidecars too,
+    // so an event log cannot turn a missing tokenizer into corrupt model data.
+    protected.extend(
+        [
+            "tokenizer.json",
+            "qwen.tiktoken",
+            "vocab.json",
+            "merges.txt",
+            "added_tokens.json",
+            "tokenizer_rhythm.json",
+            "tokenizer_pitch.json",
+            "tokenizer_lift.json",
+            "tokenizer_note.json",
+        ]
+        .map(|name| directory.join(name)),
+    );
+    Ok(())
+}
+
+/// Validate every write destination before creating directories or opening a
+/// truncating stream. An event file must not erase an input, model, input list,
+/// or per-image output; one per-image output must not overwrite another input
+/// or an aliased output, even when the two input stems are different.
+#[derive(Debug)]
+struct BatchOutputPlan {
+    saved: Vec<Option<PathBuf>>,
+    events: Option<BatchEvents>,
+    resume: Option<native_engine::checkpoint::RunFiles>,
+}
+
+fn prepare_batch_outputs(args: &OcrBatchArgs, images: &[PathBuf]) -> FocrResult<BatchOutputPlan> {
+    let saved: Vec<Option<PathBuf>> = match &args.output_dir {
+        Some(dir) => batch_output_paths(dir, images)?
+            .into_iter()
+            .map(Some)
+            .collect(),
+        None => vec![None; images.len()],
+    };
+    let progress_file = args
+        .progress_events
+        .as_deref()
+        .filter(|path| *path != Path::new(crate::batch_events::STDERR_DESTINATION));
+    let mut protected = images.to_vec();
+    if let Some(list) = args
+        .inputs_from
+        .as_deref()
+        .filter(|path| *path != Path::new("-"))
+    {
+        protected.push(list.to_owned());
+    }
+    let resume = if args.resume.is_some() {
+        let root = crate::dist::cache_root().ok_or_else(|| {
+            FocrError::Usage(
+                "--resume needs an OCR cache directory for the document journal".into(),
+            )
+        })?;
+        let files = batch_run_files(&root.join("document-runs"), images, args.pages.as_deref())?;
+        protected.extend([
+            files.journal.clone(),
+            files.checkpoint.clone(),
+            native_engine::checkpoint::temp_sibling(&files.checkpoint),
+            files
+                .journal
+                .parent()
+                .expect("keyed directory")
+                .join(".batch.lock"),
+        ]);
+        Some(files)
+    } else {
+        None
+    };
+    let mut claimed = BatchPathSet::default();
+    if args.output_dir.is_some() || progress_file.is_some() {
+        let mut model = args.model.clone();
+        let mode = if args.multi_page {
+            RunMode::BatchMultiPage
+        } else {
+            RunMode::Batch
+        };
+        // This is the same selection as the run; warnings are emitted there.
+        let _ = apply_mode_default(&mut model, mode, &MODE_DEFAULTS);
+        protect_batch_model_files(&mut protected, &model.unwrap_or_else(OcrEngine::model_path))?;
+        for input in &protected {
+            claimed.insert(input)?;
+        }
+    }
+    for output in saved.iter().flatten() {
+        if let Some(other) = claimed.alias_of(output)? {
+            return Err(FocrError::Usage(format!(
+                "--output-dir destination {} aliases {}; choose a separate output directory",
+                output.display(),
+                other.display()
+            )));
+        }
+        claimed.insert(output)?;
+    }
+    if let Some(path) = progress_file
+        && let Some(other) = claimed.alias_of(path)?
+    {
+        return Err(FocrError::Usage(format!(
+            "--progress-events destination {} aliases {}; choose a separate event file",
+            path.display(),
+            other.display()
+        )));
+    }
+    if let Some(dir) = &args.output_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| FocrError::Usage(format!("--output-dir {}: {e}", dir.display())))?;
+    }
+    protected.extend(saved.iter().flatten().cloned());
+    let events = args
+        .progress_events
+        .as_deref()
+        .map(|path| BatchEvents::open_protected(path, &protected))
+        .transpose()?;
+    Ok(BatchOutputPlan {
+        saved,
+        events,
+        resume,
+    })
+}
+
 /// Save `markdown` where `--output-dir` puts this image, before the image is
 /// reported as done.
 fn save_batch_markdown(saved: Option<&Path>, markdown: &str) -> FocrResult<()> {
@@ -4513,22 +4729,17 @@ fn run_ocr_batch(args: OcrBatchArgs) -> FocrResult<()> {
         .multi_page
         .then(|| PageSource::images(images.clone())?.select(args.pages.as_deref()))
         .transpose()?;
-    let saved = match &args.output_dir {
-        Some(dir) => {
-            let paths = batch_output_paths(dir, &images)?;
-            std::fs::create_dir_all(dir)
-                .map_err(|e| FocrError::Usage(format!("--output-dir {}: {e}", dir.display())))?;
-            paths.into_iter().map(Some).collect()
-        }
-        None => vec![None; images.len()],
-    };
-    let events = args
-        .progress_events
-        .as_deref()
-        .map(BatchEvents::open)
-        .transpose()?;
-    let outcome = run_batch_images(&args, &images, &saved, spine, document, events.as_ref());
-    if let Some(events) = &events {
+    let plan = prepare_batch_outputs(&args, &images)?;
+    let outcome = run_batch_images(
+        &args,
+        &images,
+        &plan.saved,
+        spine,
+        document,
+        plan.events.as_ref(),
+        plan.resume.as_ref(),
+    );
+    if let Some(events) = &plan.events {
         events.end(&outcome);
     }
     outcome
@@ -4544,6 +4755,7 @@ fn run_batch_images(
     spine: bool,
     document: Option<PageSource>,
     events: Option<&BatchEvents>,
+    resume_files: Option<&native_engine::checkpoint::RunFiles>,
 ) -> FocrResult<()> {
     if args.experimental_full_int8 {
         native_engine::force_int8_decode(true)?;
@@ -4629,11 +4841,10 @@ fn run_batch_images(
                     "--resume requires a windowed Unlimited-OCR-2 document".into(),
                 ));
             }
-            let root = crate::dist::cache_root().ok_or_else(|| {
-                FocrError::Usage("--resume needs an OCR cache directory for the document journal".into())
+            let files = resume_files.ok_or_else(|| {
+                FocrError::Usage("--resume has no planned document journal".into())
             })?;
-            let (files, lock) =
-                open_batch_resume(&root.join("document-runs"), images, args.pages.as_deref())?;
+            let (files, lock) = open_batch_resume(files.clone())?;
             options = options.run(files.clone()).resume(match mode {
                 ResumeMode::Matching => native_engine::ResumePolicy::IfMatching,
                 ResumeMode::Recompute => native_engine::ResumePolicy::Recompute,
@@ -4676,7 +4887,9 @@ fn run_batch_images(
         run_warnings.extend(document.warnings.iter().cloned());
         let partial = report
             .as_ref()
-            .and_then(|report| native_engine::partial_output(report, &run_warnings, &document.model))
+            .and_then(|report| {
+                native_engine::partial_output(report, &run_warnings, &document.model)
+            })
             .map(|stopped| with_resume_fields(stopped, files, document.resumed_from));
         print_run_warnings(&run_warnings);
         if args.json {
@@ -6458,14 +6671,262 @@ mod tests {
         std::fs::write(&absent, []).unwrap();
         assert_ne!(selected, key(&list, Some("1,3")));
         let root = dir.join("runs");
-        let (first, guard) = open_batch_resume(&root, &list, None).unwrap();
+        let files = batch_run_files(&root, &list, None).unwrap();
+        let (first, guard) = open_batch_resume(files.clone()).unwrap();
         assert!(matches!(
-            open_batch_resume(&root, &list, None),
+            open_batch_resume(files.clone()),
             Err(FocrError::Usage(_))
         ));
         drop(guard);
-        assert_eq!(first, open_batch_resume(&root, &list, None).unwrap().0);
+        assert_eq!(first, open_batch_resume(files).unwrap().0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn batch_files_test_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("focr-batch-files-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn batch_files_test_args(model: &Path) -> OcrBatchArgs {
+        let Command::OcrBatch(mut args) = Cli::try_parse_from(["focr", "ocr-batch", "page.png"])
+            .unwrap()
+            .command
+        else {
+            unreachable!()
+        };
+        args.model = Some(model.to_owned());
+        args
+    }
+
+    #[test]
+    fn batch_outputs_preserve_inputs_lists_and_model_data() {
+        let dir = batch_files_test_dir("protected");
+        let model = dir.join("weights.focrq");
+        let image = dir.join("page.png");
+        let list = dir.join("inputs.txt");
+        let tokenizer = dir.join("tokenizer.json");
+        let mut args = batch_files_test_args(&model);
+        args.inputs_from = Some(list.clone());
+        let bytes = b"original bytes must survive even when they are not valid model/image data";
+        for path in [&model, &image, &list, &tokenizer] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        for path in [&model, &image, &list, &tokenizer] {
+            args.progress_events = Some(path.clone());
+            let error = prepare_batch_outputs(&args, std::slice::from_ref(&image)).unwrap_err();
+            assert!(matches!(error, FocrError::Usage(_)), "{error}");
+            assert!(error.to_string().contains("--progress-events"), "{error}");
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        let missing = dir.join("not-installed.focrq");
+        args.model = Some(missing.clone());
+        args.progress_events = Some(missing.clone());
+        assert!(prepare_batch_outputs(&args, &[image]).is_err());
+        assert!(!missing.exists(), "preflight must not create a fake model");
+    }
+
+    #[test]
+    fn batch_outputs_protect_all_indexed_shards_even_if_one_is_missing() {
+        let dir = batch_files_test_dir("shards");
+        let index = dir.join(native_engine::shards::SHARD_INDEX_NAME);
+        let shard = dir.join("second.safetensors");
+        let bytes = b"second shard payload";
+        std::fs::write(&shard, bytes).unwrap();
+        std::fs::write(&index, br#"{"metadata":{"total_size":20},"weight_map":{"a":"missing.safetensors","b":"second.safetensors"}}"#).unwrap();
+        for model in [&dir, &index] {
+            let mut args = batch_files_test_args(model);
+            args.progress_events = Some(shard.clone());
+            assert!(prepare_batch_outputs(&args, &[dir.join("page.png")]).is_err());
+            assert_eq!(std::fs::read(&shard).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn batch_progress_cannot_claim_a_planned_markdown_destination() {
+        let dir = batch_files_test_dir("planned");
+        let out = dir.join("not-created");
+        let image = dir.join("page.png");
+        let mut args = batch_files_test_args(&dir.join("missing.focrq"));
+        args.output_dir = Some(out.clone());
+        for events in [
+            dir.join("unused/../not-created/page.md"),
+            out.join("PAGE.MD"),
+        ] {
+            args.progress_events = Some(events);
+            let error = prepare_batch_outputs(&args, std::slice::from_ref(&image)).unwrap_err();
+            assert!(error.to_string().contains("--progress-events"), "{error}");
+            assert!(!out.exists(), "reject before creating output directories");
+        }
+    }
+
+    #[test]
+    fn batch_markdown_cannot_replace_an_input_or_input_list() {
+        let dir = batch_files_test_dir("markdown");
+        let input = dir.join("page.md");
+        let bytes = b"an image with a misleading extension";
+        std::fs::write(&input, bytes).unwrap();
+        let mut args = batch_files_test_args(&dir.join("missing.focrq"));
+        args.output_dir = Some(dir.clone());
+        let error = prepare_batch_outputs(&args, std::slice::from_ref(&input)).unwrap_err();
+        assert!(error.to_string().contains("--output-dir"), "{error}");
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+        args.inputs_from = Some(input.clone());
+        assert!(prepare_batch_outputs(&args, &[dir.join("page.png")]).is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_outputs_reject_symlink_hardlink_and_future_parent_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let dir = batch_files_test_dir("aliases");
+        let image = dir.join("page.png");
+        let bytes = b"input image";
+        std::fs::write(&image, bytes).unwrap();
+        let mut args = batch_files_test_args(&dir.join("missing.focrq"));
+        let soft = dir.join("events-symlink.ndjson");
+        let hard = dir.join("events-hardlink.ndjson");
+        symlink(&image, &soft).unwrap();
+        std::fs::hard_link(&image, &hard).unwrap();
+        for alias in [soft, hard] {
+            args.progress_events = Some(alias);
+            assert!(prepare_batch_outputs(&args, std::slice::from_ref(&image)).is_err());
+            assert_eq!(std::fs::read(&image).unwrap(), bytes);
+        }
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        symlink(&out, dir.join("out-alias")).unwrap();
+        args.output_dir = Some(out.clone());
+        args.progress_events = Some(dir.join("out-alias/page.md"));
+        assert!(prepare_batch_outputs(&args, std::slice::from_ref(&image)).is_err());
+        assert!(!out.join("page.md").exists());
+
+        // Different stems can still point to the same existing output inode.
+        args.progress_events = None;
+        let first = out.join("page.md");
+        std::fs::write(&first, b"previous result").unwrap();
+        std::fs::hard_link(&first, out.join("another.md")).unwrap();
+        assert!(prepare_batch_outputs(&args, &[image, dir.join("another.png")]).is_err());
+        assert_eq!(std::fs::read(first).unwrap(), b"previous result");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_outputs_protect_tokenizers_beside_a_model_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = batch_files_test_dir("model-alias");
+        let store = dir.join("store");
+        let package = dir.join("package");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&package).unwrap();
+        let model = store.join("weights.focrq");
+        std::fs::write(&model, b"model").unwrap();
+        let alias = package.join("weights.focrq");
+        symlink(&model, &alias).unwrap();
+        let tokenizer = package.join("tokenizer.json");
+        std::fs::write(&tokenizer, b"tokenizer beside alias").unwrap();
+        let mut args = batch_files_test_args(&alias);
+        args.progress_events = Some(tokenizer.clone());
+        assert!(prepare_batch_outputs(&args, &[dir.join("page.png")]).is_err());
+        assert_eq!(std::fs::read(tokenizer).unwrap(), b"tokenizer beside alias");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_outputs_reject_dangling_links_and_aliases_after_missing_directories() {
+        use std::os::unix::fs::symlink;
+
+        let dir = batch_files_test_dir("dangling");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        symlink("shared.md", out.join("a.md")).unwrap();
+        symlink("shared.md", out.join("b.md")).unwrap();
+        let mut args = batch_files_test_args(&dir.join("missing.focrq"));
+        args.output_dir = Some(out.clone());
+        let error =
+            prepare_batch_outputs(&args, &[dir.join("a.png"), dir.join("b.png")]).unwrap_err();
+        assert!(error.to_string().contains("--output-dir"), "{error}");
+        assert!(!out.join("shared.md").exists());
+
+        symlink(&out, dir.join("alias")).unwrap();
+        args.output_dir = Some(dir.join("future/../alias"));
+        args.progress_events = Some(out.join("page.md"));
+        let error = prepare_batch_outputs(&args, &[dir.join("page.png")]).unwrap_err();
+        assert!(error.to_string().contains("--progress-events"), "{error}");
+        assert!(!dir.join("future").exists());
+
+        // A missing tokenizer reached through a dangling link is protected too.
+        args.output_dir = None;
+        let tokenizer = dir.join("tokenizer.json");
+        symlink("not-yet-installed.json", tokenizer).unwrap();
+        args.progress_events = Some(dir.join("not-yet-installed.json"));
+        assert!(prepare_batch_outputs(&args, &[dir.join("page.png")]).is_err());
+        assert!(!dir.join("not-yet-installed.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_disk_writes_refuse_unresolvable_paths_without_changing_stdio_only_runs() {
+        use std::os::unix::fs::symlink;
+
+        let dir = batch_files_test_dir("unresolvable");
+        let input = dir.join("loop.png");
+        symlink("loop.png", &input).unwrap();
+        let events = dir.join("progress.ndjson");
+        let bytes = b"previous progress remains intact";
+        std::fs::write(&events, bytes).unwrap();
+        let mut args = batch_files_test_args(&dir.join("missing.focrq"));
+        args.progress_events = Some(events.clone());
+        let error = prepare_batch_outputs(&args, std::slice::from_ref(&input)).unwrap_err();
+        assert!(error.to_string().contains("cannot resolve"), "{error}");
+        assert_eq!(std::fs::read(&events).unwrap(), bytes);
+        args.progress_events = Some(input.clone());
+        assert!(prepare_batch_outputs(&args, &[dir.join("ordinary.png")]).is_err());
+        args.progress_events = None;
+        assert!(prepare_batch_outputs(&args, &[input]).is_ok());
+
+        // A filesystem error is not evidence of an ordinary missing leaf.
+        let not_directory = dir.join("regular-file");
+        std::fs::write(&not_directory, b"not a directory").unwrap();
+        let unreachable = not_directory.join("page.png");
+        args.progress_events = Some(events.clone());
+        let error = prepare_batch_outputs(&args, std::slice::from_ref(&unreachable)).unwrap_err();
+        assert!(error.to_string().contains("cannot resolve"), "{error}");
+        assert_eq!(std::fs::read(&events).unwrap(), bytes);
+        args.progress_events = None;
+        assert!(prepare_batch_outputs(&args, &[unreachable]).is_ok());
+    }
+
+    #[test]
+    fn batch_progress_preserves_resume_files_and_the_atomic_checkpoint_destination() {
+        let dir = batch_files_test_dir("resume-files");
+        let image = dir.join("page.png");
+        std::fs::write(&image, b"unique resume input").unwrap();
+        let images = [image];
+        let mut args = batch_files_test_args(&dir.join("missing.focrq"));
+        args.multi_page = true;
+        args.resume = Some(ResumeMode::Matching);
+        let root = crate::dist::cache_root().expect("test user cache");
+        let files = batch_run_files(&root.join("document-runs"), &images, None).unwrap();
+        let parent = files.journal.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        let bytes = b"resume state must survive a colliding progress destination";
+        for path in [
+            files.journal.clone(),
+            files.checkpoint.clone(),
+            native_engine::checkpoint::temp_sibling(&files.checkpoint),
+            parent.join(".batch.lock"),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            args.progress_events = Some(path.clone());
+            let error = prepare_batch_outputs(&args, &images).unwrap_err();
+            assert!(error.to_string().contains("--progress-events"), "{error}");
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[test]

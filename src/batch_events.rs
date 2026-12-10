@@ -24,7 +24,7 @@
 //! items left ([`PageEta`]); the first item carries the load, so it starts high
 //! and falls. A failed image counts toward the estimate, not toward the rate.
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -294,15 +294,56 @@ impl BatchEvents {
     ///
     /// [`FocrError::Usage`] when the file cannot be created, before any work.
     pub fn open(destination: &Path) -> FocrResult<Self> {
+        Self::open_protected(destination, &[])
+    }
+
+    /// Refuse aliases of input/model files and other outputs before truncating
+    /// the event log. Keep exclusive writer access for the stream's lifetime,
+    /// while allowing readers to follow the active run's progress.
+    pub(crate) fn open_protected(destination: &Path, protected: &[PathBuf]) -> FocrResult<Self> {
         let out = if destination == Path::new(STDERR_DESTINATION) {
             Destination::Stderr
         } else {
-            let file = File::create(destination).map_err(|err| {
+            let failed = |err: &dyn std::fmt::Display| {
                 FocrError::Usage(format!(
                     "--progress-events cannot write {}: {err}",
                     destination.display()
                 ))
-            })?;
+            };
+            let check = || {
+                if let Some(other) = protected
+                    .iter()
+                    .find(|other| crate::page_results::same_file(destination, other))
+                {
+                    return Err(failed(&format!(
+                        "destination aliases {}; choose a separate event file",
+                        other.display()
+                    )));
+                }
+                if destination.metadata().is_ok_and(|meta| !meta.is_file()) {
+                    return Err(failed(&"destination must be a regular file"));
+                }
+                Ok(())
+            };
+            check()?;
+            let mut options = OpenOptions::new();
+            options.create(true).write(true).truncate(false);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                // A Windows byte-range lock would also block progress readers.
+                // Share reads, but deny other writers and replacement/deletion.
+                const FILE_SHARE_READ: u32 = 0x0000_0001;
+                options.share_mode(FILE_SHARE_READ);
+            }
+            let file = options.open(destination).map_err(|err| failed(&err))?;
+            #[cfg(not(windows))]
+            crate::dist::try_lock_settled(&file).map_err(|err| failed(&err))?;
+            check()?;
+            if !file.metadata().map_err(|err| failed(&err))?.is_file() {
+                return Err(failed(&"destination must be a regular file"));
+            }
+            file.set_len(0).map_err(|err| failed(&err))?;
             Destination::Writer(Box::new(file))
         };
         Ok(Self::new(out, None))
@@ -462,6 +503,12 @@ impl BatchEvents {
             let Err(err) = &item.raster else {
                 return;
             };
+            // The document driver stops on these errors; it does not skip
+            // this page. Leave the terminal event to report that stop without
+            // inventing a failed input or advancing the completion estimate.
+            if crate::page_source::is_fatal_to_document(err) {
+                return;
+            }
             let image = item
                 .source_page
                 .checked_sub(1)
@@ -966,6 +1013,51 @@ mod tests {
     }
 
     #[test]
+    fn fatal_page_reads_do_not_become_skips_or_completed_work() {
+        for error in [
+            FocrError::Cancelled,
+            FocrError::ModelNotFound("gone".into()),
+            FocrError::FormatMismatch("invalid model".into()),
+        ] {
+            let run = Harness::new();
+            run.start(BatchMode::Document, 2);
+            let mut pages = run
+                .events
+                .document_sink(vec!["a.png".into(), "b.png".into()]);
+            let first = document_page(1, 1, PageFinish::Eos);
+            run.at(10_000);
+            pages(&DocumentEvent::Page(crate::StreamedPage {
+                index: 1,
+                body: &first.raw,
+                page: Some(&first),
+            }));
+            let mut reads = run
+                .events
+                .page_read_sink(vec!["a.png".into(), "b.png".into()]);
+            let item = PageItem {
+                index: 1,
+                source_page: 2,
+                half: None,
+                raster: Err(error),
+                walk: crate::page_source::WalkCursor {
+                    next: 2,
+                    held: false,
+                },
+            };
+            run.at(12_000);
+            reads(&item);
+            assert_eq!(kinds(&run.lines()), ["batch_start", "page_complete"]);
+            run.events.end(&item.raster.map(|_| ()));
+            let lines = run.lines();
+            assert_matches_schema(&lines);
+            let end = lines.last().unwrap();
+            assert_eq!(end["ok_images"], 1);
+            assert_eq!(end["failed_images"], 0);
+            assert!(!kinds(&lines).contains(&"page_skipped"));
+        }
+    }
+
+    #[test]
     fn a_failed_run_ends_with_its_error_and_exit_code() {
         let run = Harness::new();
         run.start(BatchMode::Document, 3);
@@ -1011,6 +1103,37 @@ mod tests {
         let err = BatchEvents::open(Path::new("/nonexistent/dir/events.ndjson")).unwrap_err();
         assert!(matches!(err, FocrError::Usage(_)), "{err}");
         assert!(err.to_string().contains("--progress-events"), "{err}");
+    }
+
+    #[test]
+    fn protected_destinations_are_unchanged_and_active_logs_cannot_be_truncated() {
+        let dir = std::env::temp_dir().join(format!("focr-events-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("page.png");
+        std::fs::write(&source, b"original image").unwrap();
+        assert!(BatchEvents::open_protected(&source, std::slice::from_ref(&source)).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original image");
+
+        let log = dir.join("events.ndjson");
+        std::fs::write(&log, b"old progress").unwrap();
+        let first = BatchEvents::open_protected(&log, &[source]).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        first.start(&BatchRun {
+            mode: BatchMode::Images,
+            total: 2,
+            threads: 1,
+            model_path: Path::new("model.focrq"),
+            model_id: None,
+            backend: "scalar",
+            decode_mode: "conservative_recipe",
+        });
+        let written = std::fs::read(&log).unwrap();
+        assert!(BatchEvents::open(&log).is_err());
+        assert_eq!(std::fs::read(&log).unwrap(), written);
+        drop(first);
+        let next = BatchEvents::open(&log).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        drop(next);
     }
 
     #[test]

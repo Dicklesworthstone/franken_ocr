@@ -401,6 +401,49 @@ fn the_stream_refuses_a_destination_it_cannot_write_before_any_work() {
 }
 
 #[test]
+fn progress_refuses_the_environment_selected_model_and_preserves_its_sidecars() {
+    let dir = scratch("environment-model-collision");
+    let model = dir.join("weights.focrq");
+    let tokenizer = dir.join("tokenizer.json");
+    let bytes = b"original model data: preflight must run before a model header is read";
+    fs::write(&model, bytes).unwrap();
+    fs::write(&tokenizer, bytes).unwrap();
+    for destination in [&model, &tokenizer] {
+        let out = focr()
+            .args(["ocr-batch", "page.png", "--progress-events"])
+            .arg(destination)
+            .env("FOCR_MODEL_PATH", &model)
+            .output()
+            .expect("focr");
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--progress-events") && stderr.contains("aliases"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read(destination).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn progress_refuses_an_input_list_before_truncating_it() {
+    let dir = scratch("input-list-collision");
+    let list = dir.join("pages.txt");
+    let bytes = b"first.png\nsecond.png\n";
+    fs::write(&list, bytes).unwrap();
+    let out = focr()
+        .args(["ocr-batch", "--model", NO_MODEL, "--inputs-from"])
+        .arg(&list)
+        .arg("--progress-events")
+        .arg(&list)
+        .output()
+        .expect("focr");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--progress-events"));
+    assert_eq!(fs::read(&list).unwrap(), bytes);
+}
+
+#[test]
 fn the_spine_has_no_per_image_progress_to_report() {
     let dir = scratch("spine");
     let path = dir.join("events.ndjson");
