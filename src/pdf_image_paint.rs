@@ -27,6 +27,7 @@ impl ImageBudget {
         raster: &mut SupersampledRaster,
         matrix: Matrix,
         fill: [u8; 3],
+        opacity: f64,
         doc: &'a Document,
         source: PaintImage<'a>,
     ) -> Result<(), String> {
@@ -34,7 +35,7 @@ impl ImageBudget {
         if !det.is_finite() {
             return Err("non-finite image placement".into());
         }
-        if det == 0.0 {
+        if det == 0.0 || opacity == 0.0 {
             return Ok(());
         }
         let corners = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)]
@@ -106,7 +107,17 @@ impl ImageBudget {
                     .zip([r, g, b])
                 {
                     let backdrop = u32::from(255 - *dst);
-                    let value = (src + backdrop * (255 - a) + 127) / 255;
+                    // A graphics-state alpha constant multiplies the image's
+                    // own opacity (including SMask and stencil coverage).
+                    // Keep the existing integer route exact at ca=1.
+                    let value = if opacity == 1.0 {
+                        (src + backdrop * (255 - a) + 127) / 255
+                    } else {
+                        ((f64::from(src) * opacity
+                            + f64::from(backdrop) * (255.0 - f64::from(a) * opacity))
+                            / 255.0)
+                            .round() as u32
+                    };
                     *dst = 255 - value.min(255) as u8;
                 }
             }
@@ -149,6 +160,68 @@ fn sample(image: &RgbaImage, u: f64, v: f64, interpolate: bool) -> [u32; 4] {
 mod tests {
     use super::*;
     use crate::pdf::PdfPages;
+    use lopdf::{Dictionary, Object, Stream, dictionary};
+
+    #[test]
+    fn graphics_state_alpha_multiplies_image_soft_mask_at_both_resolutions() {
+        for (opacity, expected) in [
+            (0.0, [[0, 0, 255], [0, 0, 255], [0, 0, 255]]),
+            (0.5, [[0, 0, 255], [64, 0, 191], [128, 0, 128]]),
+            (1.0, [[0, 0, 255], [128, 0, 127], [255, 0, 0]]),
+        ] {
+            let mut doc = Document::with_version("1.4");
+            let pages = doc.new_object_id();
+            let mask = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 3, "Height" => 1, "BitsPerComponent" => 8,
+                    "ColorSpace" => "DeviceGray",
+                },
+                vec![0, 128, 255],
+            ));
+            let image = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 3, "Height" => 1, "BitsPerComponent" => 8,
+                    "ColorSpace" => "DeviceRGB", "SMask" => mask,
+                },
+                vec![255, 0, 0, 255, 0, 0, 255, 0, 0],
+            ));
+            let contents = doc.add_object(Stream::new(
+                Dictionary::new(),
+                b"0 0 1 rg 0 0 3 1 re f /Alpha gs 3 0 0 1 0 0 cm /Im Do".to_vec(),
+            ));
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages,
+                "MediaBox" => vec![0.into(), 0.into(), 3.into(), 1.into()],
+                "Contents" => contents,
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Im" => image },
+                    "ExtGState" => dictionary! { "Alpha" => dictionary! { "ca" => Object::Real(opacity) } },
+                },
+            });
+            doc.set_object(
+                pages,
+                dictionary! {
+                    "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+                },
+            );
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+            doc.trailer.set("Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            let pdf = PdfPages::from_bytes(&bytes).unwrap();
+            let preview = pdf.render(0).unwrap().into_rgb8();
+            assert_eq!(preview.dimensions(), (3, 1));
+            for (x, color) in expected.into_iter().enumerate() {
+                assert_eq!(preview.get_pixel(x as u32, 0).0, color, "ca={opacity}");
+            }
+            let ocr = pdf.render_for_ocr(0).unwrap().into_rgb8();
+            for (x, color) in [2, 6, 10].into_iter().zip(expected) {
+                assert_eq!(ocr.get_pixel(x, 2).0, color, "OCR ca={opacity}");
+            }
+        }
+    }
 
     #[test]
     fn mixed_image_text_and_vector_match_explicit_paint() {

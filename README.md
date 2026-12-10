@@ -554,11 +554,17 @@ Image-free pages can also render embedded glyph outlines, including LilyPond sco
 embedded TrueType fonts, including compressed font programs. It handles
 grayscale, RGB, and device CMYK fills and strokes, including white overpainting.
 Named graphics states (`gs` / `ExtGState`) can set line widths, caps, joins,
-miter limits and dash patterns, and may explicitly declare ordinary opaque
-painting (`CA`/`ca` of 1, `BM` of `Normal`, `SMask` of `None`). Their settings
-accumulate and follow graphics-state save/restore, including inside text objects
-and nested Forms. Translucent graphics states and other unsupported blend or
-overprint settings still produce a diagnostic rather than an inaccurate raster.
+miter limits and dash patterns. Constant opacity (`CA`/`ca` from 0 to 1) is supported
+for strokes, fills, glyphs and images with `Normal` blending; image opacity also
+multiplies the image's supported soft mask. Overlapping segments of one stroke,
+combined fill/stroke operations and glyphs in one text object retain their PDF
+knockout behavior, so their overlaps do not acquire unintended extra opacity.
+Settings accumulate and follow graphics-state save/restore, including inside text
+objects and nested Forms. Page transparency groups with the default or `DeviceRGB`
+blending space and no knockout are supported. Other blend modes, graphics-state
+soft masks, unsupported transparency groups and overprint settings still produce
+a diagnostic rather than an inaccurate raster. Transparency buffers share the
+renderer’s bounded memory budget with the page and its clipping masks.
 Vector clipping paths use nonzero or even-odd winding (`W`/`W*`), intersect with
 the active clip, and survive graphics-state save/restore. Clipping applies to
 fills, strokes, and embedded glyphs on the same antialiased sample grid; saved

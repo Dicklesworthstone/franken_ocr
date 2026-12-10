@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::mem::size_of;
 use std::sync::Arc;
 
 #[path = "pdf_base_fonts.rs"]
@@ -312,6 +313,8 @@ struct GraphicsState {
     clip: Option<Arc<ClipMask>>,
     fill: [u8; 3],
     stroke: [u8; 3],
+    fill_alpha: f64,
+    stroke_alpha: f64,
     text_paint: TextPaint,
     line_width: f64,
     dash: Vec<f64>,
@@ -328,6 +331,8 @@ impl Default for GraphicsState {
             clip: None,
             fill: [0; 3],
             stroke: [0; 3],
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
             text_paint: TextPaint::Fill,
             line_width: 1.0,
             dash: Vec::new(),
@@ -519,6 +524,7 @@ impl TextRenderContext<'_> {
             TextPaint::Fill | TextPaint::FillStroke
         ) {
             self.raster.paint = self.graphics.fill;
+            self.raster.paint_alpha = self.graphics.fill_alpha;
             self.raster.fill(path, FillRule::NonZero)?;
         }
         if matches!(
@@ -562,6 +568,56 @@ impl ClipMask {
     }
 }
 
+/// Original samples for one elementary paint object. A translucent stroke's
+/// segments, caps and joins must not composite repeatedly where they overlap.
+/// Combined fill/stroke also paints against this one backdrop (ISO 32000-1,
+/// 11.7.4.4), and the default TK=true keeps it for the whole BT/ET text object.
+/// Capture only touched samples; clear only touched words between objects.
+/// Storage is allocated once, bounded together with the page and live clips.
+struct PaintBackdrop {
+    samples: Vec<u8>,
+    seen: Vec<u64>,
+    touched: Vec<usize>,
+    active: bool,
+}
+
+impl PaintBackdrop {
+    fn new(samples: usize, words: usize) -> Self {
+        Self {
+            samples: vec![0; samples],
+            seen: vec![0; words],
+            touched: Vec::with_capacity(words),
+            active: false,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.samples.len()
+            + self.seen.len() * size_of::<u64>()
+            + self.touched.capacity() * size_of::<usize>()
+    }
+
+    fn begin(&mut self) {
+        for word in self.touched.drain(..) {
+            self.seen[word] = 0;
+        }
+        self.active = true;
+    }
+
+    fn capture(&mut self, index: usize, offset: usize, current: &[u8]) -> &[u8] {
+        let word = index / 64;
+        let bit = 1_u64 << (index % 64);
+        if self.seen[word] & bit == 0 {
+            if self.seen[word] == 0 {
+                self.touched.push(word);
+            }
+            self.seen[word] |= bit;
+            self.samples[offset..offset + current.len()].copy_from_slice(current);
+        }
+        &self.samples[offset..offset + current.len()]
+    }
+}
+
 struct SupersampledRaster {
     width: u32,
     height: u32,
@@ -572,8 +628,10 @@ struct SupersampledRaster {
     samples_per_pixel: u32,
     channels: usize,
     paint: [u8; 3],
+    paint_alpha: f64,
     ink: Vec<u8>,
     clip: Option<Arc<ClipMask>>,
+    backdrop: Option<PaintBackdrop>,
 }
 
 impl SupersampledRaster {
@@ -625,9 +683,46 @@ impl SupersampledRaster {
             samples_per_pixel,
             channels: channels as usize,
             paint: [0; 3],
+            paint_alpha: 1.0,
             ink: vec![0; allocation],
             clip: None,
+            backdrop: None,
         })
+    }
+
+    fn working_bytes(&self) -> usize {
+        self.ink.len() + self.backdrop.as_ref().map_or(0, PaintBackdrop::bytes)
+    }
+
+    fn begin_object(
+        &mut self,
+        translucent: bool,
+        graphics: &GraphicsState,
+        stack: &[(GraphicsState, PersistentTextState)],
+    ) -> Result<(), String> {
+        if !translucent {
+            self.end_object();
+            return Ok(());
+        }
+        if self.backdrop.is_none() {
+            let bytes = self
+                .clip_words()
+                .checked_mul(size_of::<u64>() + size_of::<usize>())
+                .and_then(|masks| masks.checked_add(self.ink.len()))
+                .ok_or_else(|| "vector paint memory count overflow".to_owned())?;
+            check_clip_memory(self.working_bytes(), bytes, graphics, stack)?;
+            self.backdrop = Some(PaintBackdrop::new(self.ink.len(), self.clip_words()));
+        }
+        if let Some(backdrop) = &mut self.backdrop {
+            backdrop.begin();
+        }
+        Ok(())
+    }
+
+    fn end_object(&mut self) {
+        if let Some(backdrop) = &mut self.backdrop {
+            backdrop.active = false;
+        }
     }
 
     fn device_point(&self, point: Point) -> Point {
@@ -997,11 +1092,25 @@ impl SupersampledRaster {
             return Ok(());
         }
         let offset = index * self.channels;
+        let backdrop = self.backdrop.as_mut().filter(|backdrop| backdrop.active);
+        let original = backdrop.map(|backdrop| {
+            backdrop.capture(index, offset, &self.ink[offset..offset + self.channels])
+        });
         for (channel, sample) in self.ink[offset..offset + self.channels]
             .iter_mut()
             .enumerate()
         {
-            *sample = 255 - self.paint[channel];
+            let source = 255 - self.paint[channel];
+            let background = original.map_or(*sample, |samples| samples[channel]);
+            *sample = if self.paint_alpha == 1.0 {
+                source
+            } else if self.paint_alpha == 0.0 {
+                background
+            } else {
+                255 - (f64::from(self.paint[channel]) * self.paint_alpha
+                    + f64::from(255 - background) * (1.0 - self.paint_alpha))
+                    .round() as u8
+            };
         }
         Ok(())
     }
@@ -1137,7 +1246,7 @@ fn check_clip_memory(
     }
     if bytes > MAX_VECTOR_WORKING_BYTES {
         return Err(format!(
-            "vector page and clipping masks need {bytes} supersampled bytes, exceeding the {MAX_VECTOR_WORKING_BYTES}-byte limit"
+            "vector page, paint backdrop and clipping masks need {bytes} supersampled bytes, exceeding the {MAX_VECTOR_WORKING_BYTES}-byte limit"
         ));
     }
     Ok(())
@@ -1154,11 +1263,17 @@ fn finish_path(
     // operator paints. `n` ends the path without painting. The pending path is
     // not part of the saved graphics state; the resulting clip is.
     if let Some(rule) = pending_clip.take() {
-        check_clip_memory(raster.ink.len(), raster.clip_words() * 8, graphics, stack)?;
+        check_clip_memory(
+            raster.working_bytes(),
+            raster.clip_words() * 8,
+            graphics,
+            stack,
+        )?;
         let clip = Arc::new(raster.intersect_clip(path, rule)?);
         raster.clip = Some(Arc::clone(&clip));
         graphics.clip = Some(clip);
     }
+    raster.end_object();
     *path = PaintPath::default();
     Ok(())
 }
@@ -1302,12 +1417,48 @@ impl OutlineBuilder for GlyphOutline<'_> {
 /// invisible border are safe to omit. Other annotation appearances need a
 /// compositor and must not silently disappear.
 pub(super) fn check_page(doc: &Document, page: &Dictionary) -> anyhow::Result<()> {
-    use anyhow::ensure;
+    use anyhow::{Context, ensure};
     if page.has(b"UserUnit") {
         ensure!(
             page.get_deref(b"UserUnit", doc)?.as_float()? == 1.0,
             "non-default UserUnit is unsupported for vector pages"
         );
+    }
+    if page.has(b"Group") {
+        let group = page
+            .get_deref(b"Group", doc)
+            .and_then(Object::as_dict)
+            .context("vector page /Group must be a dictionary")?;
+        ensure!(
+            group.has(b"S"),
+            "vector page /Group requires /S /Transparency"
+        );
+        for (key, value) in group {
+            let value = doc
+                .dereference(value)
+                .with_context(|| {
+                    format!(
+                        "vector page /Group /{} cannot be resolved",
+                        String::from_utf8_lossy(key)
+                    )
+                })?
+                .1;
+            let supported = match key.as_slice() {
+                b"Type" => value.as_name().ok() == Some(b"Group".as_slice()),
+                b"S" => value.as_name().ok() == Some(b"Transparency".as_slice()),
+                b"CS" => value.as_name().ok() == Some(b"DeviceRGB".as_slice()),
+                b"K" => value.as_bool().ok() == Some(false),
+                // A page placed directly on the output medium is effectively
+                // isolated; its I flag is ignored (ISO 32000-1, Table 147).
+                b"I" => value.as_bool().is_ok(),
+                _ => false,
+            };
+            ensure!(
+                supported,
+                "vector page /Group /{} has unsupported transparency semantics",
+                String::from_utf8_lossy(key)
+            );
+        }
     }
     if page.has(b"Annots") {
         let annotations = page.get_deref(b"Annots", doc)?.as_array()?;
@@ -1479,6 +1630,7 @@ pub(super) fn render_page(
                 }
                 "S" => {
                     require_no_operands(&operation.operands, "S")?;
+                    raster.begin_object(graphics.stroke_alpha < 1.0, &graphics, &stack)?;
                     stroke_current_path(&mut raster, &path, &graphics)?;
                     finish_path(
                         &mut raster,
@@ -1491,6 +1643,7 @@ pub(super) fn render_page(
                 "s" => {
                     require_no_operands(&operation.operands, "s")?;
                     path.close()?;
+                    raster.begin_object(graphics.stroke_alpha < 1.0, &graphics, &stack)?;
                     stroke_current_path(&mut raster, &path, &graphics)?;
                     finish_path(
                         &mut raster,
@@ -1511,7 +1664,14 @@ pub(super) fn render_page(
                     } else {
                         FillRule::NonZero
                     };
+                    raster.begin_object(
+                        graphics.fill_alpha < 1.0
+                            || (op.starts_with(['B', 'b']) && graphics.stroke_alpha < 1.0),
+                        &graphics,
+                        &stack,
+                    )?;
                     raster.paint = graphics.fill;
+                    raster.paint_alpha = graphics.fill_alpha;
                     raster.fill(&path, rule)?;
                     if op.starts_with(['B', 'b']) {
                         stroke_current_path(&mut raster, &path, &graphics)?;
@@ -1536,6 +1696,38 @@ pub(super) fn render_page(
                 }
                 "BT" => {
                     require_no_operands(&operation.operands, "BT")?;
+                    // Alpha can change between glyphs. Capture the original
+                    // backdrop from the first glyph, even if it is opaque,
+                    // whenever this text object will use transparency.
+                    let translucent = graphics.fill_alpha < 1.0
+                        || graphics.stroke_alpha < 1.0
+                        || operations[operation_index + 1..]
+                            .iter()
+                            .take_while(|op| op.operator != "ET")
+                            .any(|op| {
+                                if op.operator != "gs" {
+                                    return false;
+                                }
+                                let [Object::Name(name)] = op.operands.as_slice() else {
+                                    return false;
+                                };
+                                let state = expanded
+                                    .states
+                                    .get(name)
+                                    .copied()
+                                    .or_else(|| page_ext_gstate(doc, page_id, name).ok());
+                                state.is_some_and(|state| {
+                                    [b"ca".as_slice(), b"CA".as_slice()].iter().any(|key| {
+                                        state.get(key).ok().is_some_and(|value| {
+                                            doc.dereference(value)
+                                                .ok()
+                                                .and_then(|(_, value)| number(value).ok())
+                                                != Some(1.0)
+                                        })
+                                    })
+                                })
+                            });
+                    raster.begin_object(translucent, &graphics, &stack)?;
                     in_text = true;
                     text.begin_object();
                     Ok(())
@@ -1548,6 +1740,7 @@ pub(super) fn render_page(
                         );
                     }
                     in_text = false;
+                    raster.end_object();
                     Ok(())
                 }
                 "BMC" => {
@@ -1678,7 +1871,14 @@ pub(super) fn render_page(
                         .images
                         .get(*index as usize)
                         .ok_or("invalid image binding")?;
-                    image_budget.paint(&mut raster, graphics.ctm, graphics.fill, doc, *source)
+                    image_budget.paint(
+                        &mut raster,
+                        graphics.ctm,
+                        graphics.fill,
+                        graphics.fill_alpha,
+                        doc,
+                        *source,
+                    )
                 }
                 "gs" => {
                     let [Object::Name(name)] = operation.operands.as_slice() else {
@@ -1688,7 +1888,7 @@ pub(super) fn render_page(
                         Some(state) => *state,
                         None => page_ext_gstate(doc, page_id, name)?,
                     };
-                    apply_opaque_ext_gstate(doc, state, name, &mut graphics)
+                    apply_ext_gstate(doc, state, name, &mut graphics)
                 }
                 "g" | "rg" | "k" => {
                     graphics.fill = device_color(&operation.operator, &operation.operands)?;
@@ -1776,6 +1976,7 @@ fn stroke_current_path(
     graphics: &GraphicsState,
 ) -> Result<(), String> {
     raster.paint = graphics.stroke;
+    raster.paint_alpha = graphics.stroke_alpha;
     let (width, dash, dash_phase) = page_space_stroke_parameters(graphics)?;
     raster.stroke(
         path,
@@ -2991,10 +3192,10 @@ fn page_ext_gstate<'a>(
 
 /// ISO 32000-1, 8.4.5 (Table 58): entries are optional and cumulative.
 /// A producer can set line geometry through `gs` instead of `w/J/j/M/d`.
-/// Explicit opaque transparency defaults are equivalent to the initial
-/// graphics state; other transparency and device-dependent operations still
-/// refuse, rather than silently changing the page's appearance.
-fn apply_opaque_ext_gstate(
+/// Constant opacity uses the Normal blend mode (11.6.4.4). Other transparency
+/// and device-dependent operations still refuse rather than silently changing
+/// the page's appearance.
+fn apply_ext_gstate(
     doc: &Document,
     state: &Dictionary,
     name: &[u8],
@@ -3035,13 +3236,24 @@ fn apply_opaque_ext_gstate(
                     graphics.dash_phase = phase;
                     Ok(())
                 }
-                b"CA" | b"ca" if one_number(operands, "alpha constant")? == 1.0 => Ok(()),
+                b"CA" | b"ca" => {
+                    let alpha = one_number(operands, "alpha constant")?;
+                    if !(0.0..=1.0).contains(&alpha) {
+                        return Err("alpha constant must be in [0, 1]".to_owned());
+                    }
+                    if key == b"CA" {
+                        graphics.stroke_alpha = alpha;
+                    } else {
+                        graphics.fill_alpha = alpha;
+                    }
+                    Ok(())
+                }
                 b"BM" if value.as_name().is_ok_and(|name| name == b"Normal") => Ok(()),
                 b"SMask" if value.as_name().is_ok_and(|name| name == b"None") => Ok(()),
                 b"SA" | b"AIS" | b"OP" | b"op" if value.as_bool().is_ok_and(|v| !v) => Ok(()),
                 b"TK" if value.as_bool().is_ok_and(|v| v) => Ok(()),
                 b"OPM" if value.as_i64().is_ok_and(|v| v == 0) => Ok(()),
-                _ => Err("unsupported value for the opaque vector renderer".to_owned()),
+                _ => Err("unsupported graphics-state value for the vector renderer".to_owned()),
             }
         })();
         result.map_err(|error| {
@@ -4122,15 +4334,12 @@ mod tests {
     }
 
     #[test]
-    fn ext_gstate_with_unimplemented_paint_semantics_refuses_in_context() {
+    fn fill_alpha_does_not_change_strokes_or_escape_q_restore() {
         let pages = PdfPages::from_bytes(&type1c_pdf(true)).expect("open constructed PDF");
-        let error = pages.render(0).expect_err("fill alpha must not be ignored");
-        let message = error.to_string();
-        assert!(message.contains("operation 1 (gs)"), "{message}");
-        assert!(
-            message.contains("key /ca") && message.contains("unsupported"),
-            "{message}"
-        );
+        let opaque = PdfPages::from_bytes(&type1c_pdf(false)).unwrap();
+        // The fixture changes only ca inside q/Q, draws a stroke there, then
+        // fills glyphs after Q. Neither operation inherits that fill alpha.
+        assert_eq!(pages.render(0).unwrap(), opaque.render(0).unwrap());
     }
 
     fn pdf_with_states(mut doc: Document, states: Dictionary, content: &[u8]) -> Vec<u8> {
@@ -4175,6 +4384,221 @@ mod tests {
             actual.render_for_ocr(0).unwrap(),
             reference.render_for_ocr(0).unwrap()
         );
+    }
+
+    fn alpha_page(states: Dictionary, content: &[u8]) -> RgbImage {
+        let bytes = pdf_with_states(
+            Document::load_mem(&type1c_pdf(false)).unwrap(),
+            states,
+            content,
+        );
+        PdfPages::from_bytes(&bytes)
+            .unwrap()
+            .render(0)
+            .unwrap()
+            .into_rgb8()
+    }
+
+    #[test]
+    fn constant_alpha_blends_separate_objects_in_paint_order() {
+        let image = alpha_page(
+            dictionary! { "Half" => dictionary! { "ca" => 0.5 } },
+            b"0 0 1 rg 0 0 100 100 re f
+              /Half gs 1 0 0 rg 10 10 60 60 re f 40 40 50 50 re f",
+        );
+        assert_eq!(image.get_pixel(5, 50).0, [0, 0, 255]);
+        assert_eq!(image.get_pixel(20, 50).0, [128, 0, 128]);
+        assert_eq!(image.get_pixel(50, 50).0, [192, 0, 64]);
+    }
+
+    #[test]
+    fn page_rgb_transparency_group_preserves_non_knockout_compositing() {
+        let states = dictionary! { "Half" => dictionary! { "ca" => 0.5 } };
+        let content = b"/Half gs 10 10 60 60 re f 40 40 50 50 re f";
+        let reference = alpha_page(states.clone(), content);
+        assert_eq!(reference.get_pixel(20, 50).0, [128; 3]);
+        assert_eq!(reference.get_pixel(50, 50).0, [64; 3]);
+        for isolated in [None, Some(false), Some(true)] {
+            let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+            let page = doc.get_pages()[&1];
+            let mut group = dictionary! { "S" => "Transparency" };
+            if let Some(isolated) = isolated {
+                let color_space = doc.add_object(Object::Name(b"DeviceRGB".to_vec()));
+                let knockout = doc.add_object(Object::Boolean(false));
+                group.set("Type", "Group");
+                group.set("CS", color_space);
+                group.set("K", knockout);
+                group.set("I", isolated);
+            }
+            let group = doc.add_object(group);
+            doc.get_dictionary_mut(page).unwrap().set("Group", group);
+            let bytes = pdf_with_states(doc, states.clone(), content);
+            let actual = PdfPages::from_bytes(&bytes).unwrap().render(0).unwrap();
+            assert_eq!(actual.into_rgb8(), reference, "I={isolated:?}");
+        }
+    }
+
+    #[test]
+    fn page_group_refuses_knockout_and_unsupported_blending_spaces() {
+        for group in [
+            dictionary! { "S" => "Transparency", "K" => true },
+            dictionary! { "S" => "Transparency", "CS" => "DeviceCMYK" },
+            dictionary! { "S" => "Transparency", "CS" => vec![Object::Name(b"ICCBased".to_vec()), Object::Null] },
+            dictionary! { "S" => "Transparency", "I" => 1 },
+            dictionary! { "S" => "Transparency", "Type" => "Other" },
+            dictionary! { "S" => "Other" },
+            dictionary! { "K" => false },
+        ] {
+            let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+            let page = doc.get_pages()[&1];
+            doc.get_dictionary_mut(page).unwrap().set("Group", group);
+            let bytes = pdf_with_states(
+                doc,
+                dictionary! { "Half" => dictionary! { "ca" => 0.5 } },
+                b"/Half gs 10 10 60 60 re f 40 40 50 50 re f",
+            );
+            let pages = PdfPages::from_bytes(&bytes).unwrap();
+            for result in [pages.render(0), pages.render_for_ocr(0)] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("/Group"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn translucent_stroke_is_atomic_across_subpaths_caps_and_joins() {
+        let image = alpha_page(
+            dictionary! { "Half" => dictionary! { "CA" => 0.5 } },
+            b"/Half gs 1 0 0 RG 10 w 1 J 1 j
+              10 50 m 90 50 l 50 10 m 50 90 l
+              20 20 m 20 80 l 80 80 l S",
+        );
+        for (x, y) in [(50, 50), (30, 50), (20, 50), (20, 20), (50, 20)] {
+            assert_eq!(image.get_pixel(x, y).0, [255, 128, 128], "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn combined_translucent_fill_stroke_knocks_out_fill_under_the_stroke() {
+        let states = dictionary! { "Alpha" => dictionary! { "ca" => 0.5, "CA" => 0.25 } };
+        let prefix = b"/Alpha gs 1 0 0 rg 0 0 1 RG 10 w ";
+        for operator in ["B", "B*", "b", "b*"] {
+            let content = [
+                prefix.as_slice(),
+                format!("20 20 60 60 re {operator}").as_bytes(),
+            ]
+            .concat();
+            let combined = alpha_page(states.clone(), &content);
+            assert_eq!(combined.get_pixel(50, 50).0, [255, 128, 128]);
+            for (x, y) in [(17, 50), (22, 50), (20, 20)] {
+                assert_eq!(
+                    combined.get_pixel(x, y).0,
+                    [191, 191, 255],
+                    "{operator} {x},{y}"
+                );
+            }
+        }
+        let separate = alpha_page(
+            states,
+            &[prefix.as_slice(), b"20 20 60 60 re f 20 20 60 60 re S"].concat(),
+        );
+        assert_eq!(separate.get_pixel(17, 50).0, [191, 191, 255]);
+        assert_eq!(separate.get_pixel(22, 50).0, [191, 96, 160]);
+
+        let zero_stroke = alpha_page(
+            dictionary! { "Clear" => dictionary! { "CA" => 0 } },
+            b"0 0 1 rg 0 0 100 100 re f
+              /Clear gs 1 0 0 rg 10 w 20 20 60 60 re B",
+        );
+        assert_eq!(zero_stroke.get_pixel(50, 50).0, [255, 0, 0]);
+        assert_eq!(zero_stroke.get_pixel(22, 50).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn translucent_text_knocks_out_overlapping_glyphs_across_alpha_changes() {
+        let states = dictionary! { "Half" => dictionary! { "ca" => 0.5 } };
+        let once = alpha_page(
+            states.clone(),
+            b"/Half gs BT /F1 20 Tf 1 0 0 1 20 60 Tm <00> Tj ET",
+        );
+        assert!(once.pixels().any(|pixel| pixel.0 == [128; 3]));
+        let overlapping = alpha_page(
+            states.clone(),
+            b"/Half gs BT /F1 20 Tf 1 0 0 1 20 60 Tm <00> Tj
+              1 0 0 1 20 60 Tm <00> Tj ET",
+        );
+        assert_eq!(
+            overlapping, once,
+            "TK=true makes the whole text object atomic"
+        );
+        let late_alpha = alpha_page(
+            states.clone(),
+            b"BT /F1 20 Tf 1 0 0 1 20 60 Tm <00> Tj
+              /Half gs 1 0 0 1 20 60 Tm <00> Tj ET",
+        );
+        assert_eq!(
+            late_alpha, once,
+            "the backdrop predates the opaque first glyph"
+        );
+        let separate = alpha_page(
+            states,
+            b"/Half gs BT /F1 20 Tf 1 0 0 1 20 60 Tm <00> Tj ET
+              BT 1 0 0 1 20 60 Tm <00> Tj ET",
+        );
+        assert!(separate.pixels().any(|pixel| pixel.0 == [64; 3]));
+        assert_ne!(separate, once, "ET ends the knockout group");
+    }
+
+    #[test]
+    fn alpha_state_is_cumulative_dereferenced_clipped_and_scoped() {
+        let base = type1c_pdf(false);
+        let mut doc = Document::load_mem(&base).unwrap();
+        let half = doc.add_object(Object::Real(0.5));
+        let states = dictionary! {
+            "Half" => dictionary! { "ca" => half },
+            "Clear" => dictionary! { "ca" => 0 },
+            "Stroke" => dictionary! { "CA" => 0.25 },
+        };
+        let content = b"/Half gs /Stroke gs
+            q 0 0 50 100 re W n 0 0 100 100 re f Q
+            q /Clear gs 0 0 100 100 re f Q
+            60 10 20 20 re f";
+        let image = PdfPages::from_bytes(&pdf_with_states(doc, states, content))
+            .unwrap()
+            .render(0)
+            .unwrap()
+            .into_luma8();
+        assert_eq!(image.get_pixel(20, 50)[0], 128);
+        assert_eq!(image.get_pixel(70, 50)[0], 255);
+        assert_eq!(image.get_pixel(70, 80)[0], 128);
+    }
+
+    #[test]
+    fn paint_backdrop_is_reused_and_counted_with_live_clipping_masks() {
+        let graphics = GraphicsState::default();
+        let mut raster =
+            SupersampledRaster::new([0., 0., 8., 8.], true, Resolution::PagePoints).unwrap();
+        raster.begin_object(false, &graphics, &[]).unwrap();
+        assert!(
+            raster.backdrop.is_none(),
+            "opaque pages need no extra buffer"
+        );
+        raster.begin_object(true, &graphics, &[]).unwrap();
+        raster.paint_alpha = 0.5;
+        raster.mark(0, 0).unwrap();
+        raster.mark(0, 0).unwrap();
+        assert_eq!(&raster.ink[..3], &[127; 3]);
+        let bytes = raster.working_bytes();
+        let original = raster.backdrop.as_ref().unwrap().samples.as_ptr();
+        raster.end_object();
+        raster.begin_object(true, &graphics, &[]).unwrap();
+        raster.mark(0, 0).unwrap();
+        assert_eq!(&raster.ink[..3], &[191; 3]);
+        assert_eq!(raster.backdrop.as_ref().unwrap().samples.as_ptr(), original);
+        assert_eq!(raster.working_bytes(), bytes);
+        let available = MAX_VECTOR_WORKING_BYTES as usize - bytes;
+        check_clip_memory(bytes, available, &graphics, &[]).unwrap();
+        assert!(check_clip_memory(bytes, available + 1, &graphics, &[]).is_err());
     }
 
     #[test]
@@ -4264,6 +4688,37 @@ mod tests {
     }
 
     #[test]
+    fn form_alpha_uses_local_state_and_restores_the_caller() {
+        let base = type1c_pdf(false);
+        let mut doc = Document::load_mem(&base).unwrap();
+        let page = doc.get_pages()[&1];
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "ExtGState" => dictionary! { "Alpha" => dictionary! { "ca" => 0.25 } },
+                },
+            },
+            b"/Alpha gs 10 10 30 30 re f".to_vec(),
+        ));
+        resources.set("XObject", dictionary! { "Box" => form });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let bytes = pdf_with_states(
+            doc,
+            dictionary! { "Alpha" => dictionary! { "ca" => 0.5 } },
+            b"/Alpha gs /Box Do 60 10 30 30 re f",
+        );
+        let pages = PdfPages::from_bytes(&bytes).unwrap();
+        let image = pages.render(0).unwrap().into_luma8();
+        assert_eq!(image.get_pixel(20, 80)[0], 191);
+        assert_eq!(image.get_pixel(70, 80)[0], 128);
+    }
+
+    #[test]
     fn ext_gstate_rejects_malformed_and_unimplemented_paint_parameters() {
         let base = type1c_pdf(false);
         for (key, value) in [
@@ -4280,8 +4735,9 @@ mod tests {
                 "D",
                 Object::Array(vec![Object::Array(vec![1.into(); 65]), 0.into()]),
             ),
-            ("CA", Object::Real(0.5)),
-            ("ca", Object::Real(0.0)),
+            ("CA", Object::Real(1.01)),
+            ("ca", Object::Real(-0.01)),
+            ("ca", Object::Boolean(false)),
             ("BM", Object::Name(b"Multiply".to_vec())),
             ("SMask", Object::Dictionary(Dictionary::new())),
             ("SA", Object::Boolean(true)),
@@ -4308,17 +4764,20 @@ mod tests {
                 "{error}"
             );
         }
-        for value in [Object::Real(f32::INFINITY), Object::Real(f32::NAN)] {
-            let state = dictionary! { "LW" => value };
-            assert!(
-                apply_opaque_ext_gstate(
-                    &Document::new(),
-                    &state,
-                    b"NonFinite",
-                    &mut GraphicsState::default(),
-                )
-                .is_err()
-            );
+        for key in ["LW", "CA", "ca"] {
+            for value in [Object::Real(f32::INFINITY), Object::Real(f32::NAN)] {
+                let mut state = Dictionary::new();
+                state.set(key, value);
+                assert!(
+                    apply_ext_gstate(
+                        &Document::new(),
+                        &state,
+                        b"NonFinite",
+                        &mut GraphicsState::default(),
+                    )
+                    .is_err()
+                );
+            }
         }
     }
 }

@@ -200,6 +200,65 @@ fn opaque_graphics_states_keep_outlined_text_and_scans_in_the_ocr_raster() {
     }
 }
 
+#[test]
+fn translucent_paths_and_images_reach_ocr_but_zero_alpha_stays_blank() {
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    for opacity in [0.0, 0.5] {
+        let mut doc = Document::load_mem(MIXED).unwrap();
+        let page = doc.get_pages()[&1];
+        let parent = doc
+            .get_dictionary(page)
+            .unwrap()
+            .get(b"Parent")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        doc.get_dictionary_mut(parent)
+            .unwrap()
+            .get_mut(b"Resources")
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(
+                "ExtGState",
+                dictionary! { "Fade" => dictionary! { "ca" => Object::Real(opacity) } },
+            );
+        let content = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q /Fade gs 0 g
+              10 10 2 12 re 18 10 2 12 re 12 15 6 2 re f
+              q 40 0 0 40 45 40 cm /Scan Do Q Q"
+                .to_vec(),
+        ));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Contents", content);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let pdf = PdfPages::from_bytes(&bytes).unwrap();
+        assert_eq!(pdf.extract_text(0).unwrap(), "");
+        let mut calls = 0;
+        let text = pdf
+            .extract_text_or_ocr(0, |raster| {
+                calls += 1;
+                let raster = raster.into_rgb8();
+                assert_eq!(raster.dimensions(), (417, 417));
+                assert_eq!(raster[(46, 350)].0, [128; 3]);
+                assert!((160..=190).contains(&raster[(230, 120)][0]));
+                Ok("faded H and scan".into())
+            })
+            .unwrap();
+        if opacity == 0.0 {
+            assert_eq!(calls, 0, "fully invisible paint must not invoke OCR");
+            assert!(text.is_empty());
+        } else {
+            assert_eq!(calls, 1);
+            assert_eq!(text, "faded H and scan");
+        }
+    }
+}
+
 #[cfg(feature = "native")]
 mod cli {
     use std::fs::File;
