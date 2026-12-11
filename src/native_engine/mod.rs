@@ -2361,6 +2361,19 @@ pub fn model_resolution_search_dirs() -> Vec<PathBuf> {
     model_search_dirs()
 }
 
+/// One recognized TrOMR staff, with the exact model-native semantic stream
+/// associated with its original detection index and page-space bounding box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicStaffResult {
+    /// 0-based detection index, including any intervening skipped staves.
+    pub index: usize,
+    /// Page-space `(x, y, width, height)` of the recognized staff.
+    pub bbox: tromr::StaffBBox,
+    /// The unmodified merged extended-PrIMuS stream. `+` separates events,
+    /// `|` joins chord members, and printed accidentals remain as decoded.
+    pub semantic: String,
+}
+
 /// Staff-level metadata from a TrOMR full-page music forward (bd-av64.2):
 /// what the staff detector found and what the per-staff recognition did with
 /// it. Surfaced through [`OcrModel::take_music_meta`] so the CLI can emit
@@ -2368,12 +2381,45 @@ pub fn model_resolution_search_dirs() -> Vec<PathBuf> {
 /// shared `(text, w, h)` forward contract.
 #[derive(Debug, Clone)]
 pub struct MusicPageMeta {
-    /// `(detection index, page-space bbox)` per RECOGNIZED staff, top-to-bottom.
-    pub staves: Vec<(usize, tromr::StaffBBox)>,
+    /// Recognized staves, top-to-bottom, including their raw semantic streams.
+    pub staves: Vec<MusicStaffResult>,
     /// Staves that failed per-staff recognition (index, bbox, reason).
     pub skips: Vec<tromr::StaffSkip>,
     /// Annotate-only musical-sanity observations (bd-av64.5).
     pub warnings: Vec<tromr::MusicWarning>,
+}
+
+/// Finish the page returned by the recognizer without discarding the native
+/// streams. Single-staff XML is retained byte-for-byte; multiple staves use the
+/// existing partwise emitter. This boundary needs no model or image processing.
+fn assemble_tromr_page(page: tromr::PageRecognition) -> FocrResult<(String, MusicPageMeta)> {
+    let single_staff = page.staves.len() == 1;
+    let mut single_xml = None;
+    let mut staves = Vec::with_capacity(page.staves.len());
+    for (index, result, bbox) in page.staves {
+        if single_staff {
+            single_xml = Some(result.musicxml);
+        }
+        staves.push(MusicStaffResult {
+            index,
+            bbox,
+            semantic: result.semantic,
+        });
+    }
+    let semantics: Vec<String> = staves.iter().map(|staff| staff.semantic.clone()).collect();
+    let warnings = tromr::sanity_warnings(&semantics);
+    let xml = match single_xml {
+        Some(xml) => xml,
+        None => tromr::staves_to_musicxml(&semantics)?,
+    };
+    Ok((
+        xml,
+        MusicPageMeta {
+            staves,
+            skips: page.skips,
+            warnings,
+        },
+    ))
 }
 
 /// What OneChart's number head says about a page: the one signal in that lane
@@ -5463,6 +5509,11 @@ impl OcrModel {
 
     fn forward_tromr(&self, img: &image::DynamicImage) -> FocrResult<(String, u32, u32)> {
         use image::GenericImageView;
+        // A failed forward must not leave a previous page's semantic evidence
+        // available as though it came from this image.
+        if let Ok(mut slot) = self.music_meta.lock() {
+            *slot = None;
+        }
         let t = Instant::now();
         let (w, h) = img.dimensions();
         let tk = self.tromr_tokenizer()?;
@@ -5493,40 +5544,16 @@ impl OcrModel {
                 .map(|(_, r, _)| r.semantic.len())
                 .sum::<usize>()
         ));
-        let semantics: Vec<String> = page
-            .staves
-            .iter()
-            .map(|(_, r, _)| r.semantic.clone())
-            .collect();
-        let warnings = tromr::sanity_warnings(&semantics);
-        for w in &warnings {
+        let (xml, meta) = assemble_tromr_page(page)?;
+        for w in &meta.warnings {
             timing_log(&format!(
                 "  tromr.sanity {} part {} measure {}: {}",
                 w.kind, w.part, w.measure, w.detail
             ));
         }
         if let Ok(mut slot) = self.music_meta.lock() {
-            *slot = Some(MusicPageMeta {
-                staves: page.staves.iter().map(|(i, _, b)| (*i, *b)).collect(),
-                skips: page.skips.clone(),
-                warnings,
-            });
+            *slot = Some(meta);
         }
-        let xml = if page.staves.len() == 1 {
-            page.staves
-                .into_iter()
-                .next()
-                .expect("one staff")
-                .1
-                .musicxml
-        } else {
-            let semantics: Vec<String> = page
-                .staves
-                .into_iter()
-                .map(|(_, r, _)| r.semantic)
-                .collect();
-            tromr::staves_to_musicxml(&semantics)?
-        };
         Ok((xml, w, h))
     }
 
@@ -8954,6 +8981,74 @@ mod tests {
                 half: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn music_page_assembly_preserves_semantics_and_sparse_detection_indices() {
+        let semantics = [
+            "clef-G2+keySignature-DM+timeSignature-4/4+note-F4_quarter|note-A4_quarter+nonote_eighth+note-C5N_eighth+barline",
+            "clef-F4+keySignature-DM+timeSignature-4/4+rest-quarter+note-F3#_quarter+note-F3_quarter+barline",
+        ];
+        let page = tromr::PageRecognition {
+            staves: vec![
+                (
+                    0,
+                    tromr::MusicResult {
+                        semantic: semantics[0].to_owned(),
+                        musicxml: tromr::semantic_to_musicxml(semantics[0]).expect("first staff"),
+                    },
+                    (5, 10, 800, 100),
+                ),
+                (
+                    2,
+                    tromr::MusicResult {
+                        semantic: semantics[1].to_owned(),
+                        musicxml: tromr::semantic_to_musicxml(semantics[1]).expect("third staff"),
+                    },
+                    (7, 300, 790, 100),
+                ),
+            ],
+            skips: vec![tromr::StaffSkip {
+                index: 1,
+                bbox: (6, 150, 1600, 90),
+                reason: "width guard".into(),
+            }],
+        };
+        let expected_xml =
+            tromr::staves_to_musicxml(&semantics.map(str::to_owned)).expect("partwise XML");
+        let (xml, meta) = assemble_tromr_page(page).expect("page assembly");
+        assert_eq!(xml, expected_xml, "the primary output stays unchanged");
+        assert_eq!(meta.staves.len(), 2);
+        assert_eq!(meta.staves[0].index, 0);
+        assert_eq!(meta.staves[0].bbox, (5, 10, 800, 100));
+        assert_eq!(meta.staves[0].semantic.as_bytes(), semantics[0].as_bytes());
+        assert_eq!(meta.staves[1].index, 2);
+        assert_eq!(meta.staves[1].bbox, (7, 300, 790, 100));
+        assert_eq!(meta.staves[1].semantic.as_bytes(), semantics[1].as_bytes());
+        assert_eq!(meta.skips[0].index, 1);
+        assert_eq!(meta.skips[0].reason, "width guard");
+    }
+
+    #[test]
+    fn music_page_assembly_keeps_single_staff_xml_and_model_abstentions() {
+        let semantic = "clef-G2+nonote_quarter+rest-quarter+barline";
+        let xml = tromr::semantic_to_musicxml(semantic).expect("single-staff XML");
+        let page = tromr::PageRecognition {
+            staves: vec![(
+                0,
+                tromr::MusicResult {
+                    semantic: semantic.to_owned(),
+                    musicxml: xml.clone(),
+                },
+                (0, 0, 800, 100),
+            )],
+            skips: Vec::new(),
+        };
+        let (actual_xml, meta) = assemble_tromr_page(page).expect("single-staff assembly");
+        assert_eq!(actual_xml.as_bytes(), xml.as_bytes());
+        assert_eq!(meta.staves[0].semantic.as_bytes(), semantic.as_bytes());
+        assert!(meta.staves[0].semantic.contains("nonote_quarter"));
+        assert!(meta.skips.is_empty());
     }
 
     #[test]

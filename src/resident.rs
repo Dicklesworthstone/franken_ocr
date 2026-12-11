@@ -51,7 +51,8 @@ use crate::error::{
 use crate::native_engine::got::{FrameColor, Region};
 use crate::native_engine::tromr::{MusicWarning, StaffBBox, StaffSkip};
 use crate::native_engine::{
-    ChartPageMeta, DecodeOverrides, DecodeReport, ModelIdentity, MusicPageMeta, PreprocessOverrides,
+    ChartPageMeta, DecodeOverrides, DecodeReport, ModelIdentity, MusicPageMeta, MusicStaffResult,
+    PreprocessOverrides,
 };
 use crate::{LayoutSpan, OcrEngine, RecognizedDocument};
 
@@ -435,7 +436,13 @@ fn music_to_wire(meta: &MusicPageMeta) -> Value {
     let staves: Vec<Value> = meta
         .staves
         .iter()
-        .map(|(index, bbox)| json!({ "index": index, "bbox": bbox_to_wire(*bbox) }))
+        .map(|staff| {
+            json!({
+                "index": staff.index,
+                "bbox": bbox_to_wire(staff.bbox),
+                "semantic": staff.semantic,
+            })
+        })
         .collect();
     let skips: Vec<Value> = meta
         .skips
@@ -472,7 +479,15 @@ fn music_from_wire(value: &Value) -> Option<MusicPageMeta> {
     let list = |key: &str| value.get(key).and_then(Value::as_array);
     let staves = list("staves")?
         .iter()
-        .map(|staff| Some((uint(staff, "index")?, bbox_from_wire(staff.get("bbox")?)?)))
+        .map(|staff| {
+            Some(MusicStaffResult {
+                index: uint(staff, "index")?,
+                bbox: bbox_from_wire(staff.get("bbox")?)?,
+                // Older daemons did not preserve the native stream. Falling
+                // back inline is the only way to return the complete result.
+                semantic: text(staff, "semantic")?,
+            })
+        })
         .collect::<Option<Vec<_>>>()?;
     let skips = list("skips")?
         .iter()
@@ -845,11 +860,19 @@ fn reply_from_wire(line: &[u8]) -> FocrResult<Option<ResidentReply>> {
                 Err(_) => return Ok(None),
             },
         };
+        let model = model_from_reply(&reply);
         let music = match reply.get("music").map(music_from_wire) {
             None => None,
             Some(Some(music)) => Some(music),
             Some(None) => return Ok(None),
         };
+        if model
+            .as_ref()
+            .is_some_and(|model| model.model_id == "tromr")
+            && music.is_none()
+        {
+            return Ok(None);
+        }
         let chart = match reply.get("chart").map(chart_from_wire) {
             None => None,
             Some(Some(chart)) => Some(chart),
@@ -862,7 +885,7 @@ fn reply_from_wire(line: &[u8]) -> FocrResult<Option<ResidentReply>> {
                 layout,
             },
             report,
-            model: model_from_reply(&reply),
+            model,
             music,
             chart,
         }));
@@ -1748,7 +1771,18 @@ mod tests {
 
     fn sample_music() -> MusicPageMeta {
         MusicPageMeta {
-            staves: vec![(0, (1, 2, 3, 4)), (2, (5, 6, 7, 8))],
+            staves: vec![
+                MusicStaffResult {
+                    index: 0,
+                    bbox: (1, 2, 3, 4),
+                    semantic: "clef-G2+keySignature-DM+note-F4#_quarter|note-A4_quarter+nonote_quarter+barline".into(),
+                },
+                MusicStaffResult {
+                    index: 2,
+                    bbox: (5, 6, 7, 8),
+                    semantic: "clef-F4+note-C3N_half+barline".into(),
+                },
+            ],
             skips: vec![StaffSkip {
                 index: 1,
                 bbox: (9, 10, 11, 12),
@@ -1777,6 +1811,11 @@ mod tests {
         let back = music_from_wire(&wire).expect("the wire shape parses");
         assert_eq!(music_to_wire(&back), wire);
         assert_eq!(back.staves, sample_music().staves);
+        assert_eq!(back.staves[1].index, 2);
+        assert_eq!(
+            back.staves[0].semantic.as_bytes(),
+            sample_music().staves[0].semantic.as_bytes()
+        );
         assert_eq!(back.skips[0].reason, "width guard");
         assert_eq!(back.warnings[1].kind, "key_mismatch");
     }
@@ -1786,6 +1825,8 @@ mod tests {
         let wire = music_to_wire(&sample_music());
         for (pointer, broken) in [
             ("/staves/0/bbox", json!([1, 2, 3])),
+            ("/staves/0/semantic", json!(7)),
+            ("/staves/1/semantic", Value::Null),
             ("/skips/0/reason", json!(7)),
             ("/warnings/0/kind", json!("no_such_warning")),
             ("/warnings/1/part", json!(-1)),
@@ -1794,6 +1835,12 @@ mod tests {
             *bad.pointer_mut(pointer).expect(pointer) = broken;
             assert!(music_from_wire(&bad).is_none(), "{pointer}");
         }
+        let mut legacy = wire;
+        legacy["staves"][0]
+            .as_object_mut()
+            .expect("staff object")
+            .remove("semantic");
+        assert!(music_from_wire(&legacy).is_none());
         assert!(music_from_wire(&json!({ "staves": [] })).is_none());
     }
 
@@ -1832,12 +1879,40 @@ mod tests {
     #[test]
     fn a_served_run_reports_music_it_can_read_and_otherwise_runs_inline() {
         let served = |music: Value| {
-            let reply = json!({ "ok": true, "markdown": "m", "raw": "r", "music": music });
+            let reply = json!({
+                "ok": true, "model_id": "tromr", "markdown": "m", "raw": "r", "music": music,
+            });
             reply_from_wire(reply.to_string().as_bytes()).unwrap()
         };
         let reply = served(music_to_wire(&sample_music())).expect("a whole reply");
+        assert_eq!(reply.document.markdown, "m");
+        assert_eq!(reply.document.raw, "r");
         assert_eq!(reply.music.expect("music").staves.len(), 2);
         assert!(served(json!({ "staves": 1 })).is_none());
+
+        let mut malformed = music_to_wire(&sample_music());
+        malformed["staves"][0]["semantic"] = json!(["note-C4_quarter"]);
+        assert!(
+            served(malformed).is_none(),
+            "semantic tokens must be a string"
+        );
+
+        let mut legacy = music_to_wire(&sample_music());
+        legacy["staves"][1]
+            .as_object_mut()
+            .expect("staff object")
+            .remove("semantic");
+        assert!(served(legacy).is_none(), "missing semantics runs inline");
+
+        let missing = json!({
+            "ok": true, "model_id": "tromr", "markdown": "m", "raw": "r",
+        });
+        assert!(
+            reply_from_wire(missing.to_string().as_bytes())
+                .unwrap()
+                .is_none(),
+            "a TrOMR reply without all music metadata runs inline"
+        );
 
         let plain = json!({ "ok": true, "markdown": "m", "raw": "r" });
         let reply = reply_from_wire(plain.to_string().as_bytes()).unwrap();

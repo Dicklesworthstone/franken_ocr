@@ -14,6 +14,25 @@ use crate::{FocrError, FocrResult, Half, PageResult, StreamedPage};
 
 pub(crate) const FORMAT: &str = "focr.page-results.v1";
 
+/// One independently decoded page, before an optional Unlimited-OCR resume
+/// seal. Music evidence belongs to this page and does not affect non-music rows.
+fn independent_page_row(
+    step: PageStep,
+    doc: &RecognizedDocument,
+    size: (u32, u32),
+    music: Option<&crate::native_engine::MusicPageMeta>,
+) -> Value {
+    let mut row = json!({"event":"page","status":"decoded","source_page":step.source_page,
+        "half":step.half.map(Half::as_str),"input_index":step.index+1,
+        "markdown":doc.markdown,"raw":doc.raw,"width":size.0,"height":size.1,
+        "layout":doc.layout.iter().map(LayoutSpan::to_json).collect::<Vec<_>>() });
+    if let Some(music) = music {
+        row["staves"] = crate::cli::music_meta_to_json(music);
+        row["warnings"] = crate::cli::music_warnings_to_json(music);
+    }
+    row
+}
+
 struct Stream {
     reusable: crate::page_resume::ReplayPages,
     file: File,
@@ -188,11 +207,9 @@ impl PageResults {
         doc: &RecognizedDocument,
         size: (u32, u32),
         resume: Option<(&str, &crate::native_engine::DecodeReport)>,
+        music: Option<&crate::native_engine::MusicPageMeta>,
     ) {
-        let mut row = json!({"event":"page","status":"decoded","source_page":step.source_page,
-            "half":step.half.map(Half::as_str),"input_index":step.index+1,
-            "markdown":doc.markdown,"raw":doc.raw,"width":size.0,"height":size.1,
-            "layout":doc.layout.iter().map(LayoutSpan::to_json).collect::<Vec<_>>() });
+        let mut row = independent_page_row(step, doc, size, music);
         if let Some((raster, report)) = resume {
             crate::page_resume::seal(&mut row, raster, report);
         }
@@ -332,6 +349,72 @@ mod tests {
     }
 
     #[test]
+    fn independent_music_rows_keep_exact_evidence_on_its_source_page() {
+        let semantic = " clef-G2+note-F4N_quarter|note-A4_quarter+nonote_eighth+barline\n";
+        let music = crate::native_engine::MusicPageMeta {
+            staves: vec![crate::native_engine::MusicStaffResult {
+                index: 1,
+                bbox: (4, 120, 800, 90),
+                semantic: semantic.into(),
+            }],
+            skips: vec![crate::native_engine::tromr::StaffSkip {
+                index: 0,
+                bbox: (4, 10, 800, 90),
+                reason: "decode budget".into(),
+            }],
+            warnings: vec![crate::native_engine::tromr::MusicWarning {
+                kind: "underfull_bar",
+                part: 1,
+                measure: 2,
+                detail: "incomplete measure".into(),
+            }],
+        };
+        let doc = RecognizedDocument {
+            markdown: "<score-partwise/>".into(),
+            raw: "<score-partwise/>".into(),
+            layout: Vec::new(),
+        };
+        let row = independent_page_row(
+            PageStep {
+                index: 9,
+                source_page: 4,
+                half: Some(Half::Right),
+            },
+            &doc,
+            (808, 220),
+            Some(&music),
+        );
+        assert_eq!(row["source_page"], 4);
+        assert_eq!(row["input_index"], 10);
+        assert_eq!(row["half"], "right");
+        assert_eq!(row["raw"], doc.raw);
+        assert_eq!(row["staves"][0]["staff"], 1);
+        assert_eq!(row["staves"][0]["status"], "skipped");
+        assert!(row["staves"][0].get("semantic").is_none());
+        assert_eq!(row["staves"][1]["staff"], 2);
+        assert_eq!(
+            row["staves"][1]["semantic"].as_str().unwrap().as_bytes(),
+            semantic.as_bytes()
+        );
+        assert_eq!(row["warnings"][0]["part"], 1);
+        let back: Value = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(back, row);
+        let next = independent_page_row(
+            PageStep {
+                index: 10,
+                source_page: 5,
+                half: None,
+            },
+            &doc,
+            (808, 220),
+            None,
+        );
+        assert_eq!(next["source_page"], 5);
+        assert!(next.get("staves").is_none());
+        assert!(next.get("warnings").is_none());
+    }
+
+    #[test]
     fn mapped_and_unmapped_records_are_visible_before_the_writer_closes() {
         let dir = std::env::temp_dir().join(format!("focr-page-results-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -359,6 +442,7 @@ mod tests {
             },
             &page,
             (80, 100),
+            None,
             None,
         );
         let live = rows(&path);

@@ -281,7 +281,10 @@
   ],
   "event_fields": {
     "music_warning": {
-      "optional": [],
+      "optional": [
+        "source_page",
+        "half"
+      ],
       "required": [
         "schema_version",
         "event",
@@ -364,7 +367,10 @@
     },
     "staff": {
       "optional": [
-        "reason"
+        "reason",
+        "semantic",
+        "source_page",
+        "half"
       ],
       "required": [
         "schema_version",

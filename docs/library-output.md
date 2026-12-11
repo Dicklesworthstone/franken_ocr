@@ -133,6 +133,45 @@ as `&#x27;` as written. The markup is not validated and table cells are not sepa
 spans. Cells on a ruled scan can contain long dot leaders, and a bad decode can leave
 empty cells or stray tokens at the end of a table.
 
+## TrOMR music results
+
+TrOMR image recognition returns MusicXML as its primary text output. After each
+successful recognition, `OcrModel::take_music_meta()` returns the staff results
+for that image; `OcrEngine::take_music_page_meta()` exposes the same metadata in
+the `native` feature. Taking it consumes the metadata. Embedders processing images
+in a loop should drain any prior metadata before each attempt and take the new
+metadata immediately after a successful recognition.
+
+`MusicPageMeta::staves` contains `MusicStaffResult` records, in detection order:
+
+| Field | Meaning |
+|---|---|
+| `index` | Original 0-based staff detection index. Skipped staves leave gaps. |
+| `bbox` | Page-space `(x, y, width, height)` for that staff. |
+| `semantic` | Exact merged extended-PrIMuS token string produced by TrOMR. |
+
+The raw stream preserves `+` event separators, `|` chord groups, printed
+accidentals and model abstentions such as `nonote_quarter`. It is kept unchanged
+when MusicXML resolves sounding pitches or renders an abstention as a rest.
+Consumers can score the recognition or produce another notation format without
+running the model again. These records describe detected staff bands; they do
+not infer systems, voices or cross-staff beat alignment.
+
+The staff record replaces the earlier `(index, bbox)` tuple in the Rust API.
+Callers should use `.index` and `.bbox` and can now read `.semantic`. The JSON
+contract remains additive: successful `staves[]` entries gain `semantic`;
+skipped entries carry `reason` and have no semantic string. `MusicWarning::part`
+is still the 1-based MusicXML part number among recognized staves, which can
+differ from the detection index when a staff was skipped.
+
+For `focr ocr --json`, a single image carries top-level `staves`; independent
+PDF, TIFF and image-directory reads carry each page's staff results in
+`pages[].staves`, beside its source page and optional spread half. Robot `staff`
+events carry the same semantic strings; document `staff` and `music_warning`
+events also identify `source_page` and, for a split spread, `half`. Plain text,
+MusicXML and `--raw` keep their existing output. `ocr-batch` does not yet export
+this staff metadata.
+
 ## Confidence
 
 There is no per-span confidence, and version 1 does not promise one. The number the

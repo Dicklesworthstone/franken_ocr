@@ -178,7 +178,7 @@ mod tests {
         let image = image::DynamicImage::new_rgb8(3, 4);
         let digest = raster_sha256(&image);
         let stream = open("a").unwrap();
-        stream.independent(step, &doc, (3, 4), Some((&digest, &stopped())));
+        stream.independent(step, &doc, (3, 4), Some((&digest, &stopped())), None);
         let mut limited = stopped();
         limited.finish_reason = FinishReason::Length;
         stream.independent(
@@ -186,6 +186,7 @@ mod tests {
             &doc,
             (3, 4),
             Some((&digest, &limited)),
+            None,
         );
         drop(stream);
         let before = std::fs::read(&file).unwrap();

@@ -1459,21 +1459,7 @@ impl Recognition {
                 let pages: Vec<serde_json::Value> = match &document.pages {
                     DocumentPageList::Layouts(layouts) => layouts
                         .iter()
-                        .map(|p| {
-                            let mut page = serde_json::json!({
-                                "page": p.page,
-                                "layout": layout_to_json(&p.layout),
-                            });
-                            // Split-spread halves carry their side; unsplit
-                            // pages keep the exact pre-bd-av64.11 shape (no key).
-                            if let Some(half) = p.half {
-                                page["half"] = serde_json::json!(half);
-                            }
-                            if raw {
-                                page["raw"] = p.raw.as_str().into();
-                            }
-                            page
-                        })
+                        .map(|page| document_page_layout_json(page, raw))
                         .collect(),
                     DocumentPageList::Read(pages) => pages
                         .iter()
@@ -2670,27 +2656,12 @@ fn run_ocr_inner(
         print_run_warnings(&run_warnings);
     }
 
-    // Staff-level metadata from a TrOMR music forward (bd-av64.2): consumed
-    // once per run; None for every non-music run.
+    // Single-image TrOMR metadata. Document pages consume and report their
+    // own metadata before the next page, so none leaks into this run-level slot.
     let music_meta = resident_music.or_else(|| engine.take_music_page_meta());
     if robot_mode && let Some(meta) = &music_meta {
-        let total = meta.staves.len() + meta.skips.len();
-        for (index, bbox) in &meta.staves {
-            emit(&robot::staff_event(*index, total, *bbox, "ok", None));
-        }
-        for skip in &meta.skips {
-            emit(&robot::staff_event(
-                skip.index,
-                total,
-                skip.bbox,
-                "skipped",
-                Some(&skip.reason),
-            ));
-        }
-        for w in &meta.warnings {
-            emit(&robot::music_warning_event(
-                w.kind, w.part, w.measure, &w.detail,
-            ));
+        for event in music_page_events(meta, None) {
+            emit(&event);
         }
     }
     if !robot_mode
@@ -2919,7 +2890,7 @@ fn print_run_warning(warning: &native_engine::RunWarning) {
 /// The `--json` `warnings` array for a music run (bd-av64.5): annotate-only
 /// musical-sanity observations, machine-stable kinds. Absent for non-music
 /// runs.
-fn music_warnings_to_json(meta: &native_engine::MusicPageMeta) -> serde_json::Value {
+pub(crate) fn music_warnings_to_json(meta: &native_engine::MusicPageMeta) -> serde_json::Value {
     serde_json::Value::Array(
         meta.warnings
             .iter()
@@ -2935,17 +2906,19 @@ fn music_warnings_to_json(meta: &native_engine::MusicPageMeta) -> serde_json::Va
     )
 }
 
-fn music_meta_to_json(meta: &native_engine::MusicPageMeta) -> serde_json::Value {
+pub(crate) fn music_meta_to_json(meta: &native_engine::MusicPageMeta) -> serde_json::Value {
     let mut entries: Vec<(usize, serde_json::Value)> = meta
         .staves
         .iter()
-        .map(|(index, bbox)| {
+        .map(|staff| {
+            let bbox = staff.bbox;
             (
-                *index,
+                staff.index,
                 serde_json::json!({
-                    "staff": index + 1,
+                    "staff": staff.index + 1,
                     "bbox": [bbox.0, bbox.1, bbox.2, bbox.3],
                     "status": "ok",
+                    "semantic": staff.semantic,
                 }),
             )
         })
@@ -2963,6 +2936,62 @@ fn music_meta_to_json(meta: &native_engine::MusicPageMeta) -> serde_json::Value 
         .collect();
     entries.sort_by_key(|(index, _)| *index);
     serde_json::Value::Array(entries.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Staff and sanity events for one image. A document page supplies its exact
+/// source identity; a single-image run keeps the existing unpaged event shape.
+fn music_page_events(
+    meta: &native_engine::MusicPageMeta,
+    page: Option<PageStep>,
+) -> Vec<serde_json::Value> {
+    let total = meta.staves.len() + meta.skips.len();
+    let mut staves: Vec<_> = meta
+        .staves
+        .iter()
+        .map(|staff| {
+            (
+                staff.index,
+                robot::staff_event(
+                    staff.index,
+                    total,
+                    staff.bbox,
+                    "ok",
+                    None,
+                    Some(&staff.semantic),
+                ),
+            )
+        })
+        .chain(meta.skips.iter().map(|skip| {
+            (
+                skip.index,
+                robot::staff_event(
+                    skip.index,
+                    total,
+                    skip.bbox,
+                    "skipped",
+                    Some(&skip.reason),
+                    None,
+                ),
+            )
+        }))
+        .collect();
+    staves.sort_by_key(|(index, _)| *index);
+    let mut events: Vec<_> = staves
+        .into_iter()
+        .map(|(_, event)| event)
+        .chain(meta.warnings.iter().map(|warning| {
+            robot::music_warning_event(warning.kind, warning.part, warning.measure, &warning.detail)
+        }))
+        .collect();
+    if let Some(page) = page {
+        for event in &mut events {
+            event["source_page"] = page.source_page.into();
+            if let Some(half) = page.half {
+                event["half"] = half.as_str().into();
+            }
+        }
+    }
+    events
 }
 
 /// How a run reads its input, the key of the mode-default table (D25).
@@ -3434,6 +3463,44 @@ struct DocumentPageLayout {
     raw: String,
     /// The page's parsed layout spans (labels + pixel bounding boxes).
     layout: Vec<crate::native_engine::LayoutSpan>,
+    /// Staff results for this page only, including the exact model semantics.
+    music: Option<native_engine::MusicPageMeta>,
+}
+
+fn document_page_layout_json(page: &DocumentPageLayout, raw: bool) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "page": page.page,
+        "layout": layout_to_json(&page.layout),
+    });
+    if let Some(half) = page.half {
+        value["half"] = half.into();
+    }
+    if raw {
+        value["raw"] = page.raw.as_str().into();
+    }
+    if let Some(music) = &page.music {
+        value["staves"] = music_meta_to_json(music);
+        value["warnings"] = music_warnings_to_json(music);
+    }
+    value
+}
+
+type IndependentPageRead = (
+    native_engine::RecognizedDocument,
+    (u32, u32),
+    Option<native_engine::MusicPageMeta>,
+);
+
+/// Drain metadata on both sides of one attempted page read. In particular,
+/// an error must not leave evidence for the next page or the final run output.
+fn recognize_page_with_music<T>(
+    recognize: impl FnOnce() -> FocrResult<T>,
+    mut take_music: impl FnMut() -> Option<native_engine::MusicPageMeta>,
+) -> FocrResult<(T, Option<native_engine::MusicPageMeta>)> {
+    drop(take_music());
+    let outcome = recognize();
+    let music = take_music();
+    outcome.map(|value| (value, music))
 }
 
 /// What a document's run adds to its report (U2-D4, U2-D5).
@@ -4083,6 +4150,7 @@ fn recognize_document_pages(
     let opened = std::cell::Cell::new(Some(source));
     let noun = page_noun(request);
     let (source, read, ends) = recognize_with_autodownload(request, run.robot_mode, |model| {
+        drop(engine.take_music_page_meta());
         let mut source = attempt_source(&opened, request, page_results)?;
         let page_count = source.source_len();
         let bar = progress::Progress::new("ocr", source.len(), run.show_progress);
@@ -4100,21 +4168,26 @@ fn recognize_document_pages(
                 let saved = replay
                     .as_mut()
                     .and_then(|pages| pages.remove(&((step.index + 1) as u64)));
-                let doc = if let (Some(row), Some(digest)) = (saved, raster.as_deref()) {
+                let (doc, music) = if let (Some(row), Some(digest)) = (saved, raster.as_deref()) {
                     let (doc, report) = crate::page_resume::restore(row, step, digest, size)?;
                     saved_report = Some(report);
-                    doc
+                    // Independent replay is admitted only for Unlimited-OCR
+                    // models, so no TrOMR evidence can be lost on this path.
+                    (doc, None)
                 } else {
-                    match model {
-                        Some(m) => engine.recognize_dynamic_with_layout_model(m, image),
-                        None => engine.recognize_dynamic_with_layout(image),
-                    }?
+                    recognize_page_with_music(
+                        || match model {
+                            Some(m) => engine.recognize_dynamic_with_layout_model(m, image),
+                            None => engine.recognize_dynamic_with_layout(image),
+                        },
+                        || engine.take_music_page_meta(),
+                    )?
                 };
                 *evidence.borrow_mut() = Some((raster, saved_report));
-                Ok((doc, size))
+                Ok((doc, size, music))
             },
             &mut page_progress(run, &bar, noun, page_count, page_results),
-            |step, (doc, size)| {
+            |step, (doc, size, music)| {
                 let (raster, restored) = evidence.take().expect("a completed page read");
                 let report = restored.or_else(|| {
                     (verified || run.paged_model.is_some())
@@ -4126,7 +4199,7 @@ fn recognize_document_pages(
                         .as_ref()
                         .is_none_or(|r| r.pages.is_some_and(|pages| pages.bodies > 0));
                 if include && let Some(results) = page_results {
-                    results.independent(step, doc, *size, raster.as_deref().zip(report.as_ref()));
+                    results.independent(step, doc, *size, raster.as_deref().zip(report.as_ref()), music.as_ref());
                 }
                 let decision = match report {
                     Some(report) if run.paged_model.is_some() => ends.record(step, report),
@@ -4138,6 +4211,20 @@ fn recognize_document_pages(
                 };
                 if run.robot_mode && decision.include {
                     emit(&decoded_source_page(step, &doc.raw));
+                    if let Some(music) = music {
+                        for event in music_page_events(music, Some(step)) {
+                            emit(&event);
+                        }
+                    }
+                } else if decision.include && let Some(music) = music
+                    && !music.warnings.is_empty()
+                {
+                    bar.note(&format!(
+                        "[focr] page {}{}: {} musical-sanity warning(s) — annotated in the MusicXML",
+                        step.source_page,
+                        step.half.map(|half| format!(" ({})", half.as_str())).unwrap_or_default(),
+                        music.warnings.len(),
+                    ));
                 }
                 decision
             },
@@ -4157,7 +4244,7 @@ fn recognize_document_pages(
 
 fn assemble_independent_pages(
     source: &PageSource,
-    read: crate::page_source::PagesRead<(native_engine::RecognizedDocument, (u32, u32))>,
+    read: crate::page_source::PagesRead<IndependentPageRead>,
     figures: Option<&FigurePlan>,
 ) -> (DocumentRecognition, DocumentFigures) {
     // Keep only the decode and its source dimensions through the retryable
@@ -4168,7 +4255,7 @@ fn assemble_independent_pages(
     let mut raw = String::new();
     let mut pages = Vec::with_capacity(read.pages.len());
     for page in read.pages {
-        let (mut doc, (w, h)) = page.value;
+        let (mut doc, (w, h), music) = page.value;
         if error.is_none()
             && let Some(writer) = &mut writer
         {
@@ -4194,6 +4281,7 @@ fn assemble_independent_pages(
             half: page.half.map(Half::as_str),
             raw: doc.raw,
             layout: doc.layout,
+            music,
         });
     }
     (
@@ -7775,6 +7863,7 @@ mod tests {
                 half: None,
                 raw: "page one".to_string(),
                 layout: vec![],
+                music: None,
             }]),
         });
         assert_eq!(rec.text(false), "md");
@@ -7847,7 +7936,7 @@ mod tests {
                         raw: "raw kept page".into(),
                         layout: Vec::new(),
                     };
-                    Ok((doc, (image.width(), image.height())))
+                    Ok((doc, (image.width(), image.height()), None))
                 },
                 &mut |_| {},
                 |_, _| PageDecision::COMPLETE,
@@ -7992,7 +8081,18 @@ mod tests {
     #[test]
     fn music_meta_json_interleaves_in_detection_order() {
         let meta = native_engine::MusicPageMeta {
-            staves: vec![(0, (0, 10, 800, 100)), (2, (0, 300, 800, 100))],
+            staves: vec![
+                native_engine::MusicStaffResult {
+                    index: 0,
+                    bbox: (0, 10, 800, 100),
+                    semantic: "clef-G2+note-F4N_quarter+barline".into(),
+                },
+                native_engine::MusicStaffResult {
+                    index: 2,
+                    bbox: (0, 300, 800, 100),
+                    semantic: "clef-F4+nonote-half|note-C3_half".into(),
+                },
+            ],
             skips: vec![native_engine::tromr::StaffSkip {
                 index: 1,
                 bbox: (0, 150, 800, 90),
@@ -8005,15 +8105,186 @@ mod tests {
         assert_eq!(arr.len(), 3);
         assert_eq!(arr[0]["staff"], 1);
         assert_eq!(arr[0]["status"], "ok");
+        assert_eq!(arr[0]["semantic"], meta.staves[0].semantic);
         assert!(arr[0].get("reason").is_none());
         assert_eq!(arr[1]["staff"], 2);
         assert_eq!(arr[1]["status"], "skipped");
+        assert!(arr[1].get("semantic").is_none());
         assert!(
             arr[1]["reason"].as_str().unwrap_or("").contains("1280"),
             "skip carries the reason"
         );
         assert_eq!(arr[2]["staff"], 3);
+        assert_eq!(arr[2]["semantic"], meta.staves[1].semantic);
         assert_eq!(arr[2]["bbox"], serde_json::json!([0, 300, 800, 100]));
+    }
+
+    fn music_page_evidence(semantic: &str) -> native_engine::MusicPageMeta {
+        native_engine::MusicPageMeta {
+            staves: vec![native_engine::MusicStaffResult {
+                index: 1,
+                bbox: (4, 120, 800, 90),
+                semantic: semantic.into(),
+            }],
+            skips: vec![native_engine::tromr::StaffSkip {
+                index: 0,
+                bbox: (4, 10, 800, 90),
+                reason: "staff decode exceeded its budget".into(),
+            }],
+            warnings: vec![native_engine::tromr::MusicWarning {
+                kind: "underfull_bar",
+                part: 1,
+                measure: 2,
+                detail: "recognized part has an incomplete measure".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn music_page_events_keep_source_halves_and_detection_order() {
+        let semantic = "clef-G2+note-F4N_quarter|note-A4_quarter+nonote_eighth+barline";
+        let meta = music_page_evidence(semantic);
+        for half in [None, Some(Half::Left), Some(Half::Right)] {
+            let events = music_page_events(
+                &meta,
+                Some(PageStep {
+                    index: 9,
+                    source_page: 4,
+                    half,
+                }),
+            );
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0]["staff"], 1);
+            assert_eq!(events[0]["status"], "skipped");
+            assert_eq!(events[0]["total"], 2);
+            assert!(events[0].get("semantic").is_none());
+            assert_eq!(events[1]["staff"], 2);
+            assert_eq!(events[1]["status"], "ok");
+            assert_eq!(events[1]["semantic"], semantic);
+            assert_eq!(events[1]["bbox"], serde_json::json!([4, 120, 800, 90]));
+            assert_eq!(events[2]["event"], "music_warning");
+            // The warning names the first recognized MusicXML part; it must
+            // not be renumbered to the second detected staff.
+            assert_eq!(events[2]["part"], 1);
+            assert_eq!(events[2]["measure"], 2);
+            for event in events {
+                assert_eq!(event["source_page"], 4);
+                match half {
+                    Some(half) => assert_eq!(event["half"], half.as_str()),
+                    None => assert!(event.get("half").is_none()),
+                }
+            }
+        }
+        for event in music_page_events(&meta, None) {
+            assert!(event.get("source_page").is_none());
+            assert!(event.get("half").is_none());
+        }
+    }
+
+    #[test]
+    fn document_music_json_is_per_page_and_independent_of_raw_flag() {
+        let semantics = [
+            "clef-G2+note-F4N_quarter|note-A4_quarter+barline",
+            "clef-F4+note-C3_half+nonote_eighth+barline",
+        ];
+        for (half, semantic) in ["left", "right"].into_iter().zip(semantics) {
+            let page = DocumentPageLayout {
+                page: 7,
+                half: Some(half),
+                raw: format!("<score-partwise><!-- {half} --></score-partwise>"),
+                layout: vec![native_engine::LayoutSpan {
+                    label: "staff".into(),
+                    boxes: vec![[4, 120, 804, 210]],
+                    level: None,
+                    text: None,
+                }],
+                music: Some(music_page_evidence(semantic)),
+            };
+            let plain = document_page_layout_json(&page, false);
+            let raw = document_page_layout_json(&page, true);
+            for value in [&plain, &raw] {
+                assert_eq!(value["page"], 7);
+                assert_eq!(value["half"], half);
+                assert_eq!(
+                    value["layout"][0]["boxes"][0],
+                    serde_json::json!([4, 120, 804, 210])
+                );
+                assert_eq!(value["staves"][0]["status"], "skipped");
+                assert!(value["staves"][0].get("semantic").is_none());
+                assert_eq!(value["staves"][1]["semantic"], semantic);
+                assert_eq!(value["warnings"][0]["part"], 1);
+            }
+            assert!(plain.get("raw").is_none());
+            assert_eq!(raw["raw"], page.raw);
+            let round_trip: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(&plain).unwrap()).unwrap();
+            assert_eq!(round_trip, plain);
+        }
+        let ordinary = document_page_layout_json(
+            &DocumentPageLayout {
+                page: 8,
+                half: None,
+                raw: "ordinary text".into(),
+                layout: Vec::new(),
+                music: None,
+            },
+            false,
+        );
+        assert_eq!(ordinary, serde_json::json!({"page": 8, "layout": []}));
+    }
+
+    #[test]
+    fn page_music_capture_drains_failed_pages_and_prior_evidence() {
+        let slot = std::cell::RefCell::new(Some(music_page_evidence("previous page")));
+        let (value, captured) = recognize_page_with_music(
+            || {
+                assert!(
+                    slot.borrow().is_none(),
+                    "clear the previous page before decoding"
+                );
+                slot.replace(Some(music_page_evidence("current page")));
+                Ok(42)
+            },
+            || slot.take(),
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(captured.unwrap().staves[0].semantic, "current page");
+        assert!(
+            slot.borrow().is_none(),
+            "successful metadata is consumed once"
+        );
+
+        let failed = recognize_page_with_music::<()>(
+            || {
+                slot.replace(Some(music_page_evidence("incomplete failed page")));
+                Err(FocrError::InputDecode("page cannot be serialized".into()))
+            },
+            || slot.take(),
+        );
+        assert!(matches!(failed, Err(FocrError::InputDecode(_))));
+        assert!(
+            slot.borrow().is_none(),
+            "a skipped page leaves no stale evidence"
+        );
+        let (_, captured) = recognize_page_with_music(|| Ok(()), || slot.take()).unwrap();
+        assert!(
+            captured.is_none(),
+            "a later non-music page inherits nothing"
+        );
+
+        let cancelled = recognize_page_with_music::<()>(
+            || {
+                slot.replace(Some(music_page_evidence("cancelled page")));
+                Err(FocrError::Cancelled)
+            },
+            || slot.take(),
+        );
+        assert!(matches!(cancelled, Err(FocrError::Cancelled)));
+        assert!(
+            slot.borrow().is_none(),
+            "the final run slot is empty after cancellation"
+        );
     }
 
     #[test]
@@ -8187,7 +8458,7 @@ mod tests {
                         raw: raw.into(),
                         layout: native_engine::postprocess::parse_layout(raw, w, h),
                     };
-                    Ok((doc, (w, h)))
+                    Ok((doc, (w, h), None))
                 },
                 &mut |_| {},
             )
@@ -8280,6 +8551,7 @@ mod tests {
                     page: 1,
                     half: None,
                     raw: "p1".to_string(),
+                    music: None,
                     layout: vec![native_engine::LayoutSpan {
                         label: "text".to_string(),
                         boxes: vec![[0, 0, 5, 5]],
@@ -8292,6 +8564,7 @@ mod tests {
                     half: None,
                     raw: "p2".to_string(),
                     layout: vec![],
+                    music: None,
                 },
             ]),
         });

@@ -155,11 +155,11 @@ pub fn event_fields() -> Value {
         },
         "staff": {
             "required": ["schema_version", "event", "staff", "total", "bbox", "status"],
-            "optional": ["reason"],
+            "optional": ["reason", "semantic", "source_page", "half"],
         },
         "music_warning": {
             "required": ["schema_version", "event", "kind", "part", "measure", "detail"],
-            "optional": [],
+            "optional": ["source_page", "half"],
         },
         "run_complete": {
             "required": ["schema_version", "event", "markdown"],
@@ -476,13 +476,15 @@ pub fn document_page_skipped_event(page: usize, err: &FocrError, model_id: &str)
 /// detector found `total` staves; this staff either recognized into the
 /// MusicXML (`status: "ok"`) or was skipped with a reason. Additive to the
 /// v1 event set (a consumer ignoring unknown kinds is unaffected), matching
-/// the `page` precedent from bd-fck1.
+/// the `page` precedent from bd-fck1. A recognized staff carries the exact
+/// model-native `semantic` stream; skipped staves never carry one.
 pub fn staff_event(
     index: usize,
     total: usize,
     bbox: (usize, usize, usize, usize),
     status: &str,
     reason: Option<&str>,
+    semantic: Option<&str>,
 ) -> Value {
     let mut event = serde_json::json!({
         "schema_version": ROBOT_SCHEMA_VERSION,
@@ -494,6 +496,11 @@ pub fn staff_event(
     });
     if let Some(reason) = reason {
         event["reason"] = serde_json::json!(reason);
+    }
+    if status == "ok"
+        && let Some(semantic) = semantic
+    {
+        event["semantic"] = serde_json::json!(semantic);
     }
     event
 }
@@ -521,16 +528,29 @@ mod tests {
     /// bbox array, status, and a reason only when skipped.
     #[test]
     fn staff_event_shapes_ok_and_skipped() {
-        let ok = staff_event(0, 5, (0, 292, 1168, 115), "ok", None);
+        let semantic = "clef-G2+note-F4#_quarter|note-A4_quarter+nonote_eighth+barline";
+        let ok = staff_event(0, 5, (0, 292, 1168, 115), "ok", None, Some(semantic));
         assert_eq!(ok["event"], "staff");
         assert_eq!(ok["staff"], 1);
         assert_eq!(ok["total"], 5);
         assert_eq!(ok["bbox"], serde_json::json!([0, 292, 1168, 115]));
         assert_eq!(ok["status"], "ok");
+        assert_eq!(
+            ok["semantic"].as_str().unwrap().as_bytes(),
+            semantic.as_bytes()
+        );
         assert!(ok.get("reason").is_none());
-        let skip = staff_event(3, 5, (0, 663, 1168, 114), "skipped", Some("1280 clamp"));
+        let skip = staff_event(
+            3,
+            5,
+            (0, 663, 1168, 114),
+            "skipped",
+            Some("1280 clamp"),
+            Some("must not attach stale evidence to a skip"),
+        );
         assert_eq!(skip["staff"], 4);
         assert_eq!(skip["reason"], "1280 clamp");
+        assert!(skip.get("semantic").is_none());
         assert!(EVENT_KINDS.contains(&"staff"), "schema advertises staff");
     }
 
