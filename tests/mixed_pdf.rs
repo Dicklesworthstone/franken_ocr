@@ -259,6 +259,68 @@ fn translucent_paths_and_images_reach_ocr_but_zero_alpha_stays_blank() {
     }
 }
 
+#[test]
+fn text_outline_clipping_masks_the_scan_in_the_complete_ocr_raster() {
+    use lopdf::{Document, Stream, dictionary};
+
+    let make_pdf = |content: &[u8]| {
+        let mut doc = Document::load_mem(MIXED).unwrap();
+        let page = doc.get_pages()[&1];
+        let stream = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Contents", stream);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        PdfPages::from_bytes(&bytes).unwrap()
+    };
+    let clipped = make_pdf(
+        b"q BT /F1 70 Tf 7 Tr 10 20 Td (H) Tj ET
+          q 100 0 0 100 0 0 cm /Scan Do Q Q 90 0 10 10 re f",
+    );
+    let preview = clipped.render(0).unwrap();
+    assert_eq!((preview.width(), preview.height()), (100, 100));
+    let actual = clipped.render_for_ocr(0).unwrap().into_luma8();
+    let silhouette = make_pdf(b"BT /F1 70 Tf 10 20 Td (H) Tj ET")
+        .render_for_ocr(0)
+        .unwrap()
+        .into_luma8();
+    // An ordinary clip forces full-page composition instead of returning the
+    // scan's native 2x2 pixel buffer through the scan-only fast path.
+    let scan = make_pdf(b"q 0 0 100 100 re W n 100 0 0 100 0 0 cm /Scan Do Q")
+        .render_for_ocr(0)
+        .unwrap()
+        .into_luma8();
+    let restored = make_pdf(b"90 0 10 10 re f")
+        .render_for_ocr(0)
+        .unwrap()
+        .into_luma8();
+    assert_eq!(actual.dimensions(), (417, 417));
+    for oracle in [&silhouette, &scan, &restored] {
+        assert_eq!(oracle.dimensions(), actual.dimensions());
+    }
+    let mut clipped_samples = 0;
+    for (index, &pixel) in actual.as_raw().iter().enumerate() {
+        // At this OCR resolution the renderer uses one coverage sample per
+        // pixel. The clipped scan must match both the actual glyph silhouette
+        // and its image samples exactly; Tr 7 must paint no black letter ink.
+        let expected = if restored.as_raw()[index] == 0 {
+            0
+        } else if silhouette.as_raw()[index] == 0 {
+            clipped_samples += 1;
+            scan.as_raw()[index]
+        } else {
+            assert_eq!(silhouette.as_raw()[index], 255);
+            255
+        };
+        assert_eq!(pixel, expected, "OCR sample {index}");
+    }
+    assert!(
+        clipped_samples > 1000,
+        "the clipped scan must remain visible"
+    );
+}
+
 #[cfg(feature = "native")]
 mod cli {
     use std::fs::File;

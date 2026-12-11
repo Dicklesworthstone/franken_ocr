@@ -568,7 +568,11 @@ renderer’s bounded memory budget with the page and its clipping masks.
 Vector clipping paths use nonzero or even-odd winding (`W`/`W*`), intersect with
 the active clip, and survive graphics-state save/restore. Clipping applies to
 fills, strokes, and embedded glyphs on the same antialiased sample grid; saved
-clips share bounded coverage buffers.
+clips share bounded coverage buffers. Text rendering modes 4–7 also accumulate
+glyph outlines into a nonzero clipping path at the end of the text object (`ET`),
+including glyph holes and transformed text. This lets subsequent paths and images
+paint through the letter shapes. Text clipping shares the renderer's memory budget
+and follows the existing graphics-state and Form scopes.
 Nested vector Form XObjects apply their own transforms and clipping boxes, resolve fonts and graphics states from their resources, and restore the caller’s state on return.
 Rendering respects the visible page box and page rotation. An
 unsupported paint operator, font, or annotation appearance produces a diagnostic

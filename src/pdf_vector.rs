@@ -507,6 +507,7 @@ struct TextRenderContext<'a> {
     text: &'a mut TextState,
     raster: &'a mut SupersampledRaster,
     budget: &'a mut RenderBudget,
+    clip: &'a mut TextClip,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -515,23 +516,291 @@ enum TextPaint {
     Stroke,
     FillStroke,
     Invisible,
+    FillClip,
+    StrokeClip,
+    FillStrokeClip,
+    Clip,
+}
+
+impl TextPaint {
+    fn fills(self) -> bool {
+        matches!(
+            self,
+            Self::Fill | Self::FillStroke | Self::FillClip | Self::FillStrokeClip
+        )
+    }
+
+    fn strokes(self) -> bool {
+        matches!(
+            self,
+            Self::Stroke | Self::FillStroke | Self::StrokeClip | Self::FillStrokeClip
+        )
+    }
+
+    fn clips(self) -> bool {
+        matches!(
+            self,
+            Self::FillClip | Self::StrokeClip | Self::FillStrokeClip | Self::Clip
+        )
+    }
+}
+
+/// Text clips are a single nonzero path, accumulated until ET (ISO 32000-1,
+/// 9.3.6). Keeping the outlines, rather than unioning per-glyph masks, preserves
+/// holes and cancellation between oppositely wound glyphs. They are already in
+/// page coordinates, so later text matrices cannot move earlier glyphs.
+#[derive(Default)]
+struct TextClip {
+    active: bool,
+    path: PaintPath,
+    point_count: usize,
+    point_bytes: usize,
+    available_bytes: usize,
+    mask_bytes: usize,
+}
+
+impl TextClip {
+    fn begin(
+        raster: &SupersampledRaster,
+        graphics: &GraphicsState,
+        stack: &[(GraphicsState, PersistentTextState)],
+    ) -> Result<Self, String> {
+        // q/Q and path operators are prohibited within BT/ET. The backdrop
+        // has already been reserved for any alpha change in this text object,
+        // so page/backdrop/live-mask storage stays constant until ET.
+        let used = check_clip_memory(raster.working_bytes(), 0, graphics, stack)?;
+        Ok(Self {
+            active: graphics.text_paint.clips(),
+            available_bytes: MAX_VECTOR_WORKING_BYTES as usize - used,
+            mask_bytes: raster.clip_words() * size_of::<u64>(),
+            ..Self::default()
+        })
+    }
+
+    fn required_bytes(
+        &self,
+        point_bytes: usize,
+        point_count: usize,
+        contour_capacity: usize,
+        temporary_headers: usize,
+    ) -> Result<usize, String> {
+        // Each edge can cross a scanline at most once. Reserve that upper
+        // bound plus an equally sized allowance for stable-sort scratch.
+        // Device conversion happens in place at ET, without a second path.
+        point_count
+            .checked_mul(2 * size_of::<(f64, i32)>())
+            .and_then(|scratch| scratch.checked_add(point_bytes))
+            .and_then(|bytes| {
+                contour_capacity
+                    .checked_mul(size_of::<Contour>())
+                    .and_then(|headers| bytes.checked_add(headers))
+            })
+            .and_then(|bytes| bytes.checked_add(temporary_headers))
+            .and_then(|bytes| bytes.checked_add(self.mask_bytes))
+            .ok_or_else(|| "text clipping memory count overflow".to_owned())
+    }
+
+    fn check_bytes(&self, bytes: usize) -> Result<(), String> {
+        if bytes > self.available_bytes {
+            return Err(format!(
+                "text clipping needs {bytes} additional bytes but only {} remain within the {MAX_VECTOR_WORKING_BYTES}-byte vector working limit",
+                self.available_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_glyph_paint(&self, glyph: &PaintPath, paints: bool) -> Result<(), String> {
+        let overflow = || "text clipping memory count overflow".to_owned();
+        let mut bytes = self
+            .point_bytes
+            .checked_add(
+                self.path
+                    .contours
+                    .capacity()
+                    .checked_mul(size_of::<Contour>())
+                    .ok_or_else(overflow)?,
+            )
+            .ok_or_else(overflow)?;
+        bytes = glyph
+            .contours
+            .capacity()
+            .checked_mul(size_of::<Contour>())
+            .and_then(|headers| bytes.checked_add(headers))
+            .ok_or_else(overflow)?;
+        let mut points = 0usize;
+        for contour in &glyph.contours {
+            bytes = contour
+                .points
+                .capacity()
+                .checked_mul(size_of::<Point>())
+                .and_then(|storage| bytes.checked_add(storage))
+                .ok_or_else(overflow)?;
+            points = points
+                .checked_add(contour.points.len())
+                .ok_or_else(overflow)?;
+        }
+        if paints {
+            // Before any painting, account for retained clips plus this glyph
+            // and the existing fill converter's transient allocations: up to
+            // 2N device points, 2N crossings, and 2N sort scratch entries. Vec
+            // growth/minimum capacities and the fixed, <=4-point stroke-join
+            // polygon are covered by the per-contour and fixed allowances.
+            let scratch = points
+                .checked_mul(2 * size_of::<Point>() + 4 * size_of::<(f64, i32)>())
+                .and_then(|scratch| {
+                    glyph
+                        .contours
+                        .len()
+                        .checked_mul(4 * size_of::<Point>() + 2 * size_of::<Vec<Point>>())
+                        .and_then(|headers| scratch.checked_add(headers))
+                })
+                .and_then(|scratch| scratch.checked_add(1024))
+                .ok_or_else(overflow)?;
+            bytes = bytes.checked_add(scratch).ok_or_else(overflow)?;
+        }
+        self.check_bytes(bytes)
+    }
+
+    fn append(&mut self, glyph: PaintPath) -> Result<(), String> {
+        if glyph.contours.is_empty() {
+            return Ok(());
+        }
+        let contours = self
+            .path
+            .contours
+            .len()
+            .checked_add(glyph.contours.len())
+            .ok_or_else(|| "text clipping contour count overflow".to_owned())?;
+        let segments = self
+            .path
+            .segment_count
+            .checked_add(glyph.segment_count)
+            .ok_or_else(|| "text clipping segment count overflow".to_owned())?;
+        if contours > MAX_VECTOR_CONTOURS || segments > MAX_VECTOR_PATH_SEGMENTS {
+            return Err("text clipping exceeds the vector path complexity limits".to_owned());
+        }
+        let mut point_count = self.point_count;
+        let mut point_bytes = self.point_bytes;
+        for contour in &glyph.contours {
+            point_count = point_count
+                .checked_add(contour.points.len())
+                .ok_or_else(|| "text clipping point count overflow".to_owned())?;
+            point_bytes = contour
+                .points
+                .capacity()
+                .checked_mul(size_of::<Point>())
+                .and_then(|bytes| point_bytes.checked_add(bytes))
+                .ok_or_else(|| "text clipping memory count overflow".to_owned())?;
+        }
+        let old_capacity = self.path.contours.capacity();
+        let mut capacity = old_capacity;
+        let mut temporary_headers = glyph.contours.capacity() * size_of::<Contour>();
+        if contours > old_capacity {
+            capacity = contours
+                .max(old_capacity.saturating_mul(2))
+                .min(MAX_VECTOR_CONTOURS);
+            temporary_headers += old_capacity * size_of::<Contour>();
+        }
+        let mut needed =
+            self.required_bytes(point_bytes, point_count, capacity, temporary_headers)?;
+        if needed > self.available_bytes && capacity > contours {
+            // Do not refuse a valid clip just because geometric Vec growth
+            // would reserve unnecessary contour slots near the memory limit.
+            capacity = contours;
+            needed = self.required_bytes(point_bytes, point_count, capacity, temporary_headers)?;
+        }
+        self.check_bytes(needed)?;
+        if capacity > old_capacity {
+            self.path
+                .contours
+                .try_reserve_exact(capacity - self.path.contours.len())
+                .map_err(|_| "cannot allocate bounded text clipping contours".to_owned())?;
+            self.check_bytes(self.required_bytes(
+                point_bytes,
+                point_count,
+                self.path.contours.capacity(),
+                temporary_headers,
+            )?)?;
+        }
+        self.path.contours.extend(glyph.contours);
+        self.path.segment_count = segments;
+        self.point_count = point_count;
+        self.point_bytes = point_bytes;
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        raster: &mut SupersampledRaster,
+        graphics: &mut GraphicsState,
+    ) -> Result<(), String> {
+        let mut clip = std::mem::take(self);
+        // No shown outlines (including actual space glyphs) leaves the clip
+        // unchanged. A transformed outline with zero area still clips to empty.
+        if clip.path.contours.is_empty() {
+            return Ok(());
+        }
+        clip.check_bytes(clip.required_bytes(
+            clip.point_bytes,
+            clip.point_count,
+            clip.path.contours.capacity(),
+            0,
+        )?)?;
+        for contour in &mut clip.path.contours {
+            for point in &mut contour.points {
+                *point = raster.device_point(*point);
+                if !point.x.is_finite() || !point.y.is_finite() {
+                    return Err("text clipping transformed to a non-finite point".to_owned());
+                }
+            }
+        }
+        let mut crossings = Vec::new();
+        crossings
+            .try_reserve_exact(clip.point_count)
+            .map_err(|_| "cannot allocate bounded text clipping crossings".to_owned())?;
+        clip.check_bytes(clip.required_bytes(
+            clip.point_bytes,
+            crossings.capacity(),
+            clip.path.contours.capacity(),
+            0,
+        )?)?;
+        let mask = Arc::new(
+            raster.clip_contours(
+                clip.path
+                    .contours
+                    .iter()
+                    .map(|contour| contour.points.as_slice()),
+                FillRule::NonZero,
+                &mut crossings,
+            ),
+        );
+        raster.clip = Some(Arc::clone(&mask));
+        graphics.clip = Some(mask);
+        Ok(())
+    }
 }
 
 impl TextRenderContext<'_> {
-    fn paint_glyph(&mut self, path: &PaintPath) -> Result<(), String> {
-        if matches!(
-            self.graphics.text_paint,
-            TextPaint::Fill | TextPaint::FillStroke
-        ) {
+    fn paint_glyph(&mut self, path: PaintPath) -> Result<(), String> {
+        if self.graphics.text_paint.clips() {
+            self.clip.check_glyph_paint(
+                &path,
+                self.graphics.text_paint.fills() || self.graphics.text_paint.strokes(),
+            )?;
+        }
+        if self.graphics.text_paint.fills() {
             self.raster.paint = self.graphics.fill;
             self.raster.paint_alpha = self.graphics.fill_alpha;
-            self.raster.fill(path, FillRule::NonZero)?;
+            self.raster.fill(&path, FillRule::NonZero)?;
         }
-        if matches!(
-            self.graphics.text_paint,
-            TextPaint::Stroke | TextPaint::FillStroke
-        ) {
-            stroke_current_path(self.raster, path, self.graphics)?;
+        if self.graphics.text_paint.strokes() {
+            stroke_current_path(self.raster, &path, self.graphics)?;
+        }
+        if self.graphics.text_paint.clips() {
+            // Geometry is independent of alpha and stroke width. The glyph's
+            // page budget was charged once by the font outliner already.
+            self.clip.append(path)?;
         }
         Ok(())
     }
@@ -734,9 +1003,14 @@ impl SupersampledRaster {
 
     fn fill(&mut self, path: &PaintPath, rule: FillRule) -> Result<(), String> {
         let contours = self.device_contours(path)?;
-        visit_fill_spans(&contours, self.high_height, rule, |row, left, right| {
-            self.fill_span(row, left, right);
-        });
+        visit_fill_spans(
+            contours.iter().map(Vec::as_slice),
+            self.high_height,
+            rule,
+            |row, left, right| {
+                self.fill_span(row, left, right);
+            },
+        );
         Ok(())
     }
 
@@ -747,16 +1021,31 @@ impl SupersampledRaster {
 
     fn intersect_clip(&self, path: &PaintPath, rule: FillRule) -> Result<ClipMask, String> {
         let contours = self.device_contours(path)?;
+        Ok(self.clip_contours(contours.iter().map(Vec::as_slice), rule, &mut Vec::new()))
+    }
+
+    fn clip_contours<'a>(
+        &self,
+        contours: impl Iterator<Item = &'a [Point]> + Clone,
+        rule: FillRule,
+        crossings: &mut Vec<(f64, i32)>,
+    ) -> ClipMask {
         let mut mask = ClipMask {
             words: vec![0; self.clip_words()],
         };
-        visit_fill_spans(&contours, self.high_height, rule, |row, left, right| {
-            if let Some((first, end)) = sample_span(left, right, self.high_width) {
-                let base = row as usize * self.high_width as usize;
-                mask.intersect_span(base + first, base + end, self.clip.as_deref());
-            }
-        });
-        Ok(mask)
+        visit_fill_spans_with_crossings(
+            contours,
+            self.high_height,
+            rule,
+            crossings,
+            |row, left, right| {
+                if let Some((first, end)) = sample_span(left, right, self.high_width) {
+                    let base = row as usize * self.high_width as usize;
+                    mask.intersect_span(base + first, base + end, self.clip.as_deref());
+                }
+            },
+        );
+        mask
     }
 
     fn stroke(&mut self, path: &PaintPath, parameters: StrokeParameters<'_>) -> Result<(), String> {
@@ -1159,28 +1448,37 @@ impl SupersampledRaster {
 
 /// Shared scan conversion keeps clipping and paint coverage identical, including
 /// implicit closing edges and the half-open sample convention at path borders.
-fn visit_fill_spans(
-    contours: &[Vec<Point>],
+fn visit_fill_spans<'a>(
+    contours: impl Iterator<Item = &'a [Point]> + Clone,
     height: u32,
     rule: FillRule,
+    span: impl FnMut(u32, f64, f64),
+) {
+    visit_fill_spans_with_crossings(contours, height, rule, &mut Vec::new(), span);
+}
+
+fn visit_fill_spans_with_crossings<'a>(
+    contours: impl Iterator<Item = &'a [Point]> + Clone,
+    height: u32,
+    rule: FillRule,
+    crossings: &mut Vec<(f64, i32)>,
     mut span: impl FnMut(u32, f64, f64),
 ) {
-    let Some((first_row, last_row)) = contour_row_bounds(contours, height) else {
+    let Some((first_row, last_row)) = contour_row_bounds(contours.clone(), height) else {
         return;
     };
-    let mut crossings = Vec::<(f64, i32)>::new();
     for row in first_row..=last_row {
         crossings.clear();
         let sample_y = f64::from(row) + 0.5;
-        for contour in contours {
+        for contour in contours.clone() {
             if contour.len() < 2 {
                 continue;
             }
             for edge in contour.windows(2) {
-                add_crossing(&mut crossings, edge[0], edge[1], sample_y);
+                add_crossing(crossings, edge[0], edge[1], sample_y);
             }
             if let (Some(first), Some(last)) = (contour.first(), contour.last()) {
-                add_crossing(&mut crossings, *last, *first, sample_y);
+                add_crossing(crossings, *last, *first, sample_y);
             }
         }
         crossings.sort_by(|left, right| left.0.total_cmp(&right.0));
@@ -1194,7 +1492,7 @@ fn visit_fill_spans(
             FillRule::NonZero => {
                 let mut winding = 0i32;
                 let mut start = None;
-                for (x, delta) in &crossings {
+                for (x, delta) in crossings.iter() {
                     let was_inside = winding != 0;
                     winding += *delta;
                     let is_inside = winding != 0;
@@ -1229,7 +1527,7 @@ fn check_clip_memory(
     new_mask_bytes: usize,
     graphics: &GraphicsState,
     stack: &[(GraphicsState, PersistentTextState)],
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let mut masks: Vec<&Arc<ClipMask>> = Vec::new();
     let mut bytes = (ink_bytes as u64)
         .checked_add(new_mask_bytes as u64)
@@ -1249,7 +1547,7 @@ fn check_clip_memory(
             "vector page, paint backdrop and clipping masks need {bytes} supersampled bytes, exceeding the {MAX_VECTOR_WORKING_BYTES}-byte limit"
         ));
     }
-    Ok(())
+    Ok(bytes as usize)
 }
 
 fn finish_path(
@@ -1338,10 +1636,13 @@ fn add_crossing(crossings: &mut Vec<(f64, i32)>, start: Point, end: Point, y: f6
     }
 }
 
-fn contour_row_bounds(contours: &[Vec<Point>], height: u32) -> Option<(u32, u32)> {
+fn contour_row_bounds<'a>(
+    contours: impl Iterator<Item = &'a [Point]>,
+    height: u32,
+) -> Option<(u32, u32)> {
     let mut minimum = f64::INFINITY;
     let mut maximum = f64::NEG_INFINITY;
-    for point in contours.iter().flatten() {
+    for point in contours.flatten() {
         minimum = minimum.min(point.y);
         maximum = maximum.max(point.y);
     }
@@ -1514,6 +1815,7 @@ pub(super) fn render_page(
     let mut path = PaintPath::default();
     let mut pending_clip = None;
     let mut text = TextState::default();
+    let mut text_clip = TextClip::default();
     let mut in_text = false;
     let mut marked_content_depth = 0usize;
     let mut fonts = BTreeMap::<Vec<u8>, EmbeddedFont>::new();
@@ -1728,6 +2030,7 @@ pub(super) fn render_page(
                                 })
                             });
                     raster.begin_object(translucent, &graphics, &stack)?;
+                    text_clip = TextClip::begin(&raster, &graphics, &stack)?;
                     in_text = true;
                     text.begin_object();
                     Ok(())
@@ -1739,6 +2042,7 @@ pub(super) fn render_page(
                             "ET closes a text object with unterminated marked content".to_owned()
                         );
                     }
+                    text_clip.finish(&mut raster, &mut graphics)?;
                     in_text = false;
                     raster.end_object();
                     Ok(())
@@ -1803,18 +2107,29 @@ pub(super) fn render_page(
                     Ok(())
                 }
                 "Tr" => {
-                    graphics.text_paint = match operation.operands.as_slice() {
+                    let paint = match operation.operands.as_slice() {
                         [Object::Integer(0)] => TextPaint::Fill,
                         [Object::Integer(1)] => TextPaint::Stroke,
                         [Object::Integer(2)] => TextPaint::FillStroke,
                         [Object::Integer(3)] => TextPaint::Invisible,
-                        [Object::Integer(4..=7)] => {
-                            return Err("text clipping modes are unsupported".to_owned());
-                        }
+                        [Object::Integer(4)] => TextPaint::FillClip,
+                        [Object::Integer(5)] => TextPaint::StrokeClip,
+                        [Object::Integer(6)] => TextPaint::FillStrokeClip,
+                        [Object::Integer(7)] => TextPaint::Clip,
                         _ => {
                             return Err("Tr expects one integer rendering mode in 0..=7".to_owned());
                         }
                     };
+                    if in_text {
+                        if text_clip.active && !paint.clips() {
+                            return Err(
+                                "text clipping mode cannot change to a non-clipping mode before ET"
+                                    .to_owned(),
+                            );
+                        }
+                        text_clip.active |= paint.clips();
+                    }
+                    graphics.text_paint = paint;
                     Ok(())
                 }
                 "TL" => set_text_leading(&mut text, &operation.operands),
@@ -1825,6 +2140,7 @@ pub(super) fn render_page(
                         text: &mut text,
                         raster: &mut raster,
                         budget: &mut budget,
+                        clip: &mut text_clip,
                     };
                     match operation.operator.as_str() {
                         "TJ" => {
@@ -2190,7 +2506,7 @@ fn draw_true_type_glyph(
     }
     context.budget.charge_complete_path(&glyph_path)?;
     if outlined {
-        context.paint_glyph(&glyph_path)?;
+        context.paint_glyph(glyph_path)?;
     }
     context.text.advance_glyph(width, single_byte_space)
 }
@@ -2253,7 +2569,7 @@ fn render_simple_type1c(
         }
         context.budget.charge_complete_path(&glyph_path)?;
         match outline {
-            Ok(_) => context.paint_glyph(&glyph_path)?,
+            Ok(_) => context.paint_glyph(glyph_path)?,
             Err(ttf_parser::CFFError::ZeroBBox) => {}
             Err(error) => {
                 return Err(format!(
@@ -4207,7 +4523,7 @@ mod tests {
         assert_eq!(mapped.get_pixel(25, 26).0, [255]);
     }
 
-    fn render_with_text_content(pdf: &[u8], content: &[u8]) -> GrayImage {
+    fn pages_with_text_content(pdf: &[u8], content: &[u8]) -> PdfPages {
         let mut doc = Document::load_mem(pdf).unwrap();
         let page_id = doc.get_pages()[&1];
         let stream = doc.add_object(Stream::new(Dictionary::new(), content.to_vec()));
@@ -4216,11 +4532,24 @@ mod tests {
             .set("Contents", stream);
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
-        PdfPages::from_bytes(&bytes)
-            .unwrap()
+        PdfPages::from_bytes(&bytes).unwrap()
+    }
+
+    fn render_with_text_content(pdf: &[u8], content: &[u8]) -> GrayImage {
+        pages_with_text_content(pdf, content)
             .render(0)
             .unwrap()
             .into_luma8()
+    }
+
+    fn assert_text_clip_matches_paths(pdf: &[u8], text: &[u8], paths: &[u8]) {
+        let actual = pages_with_text_content(pdf, text);
+        let expected = pages_with_text_content(pdf, paths);
+        assert_eq!(actual.render(0).unwrap(), expected.render(0).unwrap());
+        assert_eq!(
+            actual.render_for_ocr(0).unwrap(),
+            expected.render_for_ocr(0).unwrap()
+        );
     }
 
     #[test]
@@ -4293,15 +4622,277 @@ mod tests {
     }
 
     #[test]
-    fn clipping_text_refuses_before_silently_painting() {
-        let content = Content {
-            operations: vec![operation("BT", vec![]), operation("Tr", vec![7.into()])],
+    fn clipping_text_modes_paint_before_clipping_and_restore_with_q() {
+        let pdf = type1c_pdf(false);
+        for mode in 4..=7 {
+            let text = format!(
+                "q 2 w 0.5 g 0 G BT /F1 20 Tf 8 70 Td {mode} Tr <00> Tj ET
+                 0.75 g 0 0 13 100 re f Q 0 g 60 10 10 10 re f"
+            );
+            let paths = format!(
+                "q 2 w 0.5 g 0 G BT /F1 20 Tf 8 70 Td {} Tr <00> Tj ET
+                 8 70 10 14 re W n 0.75 g 0 0 13 100 re f Q 0 g 60 10 10 10 re f",
+                mode - 4,
+            );
+            // In modes 5/6 the outer stroke survives ET, while subsequent
+            // paint is constrained to the filled outline, not the stroke.
+            // The existing nonclipping mode supplies the exact glyph paint;
+            // the subsequent explicit path independently supplies its clip.
+            assert_text_clip_matches_paths(&pdf, text.as_bytes(), paths.as_bytes());
+        }
+    }
+
+    #[test]
+    fn text_clip_accumulates_glyphs_and_defers_intersection_until_et() {
+        let pdf = type1c_pdf(false);
+        assert_text_clip_matches_paths(
+            &pdf,
+            b"q 2 w 0.4 g 0 G BT /F1 20 Tf 10 60 Td
+              4 Tr <00> Tj 5 Tr [-500 <00>] TJ 6 Tr <00> Tj ET
+              0.75 g 0 0 100 65 re f Q",
+            b"q 2 w 0.4 g 0 G BT /F1 20 Tf 10 60 Td
+              0 Tr <00> Tj 1 Tr [-500 <00>] TJ 2 Tr <00> Tj ET
+              10 60 10 14 re 30 60 10 14 re 40 60 10 14 re W n
+              0.75 g 0 0 100 65 re f Q",
+        );
+    }
+
+    #[test]
+    fn text_clip_uses_layout_transforms_and_intersects_the_existing_clip() {
+        let pdf = type1c_pdf(false);
+        assert_text_clip_matches_paths(
+            &pdf,
+            br#"q 10 0 30 100 re W n 1 0 0 1 3 5 cm 150 Tz 4 Ts
+                BT /F1 10 Tf 1 0 0 1 6 80 Tm 0 -10 TD T* 7 Tr
+                2 1 <002000> " [-200 <00>] TJ
+                1 0 0 1 6 20 Tm <2000> Tj ET 0 0 100 100 re f Q"#,
+            b"q 10 0 30 100 re W n 1 0 0 1 3 5 cm
+              6 54 7.5 7 re 15 54 7.5 7 re 27 54 7.5 7 re 39 54 7.5 7 re
+              6 24 7.5 7 re 18 24 7.5 7 re W n 0 0 100 100 re f Q",
+        );
+        // Glyph transforms may also reflect/shear/rotate, independently of
+        // the page CTM. All outlines retain the transform at show time.
+        assert_text_clip_matches_paths(
+            &pdf,
+            b"q BT /F1 20 Tf 7 Tr
+              0 1 -1 0 30 20 Tm <00> Tj
+              1 0.5 0.25 1 50 40 Tm <00> Tj ET 0 0 100 100 re f Q",
+            b"q 30 20 m 30 30 l 16 30 l 16 20 l h
+              50 40 m 60 45 l 63.5 59 l 53.5 54 l h W n 0 0 100 100 re f Q",
+        );
+    }
+
+    #[test]
+    fn text_clip_combines_all_glyphs_with_nonzero_winding() {
+        let pdf = type1c_pdf(false);
+        let text = b"q BT /F1 40 Tf 7 Tr 1 0 0 1 20 40 Tm <00> Tj
+                     -1 0 0 1 50 40 Tm <00> Tj ET 0 0 100 100 re f Q";
+        assert_text_clip_matches_paths(
+            &pdf,
+            text,
+            b"q 20 40 20 28 re 50 40 -20 28 re W n 0 0 100 100 re f Q",
+        );
+        let image = render_with_text_content(&pdf, text);
+        assert_eq!(image.get_pixel(25, 50)[0], 0);
+        assert_eq!(image.get_pixel(35, 50)[0], 255, "opposite windings cancel");
+        assert_eq!(image.get_pixel(45, 50)[0], 0);
+    }
+
+    fn standard_text_pdf() -> Vec<u8> {
+        let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+        let page = doc.get_pages()[&1];
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("Font", dictionary! {
+            "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn text_clip_preserves_curved_glyph_holes_and_truetype_outlines() {
+        let pdf = standard_text_pdf();
+        let filled = b"BT /F1 60 Tf 20 20 Td (O) Tj ET";
+        let clipped = b"BT /F1 60 Tf 7 Tr 20 20 Td (O) Tj ET 0 0 100 100 re f";
+        assert_text_clip_matches_paths(&pdf, clipped, filled);
+        let image = render_with_text_content(&pdf, clipped);
+        assert!(image.as_raw().contains(&0));
+        assert_eq!(image.get_pixel(42, 55)[0], 255, "O must retain its counter");
+
+        let truetype = include_bytes!("../tests/fixtures/mapped_truetype.pdf");
+        assert_text_clip_matches_paths(
+            truetype,
+            b"BT /F 20 Tf 7 Tr 4 8 Td <004100200042> Tj ET 0 0 80 40 re f",
+            b"BT /F 20 Tf 4 8 Td <004100200042> Tj ET",
+        );
+    }
+
+    #[test]
+    fn text_clip_geometry_is_independent_of_alpha() {
+        let states = dictionary! {
+            "Invisible" => dictionary! { "ca" => 0, "CA" => 0 },
+            "Opaque" => dictionary! { "ca" => 1, "CA" => 1 },
         };
-        let err = render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 8., 8.])
-            .unwrap_err();
+        for mode in 4..=7 {
+            let content = format!(
+                "/Invisible gs BT /F1 20 Tf {mode} Tr 20 30 Td <00> Tj ET
+                 /Opaque gs 0 0 100 100 re f"
+            );
+            let pdf = pdf_with_states(
+                Document::load_mem(&type1c_pdf(false)).unwrap(),
+                states.clone(),
+                content.as_bytes(),
+            );
+            let actual = PdfPages::from_bytes(&pdf).unwrap();
+            let expected = pages_with_text_content(&type1c_pdf(false), b"20 30 10 14 re f");
+            assert_eq!(actual.render(0).unwrap(), expected.render(0).unwrap());
+            assert_eq!(
+                actual.render_for_ocr(0).unwrap(),
+                expected.render_for_ocr(0).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_text_clips_preserve_coverage_but_degenerate_outlines_clip_to_empty() {
+        let pdf = standard_text_pdf();
+        for text in [
+            b"7 Tr BT ET 0 0 100 100 re f".as_slice(),
+            b"BT /F1 20 Tf 7 Tr () Tj ET 0 0 100 100 re f",
+            b"BT /F1 20 Tf 7 Tr 20 30 Td (   ) Tj ET 0 0 100 100 re f",
+        ] {
+            assert_text_clip_matches_paths(&pdf, text, b"0 0 100 100 re f");
+        }
+        assert_text_clip_matches_paths(
+            &type1c_pdf(false),
+            b"BT /F1 20 Tf 7 Tr 0 Tz 20 30 Td <00> Tj ET 0 0 100 100 re f",
+            b"1 g 0 0 100 100 re f",
+        );
+    }
+
+    #[test]
+    fn clipping_text_rejects_invalid_mode_transitions_and_unbalanced_objects() {
+        for text in [
+            b"BT 7 Tr 0 Tr ET".as_slice(),
+            b"4 Tr BT 3 Tr ET",
+            b"BT 5 Tr q 0 Tr Q ET",
+            b"q 0 Tr BT 7 Tr Q ET",
+            b"BT 7 Tr",
+            b"BT 8 Tr ET",
+            b"BT -1 Tr ET",
+            b"BT 4.0 Tr ET",
+        ] {
+            let content = Content::decode_strict(text).unwrap();
+            assert!(
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 8., 8.],)
+                    .is_err(),
+                "accepted {}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        let content = Content::decode_strict(b"7 Tr BT 4 Tr 5 Tr 6 Tr 7 Tr ET 0 Tr BT ET").unwrap();
+        render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 8., 8.]).unwrap();
+    }
+
+    #[test]
+    fn text_clip_preflights_paint_scratch_and_retained_geometry_before_painting() {
+        let mut raster =
+            SupersampledRaster::new([0., 0., 8., 8.], false, Resolution::PagePoints).unwrap();
+        let graphics = GraphicsState {
+            text_paint: TextPaint::FillClip,
+            ..GraphicsState::default()
+        };
+        let mut clip = TextClip::begin(&raster, &graphics, &[]).unwrap();
+        let rectangle = || {
+            let mut path = PaintPath::default();
+            append_rectangle(
+                &mut path,
+                Matrix::IDENTITY,
+                &[1.into(), 1.into(), 4.into(), 4.into()],
+            )
+            .unwrap();
+            path
+        };
+        clip.append(rectangle()).unwrap();
+        let glyph = rectangle();
+        clip.available_bytes = clip.point_bytes
+            + (clip.path.contours.capacity() + glyph.contours.capacity()) * size_of::<Contour>()
+            + glyph
+                .contours
+                .iter()
+                .map(|c| c.points.capacity() * size_of::<Point>())
+                .sum::<usize>();
+        clip.check_glyph_paint(&glyph, false).unwrap();
+        let mut text = TextState::default();
+        let fonts = BTreeMap::new();
+        let mut budget = RenderBudget::default();
+        let mut context = TextRenderContext {
+            scoped_fonts: &fonts,
+            graphics: &graphics,
+            text: &mut text,
+            raster: &mut raster,
+            budget: &mut budget,
+            clip: &mut clip,
+        };
         assert!(
-            err.contains("operation 1 (Tr)") && err.contains("text clipping"),
-            "{err}"
+            context
+                .paint_glyph(glyph)
+                .unwrap_err()
+                .contains("text clipping needs")
+        );
+        assert!(
+            raster.ink.iter().all(|&sample| sample == 0),
+            "budget must fail before paint"
+        );
+        assert_eq!(clip.path.contours.len(), 1);
+
+        let mut clip = TextClip::begin(&raster, &graphics, &[]).unwrap();
+        clip.available_bytes = clip.mask_bytes;
+        assert!(
+            clip.append(rectangle()).is_err(),
+            "geometry and new mask must fit together"
+        );
+        assert!(clip.path.contours.is_empty());
+        assert_eq!(clip.point_bytes, 0);
+        assert!(clip.required_bytes(usize::MAX, 1, 1, 0).is_err());
+
+        let mut clip = TextClip::begin(&raster, &graphics, &[]).unwrap();
+        clip.path.segment_count = MAX_VECTOR_PATH_SEGMENTS;
+        assert!(clip.append(rectangle()).unwrap_err().contains("complexity"));
+    }
+
+    #[test]
+    fn form_text_clip_stays_inside_its_bbox_and_restores_caller_text_mode() {
+        let base = type1c_pdf(false);
+        let mut doc = Document::load_mem(&base).unwrap();
+        let page = doc.get_pages()[&1];
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 25.into(), 100.into()],
+                "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 10.into(), 20.into()],
+                "Resources" => dictionary! { "Font" => resources.get(b"Font").unwrap().clone() },
+            },
+            b"BT /F1 20 Tf 7 Tr 20 30 Td <00> Tj ET 0 0 100 100 re f".to_vec(),
+        ));
+        resources.set("XObject", dictionary! { "Letters" => form });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let bytes = pdf_with_states(
+            doc,
+            Dictionary::new(),
+            b"/Letters Do 0 0 5 5 re f BT /F1 20 Tf 60 70 Td <00> Tj ET",
+        );
+        assert_text_clip_matches_paths(
+            &bytes,
+            b"/Letters Do 0 0 5 5 re f BT /F1 20 Tf 60 70 Td <00> Tj ET",
+            b"30 50 5 14 re f 0 0 5 5 re f 60 70 10 14 re f",
         );
     }
 
