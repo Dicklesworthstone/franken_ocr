@@ -157,7 +157,7 @@ pub fn schema() -> Value {
             "batch_end": end,
         },
         "outcomes": ["completed", "cancelled", "failed"],
-        "image_results": "When an independent image produced text, result is its final JSON row, including markdown, finish reason and warnings when available. A partial cancellation retains that row on batch_cancelled.",
+        "image_results": "When an independent image produced text, result is its final JSON row, including markdown, finish reason and warnings when available. TrOMR rows include ordered staves with exact semantics for recognized staves and reasons for skipped ones. A partial cancellation retains that row on batch_cancelled.",
         "estimates": "pages_per_hour is pages done over the wall time since batch_start, \
                       including the model load. eta_ms is null until one item has ended, \
                       then the mean wall time of the items ended so far times the items left.",

@@ -4304,6 +4304,7 @@ struct PageEnd {
     finish_reason: Option<native_engine::FinishReason>,
     warnings: Vec<native_engine::RunWarning>,
     chart: Option<native_engine::ChartPageMeta>,
+    music: Option<native_engine::MusicPageMeta>,
     /// The page stopped early: its text is out, and it failed all the same.
     partial: Option<FocrError>,
 }
@@ -4314,15 +4315,17 @@ impl PageEnd {
         Self::from_report(
             engine.take_last_decode_report(),
             engine.take_chart_page_meta(),
+            engine.take_music_page_meta(),
             engine,
         )
     }
 
-    /// How a page ended, from its decode `report` and `chart` page; the
-    /// spine driver has one of each per image (bd-iv8d, bd-v37k).
+    /// How a page ended, from its input-aligned decode report and model
+    /// metadata; the batch driver keeps one slot of each per image.
     fn from_report(
         report: Option<native_engine::DecodeReport>,
         chart: Option<native_engine::ChartPageMeta>,
+        music: Option<native_engine::MusicPageMeta>,
         engine: &OcrEngine,
     ) -> Self {
         let mut warnings = report
@@ -4340,6 +4343,7 @@ impl PageEnd {
                 .map(native_engine::DecodeReport::run_finish_reason),
             warnings,
             chart,
+            music,
             partial,
         }
     }
@@ -4397,6 +4401,7 @@ fn emit_batch_result(
                 }
                 RunExtras {
                     finish_reason: end.finish_reason,
+                    music: end.music.as_ref(),
                     chart: end.chart.as_ref(),
                     warnings: &end.warnings,
                     ..RunExtras::default()
@@ -5039,15 +5044,21 @@ fn run_batch_images(
             None => engine.recognize_batch(&image_refs),
         }?;
         let per_image = total.elapsed().as_secs_f64() / (count.max(1) as f64);
-        // One decode report and chart verdict per image, so a page the
+        // One decode report and each model's metadata per image, so a page the
         // runaway guard stopped is written and fails, and an unverified chart
-        // warns, as in the sequential loop (bd-iv8d, bd-v37k).
+        // warns, as in the sequential loop (bd-iv8d, bd-v37k). TrOMR uses the
+        // native batch API's sequential fallback and keeps each page's staves.
         let mut reports = engine.take_batch_decode_reports().into_iter();
         let mut charts = engine.take_batch_chart_page_metas().into_iter();
+        let mut music = engine.take_batch_music_page_metas().into_iter();
         for (i, ((image, outcome), saved)) in images.iter().zip(batch).zip(saved).enumerate() {
             let saved = saved.as_deref();
-            let end =
-                PageEnd::from_report(reports.next().flatten(), charts.next().flatten(), &engine);
+            let end = PageEnd::from_report(
+                reports.next().flatten(),
+                charts.next().flatten(),
+                music.next().flatten(),
+                &engine,
+            );
             if let Some(err) =
                 emit_batch_result(&mut output, i + 1, image, per_image, outcome, saved, end)
             {
@@ -5078,13 +5089,20 @@ fn run_batch_images(
             );
             bar.start_item(format!("image {}/{count}: {name}", i + 1));
             let started = std::time::Instant::now();
-            let outcome = match (forced_image_error(i + 1), model.as_deref()) {
-                (Some(err), _) => Err(err),
-                (None, Some(m)) => engine.recognize_with_model(m, image),
-                (None, None) => engine.recognize(image),
-            };
+            let outcome = recognize_page_with_music(
+                || match (forced_image_error(i + 1), model.as_deref()) {
+                    (Some(err), _) => Err(err),
+                    (None, Some(m)) => engine.recognize_with_model(m, image),
+                    (None, None) => engine.recognize(image),
+                },
+                || engine.take_music_page_meta(),
+            );
             let secs = started.elapsed().as_secs_f64();
-            let end = PageEnd::take(&engine);
+            let mut end = PageEnd::take(&engine);
+            let outcome = outcome.map(|(text, music)| {
+                end.music = music;
+                text
+            });
             bar.complete_item();
             bar.suspend();
             if let Some(err) =
@@ -8784,6 +8802,126 @@ mod tests {
         assert_eq!(output.rows.len(), 3);
         assert_eq!(std::fs::read_to_string(saved).unwrap(), "previous output");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn music_batch_capture_reaches_json_progress_and_saved_xml_without_crossing_inputs() {
+        // Exercise the same capture and completion boundaries as the
+        // sequential CLI, including a destination failure after recognition.
+        // The injected page metadata stands in for neural inference only.
+        let semantics = [
+            "clef-G2+note-F4N_quarter|note-A4_quarter+nonote_eighth+barline",
+            "clef-F4+note-C3_half+barline",
+        ];
+        let xml: Vec<_> = semantics
+            .iter()
+            .map(|semantic| native_engine::tromr::semantic_to_musicxml(semantic).unwrap())
+            .collect();
+        for json in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "focr-music-batch-results-{}-{json}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("events.ndjson");
+            let saved = dir.join("score.musicxml");
+            let events = BatchEvents::open(&path).unwrap();
+            let mut output = BatchOutput {
+                json,
+                events: Some(&events),
+                rows: Vec::new(),
+            };
+            let slot = std::cell::RefCell::new(Some(music_page_evidence("earlier image")));
+            let image = Path::new("score.png");
+            let mut complete = |ordinal, semantic, outcome, destination| {
+                let captured = recognize_page_with_music(
+                    || {
+                        assert!(slot.borrow().is_none(), "clear the prior input first");
+                        slot.replace(Some(music_page_evidence(semantic)));
+                        outcome
+                    },
+                    || slot.take(),
+                );
+                let mut end = PageEnd::default();
+                let outcome = captured.map(|(text, music)| {
+                    end.music = music;
+                    text
+                });
+                let error =
+                    emit_batch_result(&mut output, ordinal, image, 1.0, outcome, destination, end);
+                assert!(slot.borrow().is_none(), "every attempted input is drained");
+                error
+            };
+            assert!(complete(1, semantics[0], Ok(xml[0].clone()), Some(saved.as_path())).is_none());
+            assert!(matches!(
+                complete(
+                    2,
+                    "failed page's unfinished evidence",
+                    Err(FocrError::InputDecode("bad image".into())),
+                    None,
+                ),
+                Some(FocrError::InputDecode(_))
+            ));
+            // A successful later read of the same name retains its own staff
+            // stream even when saving it fails. The XML remains in the result.
+            assert!(complete(3, semantics[1], Ok(xml[1].clone()), Some(dir.as_path())).is_some());
+            assert!(matches!(
+                complete(
+                    4,
+                    "cancelled page's unfinished evidence",
+                    Err(FocrError::Cancelled),
+                    None,
+                ),
+                Some(FocrError::Cancelled)
+            ));
+            let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(lines.len(), 4);
+            assert_eq!(lines[0]["event"], "image_complete");
+            assert_eq!(lines[1]["event"], "image_error");
+            assert!(lines[1].get("result").is_none());
+            assert_eq!(lines[2]["event"], "image_error");
+            assert!(lines[2]["result"]["output_error"].is_string());
+            assert_eq!(lines[3]["event"], "batch_cancelled");
+            assert!(lines[3].get("result").is_none());
+            for (event_index, page_index) in [(0, 0), (2, 1)] {
+                let event = &lines[event_index];
+                let result = &event["result"];
+                assert_eq!(event["ordinal"], event_index + 1);
+                assert_eq!(event["image"], "score.png");
+                assert_eq!(result["markdown"], xml[page_index]);
+                assert_eq!(result["staves"][0]["staff"], 1);
+                assert_eq!(result["staves"][0]["status"], "skipped");
+                assert!(result["staves"][0].get("semantic").is_none());
+                assert_eq!(result["staves"][1]["staff"], 2);
+                assert_eq!(result["staves"][1]["semantic"], semantics[page_index]);
+                assert_eq!(
+                    result["staves"][1]["bbox"],
+                    serde_json::json!([4, 120, 800, 90])
+                );
+                assert_eq!(result["warnings"][0]["kind"], "underfull_bar");
+                assert_eq!(result["warnings"][0]["part"], 1);
+                if json {
+                    assert_eq!(*result, output.rows[event_index]);
+                }
+            }
+            assert_eq!(std::fs::read(&saved).unwrap(), xml[0].as_bytes());
+            if json {
+                assert_eq!(output.rows.len(), 3, "a no-text cancellation adds no row");
+                assert!(output.rows[1].get("staves").is_none());
+                assert!(output.rows[1].get("warnings").is_none());
+            } else {
+                assert!(output.rows.is_empty(), "events work without --json");
+            }
+            // A caller starting a later run after cancellation must not
+            // attach the interrupted music page to a non-music result.
+            let (_, music) =
+                recognize_page_with_music(|| Ok("later text"), || slot.take()).unwrap();
+            assert!(music.is_none());
+        }
     }
 
     #[test]

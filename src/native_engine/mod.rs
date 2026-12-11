@@ -360,6 +360,11 @@ pub struct OcrModel {
     /// `FOCR_BATCH_SPINE`, as its sequential loop takes `chart_meta` after
     /// each image (bd-v37k).
     batch_charts: std::sync::Mutex<Vec<Option<ChartPageMeta>>>,
+    /// One completed TrOMR page's staff results per input of the last
+    /// [`Self::recognize_batch`], in input order. Failed or unstarted images
+    /// have `None`; the sequential fallback drains `music_meta` after every
+    /// attempt so one image's semantics cannot be attributed to another.
+    batch_music: std::sync::Mutex<Vec<Option<MusicPageMeta>>>,
 }
 
 struct UnlimitedVisionStatics {
@@ -5244,6 +5249,7 @@ impl OcrModel {
             last_decode: std::sync::Mutex::new(None),
             batch_decodes: std::sync::Mutex::new(Vec::new()),
             batch_charts: std::sync::Mutex::new(Vec::new()),
+            batch_music: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -5504,6 +5510,23 @@ impl OcrModel {
     fn set_batch_charts(&self, charts: Vec<Option<ChartPageMeta>>) {
         if let Ok(mut slot) = self.batch_charts.lock() {
             *slot = charts;
+        }
+    }
+
+    /// Take (consume) one completed TrOMR page's [`MusicPageMeta`] per input
+    /// of the last [`Self::recognize_batch`], in input order. A failed or
+    /// unstarted input, or a non-music model, has `None`. Empty after a take
+    /// or before any batch; [`Self::take_music_meta`] is empty after a batch.
+    pub fn take_batch_music(&self) -> Vec<Option<MusicPageMeta>> {
+        self.batch_music
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default()
+    }
+
+    fn set_batch_music(&self, music: Vec<Option<MusicPageMeta>>) {
+        if let Ok(mut slot) = self.batch_music.lock() {
+            *slot = music;
         }
     }
 
@@ -6999,11 +7022,11 @@ impl OcrModel {
     /// whatever oracle is in force.
     ///
     /// Each image's [`DecodeReport`] is kept for [`Self::take_batch_decodes`]
-    /// (bd-iv8d) and its [`ChartPageMeta`] for [`Self::take_batch_charts`]
-    /// (bd-v37k). The sequential fallback takes [`Self::take_last_decode`]
-    /// and [`Self::take_chart_meta`] after every image to keep them apart,
-    /// and what was left from before the batch is dropped, so after any
-    /// batch both are `None`.
+    /// (bd-iv8d), its [`ChartPageMeta`] for [`Self::take_batch_charts`]
+    /// (bd-v37k), and its completed TrOMR staff results for
+    /// [`Self::take_batch_music`]. The sequential fallback consumes each
+    /// image's metadata before starting the next. Metadata from before the
+    /// batch is dropped; the single-page slots are empty after a batch.
     #[must_use]
     pub fn recognize_batch(&self, image_paths: &[&Path]) -> Vec<FocrResult<String>> {
         self.try_recognize_batch(image_paths)
@@ -7031,13 +7054,15 @@ impl OcrModel {
             && std::env::var_os(DECODE_F32_ENV).is_none()
             && self.arch().unlimited_variant() == Some(model_arch::UnlimitedVariant::V1Rswa);
         // One empty slot per image, filled by whichever path below has that
-        // image's report or chart verdict: none outlives the batch it came
-        // from, and none from an earlier single page survives into it
-        // (bd-iv8d, bd-v37k).
+        // image's report, chart verdict or music results: none outlives the
+        // batch it came from, and none from an earlier single page survives
+        // into it (bd-iv8d, bd-v37k).
         self.set_batch_decodes(vec![None; image_paths.len()]);
         self.set_batch_charts(vec![None; image_paths.len()]);
+        self.set_batch_music(vec![None; image_paths.len()]);
         let _ = self.take_last_decode();
         let _ = self.take_chart_meta();
+        drop(self.take_music_meta());
         if image_paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -7145,19 +7170,29 @@ impl OcrModel {
         let mut results = Vec::with_capacity(image_paths.len());
         let mut reports = vec![None; image_paths.len()];
         let mut charts = vec![None; image_paths.len()];
+        let mut music = vec![None; image_paths.len()];
         for (i, &path) in image_paths.iter().enumerate() {
+            // Input decode and cancellation can fail before forward_tromr
+            // clears its own slot. No earlier page may survive that attempt.
+            drop(self.take_music_meta());
             if let Err(stop) = crate::cancel_checkpoint() {
                 // The caller still has one row per input. Only the pages
-                // that ran may carry a decode report or chart verdict.
+                // that ran may carry metadata.
                 results.extend(stop.batch_rows(image_paths.len() - i));
                 break;
             }
-            results.push(recognize(path));
+            let outcome = recognize(path);
+            let page_music = self.take_music_meta();
+            if outcome.is_ok() {
+                music[i] = page_music;
+            }
+            results.push(outcome);
             reports[i] = self.take_last_decode();
             charts[i] = self.take_chart_meta();
         }
         self.set_batch_decodes(reports);
         self.set_batch_charts(charts);
+        self.set_batch_music(music);
         results
     }
 
@@ -9049,6 +9084,27 @@ mod tests {
         assert_eq!(meta.staves[0].semantic.as_bytes(), semantic.as_bytes());
         assert!(meta.staves[0].semantic.contains("nonote_quarter"));
         assert!(meta.skips.is_empty());
+    }
+
+    /// Supply the page-recognizer boundary without loading neural weights.
+    /// Assembly, metadata collection and XML preservation use production code.
+    fn music_batch_page(semantic: &str) -> (String, MusicPageMeta) {
+        assemble_tromr_page(tromr::PageRecognition {
+            staves: vec![(
+                1,
+                tromr::MusicResult {
+                    semantic: semantic.into(),
+                    musicxml: tromr::semantic_to_musicxml(semantic).expect("staff XML"),
+                },
+                (7, 120, 790, 100),
+            )],
+            skips: vec![tromr::StaffSkip {
+                index: 0,
+                bbox: (6, 10, 1600, 90),
+                reason: "staff exceeds the position budget".into(),
+            }],
+        })
+        .expect("page assembly")
     }
 
     #[test]
@@ -12083,6 +12139,217 @@ mod tests {
         assert_eq!(model.take_chart_meta(), None);
         assert!(model.take_batch_decodes().is_empty());
         assert!(model.take_batch_charts().is_empty());
+    }
+
+    #[test]
+    fn music_batch_entry_clears_previous_results_on_failed_and_empty_inputs() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<music-batch-entry>"),
+            SidecarBundle::default(),
+            model_arch::arch_by_id("tromr").expect("TrOMR registered"),
+            Weights::default(),
+            None,
+        );
+        let (_, prior) = music_batch_page("clef-G2+note-F4N_quarter+barline");
+        let missing = Path::new("/nonexistent/franken_ocr_music_batch_input.png");
+        for inputs in [&[missing, missing][..], &[][..]] {
+            *model.music_meta.lock().unwrap() = Some(prior.clone());
+            model.set_batch_music(vec![Some(prior.clone())]);
+            // This is the real batch entry and its TrOMR sequential fallback:
+            // failed input decode must clear metadata even before the music
+            // forward gets a chance to clear its own single-page slot.
+            let rows = model.try_recognize_batch(inputs).expect("per-input errors");
+            assert_eq!(rows.len(), inputs.len());
+            assert!(
+                rows.iter()
+                    .all(|row| matches!(row, Err(FocrError::InputDecode(_))))
+            );
+            let music = model.take_batch_music();
+            assert_eq!(music.len(), inputs.len());
+            assert!(music.iter().all(Option::is_none));
+            assert!(model.take_music_meta().is_none());
+            assert!(
+                model.take_batch_music().is_empty(),
+                "take consumes the batch"
+            );
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn music_batch_engine_take_and_failed_model_load_do_not_reuse_prior_evidence() {
+        let model = std::sync::Arc::new(OcrModel::assemble(
+            PathBuf::from("<music-batch-engine>"),
+            SidecarBundle::default(),
+            model_arch::arch_by_id("tromr").expect("TrOMR registered"),
+            Weights::default(),
+            None,
+        ));
+        let engine = crate::OcrEngine::new().expect("engine builds");
+        *engine.model.lock().unwrap() = Some(model.clone());
+        let image = Path::new("score.png");
+        let (xml, meta) = music_batch_page("clef-G2+note-F4N_quarter+barline");
+        let complete = || {
+            let rows = model.recognize_sequential_batch(&[image], |_| {
+                *model.music_meta.lock().unwrap() = Some(meta.clone());
+                Ok(xml.clone())
+            });
+            assert_eq!(rows[0].as_ref().unwrap(), &xml);
+        };
+        complete();
+        let captured = engine.take_batch_music_page_metas();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].as_ref().unwrap().staves, meta.staves);
+        assert!(engine.take_batch_music_page_metas().is_empty());
+        assert!(engine.take_music_page_meta().is_none());
+
+        complete();
+        *model.music_meta.lock().unwrap() = Some(meta);
+        let failure = engine.recognize_batch_with_model(
+            Path::new("/nonexistent/franken_ocr_music_batch_model.focrq"),
+            &[image],
+        );
+        assert!(matches!(failure, Err(FocrError::ModelNotFound(_))));
+        assert!(engine.take_batch_music_page_metas().is_empty());
+        assert!(engine.take_music_page_meta().is_none());
+    }
+
+    #[test]
+    fn sequential_music_batch_keeps_each_inputs_semantics_and_discards_failed_attempts() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<music-batch-collector>"),
+            SidecarBundle::default(),
+            model_arch::arch_by_id("tromr").expect("TrOMR registered"),
+            Weights::default(),
+            None,
+        );
+        let pages = [
+            music_batch_page("clef-G2+timeSignature-3/4+note-F4N_whole|note-A4_whole+barline"),
+            music_batch_page("clef-F4+timeSignature-4/4+nonote_quarter+note-C3_half+barline"),
+        ];
+        assert!(
+            !pages[0].1.warnings.is_empty(),
+            "sanity observations survive"
+        );
+        *model.music_meta.lock().unwrap() = Some(pages[0].1.clone());
+        // Repeated file names are distinct inputs. The middle callbacks
+        // simulate failures after producing metadata, including a cancelled
+        // attempt; an actual process stop is checked separately below.
+        let paths = [
+            "same.png",
+            "bad.png",
+            "cancelled.png",
+            "same.png",
+            "text.png",
+        ]
+        .map(Path::new);
+        let mut calls = 0;
+        let rows = model.recognize_sequential_batch(&paths, |_| {
+            assert!(
+                model.take_music_meta().is_none(),
+                "drain before every attempt"
+            );
+            let index = calls;
+            calls += 1;
+            let page = if index == 3 { &pages[1] } else { &pages[0] };
+            if index != 4 {
+                *model.music_meta.lock().unwrap() = Some(page.1.clone());
+            }
+            match index {
+                1 => Err(FocrError::InputDecode(
+                    "failed after staff recognition".into(),
+                )),
+                2 => Err(FocrError::Cancelled),
+                4 => Ok("ordinary text".into()),
+                _ => Ok(page.0.clone()),
+            }
+        });
+        assert_eq!(calls, paths.len());
+        assert_eq!(rows[0].as_ref().unwrap(), &pages[0].0);
+        assert!(matches!(rows[1], Err(FocrError::InputDecode(_))));
+        assert!(matches!(rows[2], Err(FocrError::Cancelled)));
+        assert_eq!(rows[3].as_ref().unwrap(), &pages[1].0);
+        assert_eq!(rows[4].as_ref().unwrap(), "ordinary text");
+        assert!(model.take_music_meta().is_none());
+        let music = model.take_batch_music();
+        assert_eq!(music.len(), paths.len());
+        for (index, page) in [(0, &pages[0]), (3, &pages[1])] {
+            let actual = music[index].as_ref().expect("completed page metadata");
+            assert_eq!(actual.staves, page.1.staves);
+            assert_eq!(actual.skips.len(), 1);
+            assert_eq!(actual.skips[0].index, 0);
+            assert_eq!(actual.skips[0].bbox, (6, 10, 1600, 90));
+            assert_eq!(actual.skips[0].reason, page.1.skips[0].reason);
+            assert_eq!(actual.warnings.len(), page.1.warnings.len());
+            for (actual, expected) in actual.warnings.iter().zip(&page.1.warnings) {
+                assert_eq!(actual.kind, expected.kind);
+                assert_eq!(actual.part, expected.part);
+                assert_eq!(actual.measure, expected.measure);
+                assert_eq!(actual.detail, expected.detail);
+            }
+        }
+        for index in [1, 2, 4] {
+            assert!(music[index].is_none(), "no evidence for input {index}");
+        }
+        assert!(model.take_batch_music().is_empty());
+    }
+
+    #[test]
+    fn music_batch_cancellation_preserves_completed_inputs_and_clears_unstarted_slots() {
+        // A process-global stop must not interrupt unrelated parallel tests.
+        const CHILD: &str = "FOCR_TEST_MUSIC_BATCH_CANCEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "native_engine::tests::music_batch_cancellation_preserves_completed_inputs_and_clears_unstarted_slots",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .expect("isolated cancellation test");
+            assert!(status.success(), "isolated cancellation test: {status}");
+            return;
+        }
+        crate::reset_shutdown();
+        let model = OcrModel::assemble(
+            PathBuf::from("<music-batch-cancel>"),
+            SidecarBundle::default(),
+            model_arch::arch_by_id("tromr").expect("TrOMR registered"),
+            Weights::default(),
+            None,
+        );
+        let (xml, meta) = music_batch_page("clef-G2+nonote_quarter+rest-quarter+barline");
+        let paths = ["completed.png", "interrupted.png", "unstarted.png"].map(Path::new);
+        let mut started = Vec::new();
+        let rows = model.recognize_sequential_batch(&paths, |path| {
+            started.push(path.to_owned());
+            *model.music_meta.lock().unwrap() = Some(meta.clone());
+            if path == paths[1] {
+                crate::request_shutdown();
+                crate::cancel_checkpoint()?;
+            }
+            Ok(xml.clone())
+        });
+        crate::reset_shutdown();
+        assert_eq!(started, paths[..2]);
+        assert_eq!(rows.len(), paths.len());
+        assert_eq!(rows[0].as_ref().unwrap(), &xml);
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|row| matches!(row, Err(FocrError::Cancelled)))
+        );
+        let music = model.take_batch_music();
+        assert_eq!(music.len(), paths.len());
+        assert_eq!(music[0].as_ref().unwrap().staves, meta.staves);
+        assert!(music[1..].iter().all(Option::is_none));
+        assert!(model.take_music_meta().is_none());
+
+        // A later run after the caller resets cancellation starts with new
+        // evidence, including when the input names are the same.
+        let next = model.recognize_sequential_batch(&paths[..1], |_| Ok("text".into()));
+        assert_eq!(next[0].as_ref().unwrap(), "text");
+        assert!(model.take_batch_music()[0].is_none());
     }
 
     #[test]

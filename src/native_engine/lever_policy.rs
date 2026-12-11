@@ -304,6 +304,10 @@ pub(crate) static UOCR2_LEVER_POLICY: LeverPolicy = LeverPolicy {
             AllowListed("multi-page budget tests (U2-X2)"),
         ),
         lever(
+            "FOCR_TEST_MUSIC_BATCH_CANCEL_CHILD",
+            AllowListed("music batch cancellation tests"),
+        ),
+        lever(
             "FOCR_TEST_UNLIMITED_2_RECIPE_MODEL",
             AllowListed("census tests"),
         ),

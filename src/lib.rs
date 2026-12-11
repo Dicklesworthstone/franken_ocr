@@ -618,6 +618,23 @@ impl OcrEngine {
             .unwrap_or_default()
     }
 
+    /// Take (consume) one completed TrOMR page's staff results per input of
+    /// the last [`OcrEngine::recognize_batch`], in input order. Each result
+    /// retains the exact semantic streams, detection indices, bounding boxes,
+    /// skipped staves and sanity warnings. Failed or unstarted inputs and
+    /// non-music models have `None`. Empty before any batch, after a take, or
+    /// when a batch fails before producing per-input results. After a batch
+    /// [`Self::take_music_page_meta`] has nothing to return.
+    #[must_use]
+    pub fn take_batch_music_page_metas(&self) -> Vec<Option<native_engine::MusicPageMeta>> {
+        self.model
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(std::sync::Arc::clone))
+            .map(|model| model.take_batch_music())
+            .unwrap_or_default()
+    }
+
     /// The identity of the model this engine last loaded (U2-E1); `None`
     /// before any load.
     #[must_use]
@@ -956,6 +973,10 @@ impl OcrEngine {
         model_path: &Path,
         images: &[&Path],
     ) -> FocrResult<Vec<FocrResult<String>>> {
+        // Model resolution can fail before the native batch clears its
+        // slots. An attempted new batch must not expose older staff results.
+        drop(self.take_music_page_meta());
+        drop(self.take_batch_music_page_metas());
         let model = self.model_at(model_path)?;
         let owned: Vec<std::path::PathBuf> = images.iter().map(|p| p.to_path_buf()).collect();
         let budget = Self::forward_budget(&model, owned.len());
