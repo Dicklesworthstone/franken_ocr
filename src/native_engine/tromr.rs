@@ -1148,6 +1148,25 @@ fn key_fifths(name: &str) -> Option<i32> {
     })
 }
 
+/// Sounding alteration supplied by a major key signature, in semitones.
+/// Unlike a printed accidental, a key signature applies in every octave.
+fn key_alteration(fifths: i32, step: char) -> i32 {
+    let (order, alteration) = if fifths >= 0 {
+        ("FCGDAEB", 1)
+    } else {
+        ("BEADGCF", -1)
+    };
+    if order
+        .chars()
+        .take(fifths.unsigned_abs() as usize)
+        .any(|letter| letter == step)
+    {
+        alteration
+    } else {
+        0
+    }
+}
+
 /// One parsed note within an event (chord group).
 struct XmlNote {
     step: char,
@@ -1166,6 +1185,9 @@ struct XmlNote {
 /// to N whole-measure rests; a `nonote_<dur>` event (the pitch head
 /// abstained on a note step) renders as a rest of that duration — the
 /// semantic string keeps the model-native `nonote` form for scoring.
+/// Printed accidentals are resolved against the key signature and earlier
+/// accidentals at the same pitch and octave in the measure, so MusicXML
+/// `<alter>` carries the sounding pitch rather than just the printed symbol.
 ///
 /// # Errors
 /// A token that parses as none of the §9 vocabulary classes.
@@ -1557,6 +1579,8 @@ fn part_measures(merged: &str) -> FocrResult<String> {
     let mut current = String::new();
     let mut attributes = String::new();
     let mut divisions_emitted = false;
+    let mut key_signature = 0;
+    let mut measure_accidentals = std::collections::BTreeMap::new();
 
     fn flush(current: &mut String, measures: &mut Vec<String>) {
         if !current.is_empty() {
@@ -1581,6 +1605,8 @@ fn part_measures(merged: &str) -> FocrResult<String> {
             let fifths = key_fifths(key).ok_or_else(|| {
                 FocrError::Other(anyhow::anyhow!("tromr xml: unknown key {event:?}"))
             })?;
+            key_signature = fifths;
+            measure_accidentals.clear();
             attributes.push_str(&format!("      <key><fifths>{fifths}</fifths></key>\n"));
             continue;
         }
@@ -1608,6 +1634,7 @@ fn part_measures(merged: &str) -> FocrResult<String> {
         }
         if event == "barline" {
             flush(&mut current, &mut measures);
+            measure_accidentals.clear();
             continue;
         }
         if let Some(n) = event.strip_prefix("multirest-") {
@@ -1615,6 +1642,7 @@ fn part_measures(merged: &str) -> FocrResult<String> {
                 FocrError::Other(anyhow::anyhow!("tromr xml: bad multirest {event:?}"))
             })?;
             flush(&mut current, &mut measures);
+            measure_accidentals.clear();
             for _ in 0..n {
                 current
                     .push_str("    <note><rest measure=\"yes\"/><duration>256</duration></note>\n");
@@ -1687,6 +1715,20 @@ fn part_measures(merged: &str) -> FocrResult<String> {
                         "tromr xml: unknown accidental {other:?} in {atom:?}"
                     )));
                 }
+            };
+            // TrOMR's lift stream records PRINTED accidentals. For example,
+            // upstream d1aa83a's examples/4.txt leaves F/C unmarked under
+            // keySignature-DM, and omits a repeated A3# later in the bar.
+            // MusicXML <alter> instead describes the sounding pitch; key and
+            // bar-local effects must be carried onto each subsequent note.
+            let alter = if let Some(value) = alter {
+                measure_accidentals.insert((step, octave), value);
+                Some(value)
+            } else if let Some(&value) = measure_accidentals.get(&(step, octave)) {
+                Some(value)
+            } else {
+                let value = key_alteration(key_signature, step);
+                (value != 0).then_some(value)
             };
             notes.push(XmlNote {
                 step,
@@ -2137,6 +2179,182 @@ mod tests {
             lift: vec![0, 1],
         };
         assert!(merge_semantic(&tk, &bad).is_err());
+    }
+
+    /// Read the pitch values an importer receives, without consulting the
+    /// semantic parser or its accidental state. Missing MusicXML <alter>
+    /// means the unaltered diatonic pitch, not the key-signature alteration.
+    fn musicxml_pitches(xml: &str) -> Vec<(char, u32, i32)> {
+        xml.split("<pitch>")
+            .skip(1)
+            .map(|tail| {
+                let body = tail.split_once("</pitch>").expect("pitch closes").0;
+                let field = |open: &str, close: &str| {
+                    body.split_once(open)
+                        .and_then(|(_, text)| text.split_once(close))
+                        .map(|(text, _)| text)
+                };
+                let step = field("<step>", "</step>")
+                    .expect("pitch has a step")
+                    .chars()
+                    .next()
+                    .expect("step is not empty");
+                let octave = field("<octave>", "</octave>")
+                    .expect("pitch has an octave")
+                    .parse()
+                    .expect("octave is numeric");
+                let alter = field("<alter>", "</alter>")
+                    .map(|value| value.parse().expect("alteration is numeric"))
+                    .unwrap_or(0);
+                (step, octave, alter)
+            })
+            .collect()
+    }
+
+    /// First four note groups of the pinned upstream example, paired with
+    /// its photographed score and output rendering at the same revision:
+    /// https://github.com/NetEase/Polyphonic-TrOMR/blob/d1aa83a34fb4a05f33ceb4f917917b88600a9bc6/examples/4.txt
+    /// F2/C3 inherit D major; the printed A3# and F4N continue within the bar.
+    #[test]
+    fn musicxml_resolves_printed_accidentals_in_upstream_example() {
+        let xml = semantic_to_musicxml(concat!(
+            "clef-G2+keySignature-DM+",
+            "note-C2N_quarter|note-F2_eighth|note-C3_eighth|note-A3_eighth+",
+            "note-F2_sixteenth|note-C3_sixteenth|note-A3#_sixteenth+",
+            "note-F2_sixteenth|note-C3_sixteenth|note-A3_sixteenth|note-F4N_sixteenth+",
+            "note-C3_eighth|note-A3_eighth|note-F4_eighth|note-A4#_quarter",
+        ))
+        .expect("upstream semantic excerpt renders");
+        assert_eq!(
+            musicxml_pitches(&xml),
+            [
+                ('C', 2, 0),
+                ('F', 2, 1),
+                ('C', 3, 1),
+                ('A', 3, 0),
+                ('F', 2, 1),
+                ('C', 3, 1),
+                ('A', 3, 1),
+                ('F', 2, 1),
+                ('C', 3, 1),
+                ('A', 3, 1),
+                ('F', 4, 0),
+                ('C', 3, 1),
+                ('A', 3, 1),
+                ('F', 4, 0),
+                ('A', 4, 1),
+            ],
+        );
+        assert_eq!(
+            xml.matches("<accidental>natural</accidental>").count(),
+            2,
+            "only the two printed naturals receive a notated accidental",
+        );
+    }
+
+    #[test]
+    fn musicxml_resolves_all_major_key_signatures() {
+        // Independent sounding-pitch expectations in C D E F G A B order.
+        let cases = [
+            ("CM", [0, 0, 0, 0, 0, 0, 0]),
+            ("GM", [0, 0, 0, 1, 0, 0, 0]),
+            ("DM", [1, 0, 0, 1, 0, 0, 0]),
+            ("AM", [1, 0, 0, 1, 1, 0, 0]),
+            ("EM", [1, 1, 0, 1, 1, 0, 0]),
+            ("BM", [1, 1, 0, 1, 1, 1, 0]),
+            ("F#M", [1, 1, 1, 1, 1, 1, 0]),
+            ("C#M", [1, 1, 1, 1, 1, 1, 1]),
+            ("FM", [0, 0, 0, 0, 0, 0, -1]),
+            ("BbM", [0, 0, -1, 0, 0, 0, -1]),
+            ("EbM", [0, 0, -1, 0, 0, -1, -1]),
+            ("AbM", [0, -1, -1, 0, 0, -1, -1]),
+            ("DbM", [0, -1, -1, 0, -1, -1, -1]),
+            ("GbM", [-1, -1, -1, 0, -1, -1, -1]),
+            ("CbM", [-1, -1, -1, -1, -1, -1, -1]),
+        ];
+        for (key, alterations) in cases {
+            let xml = semantic_to_musicxml(&format!(
+                "keySignature-{key}+note-C4_quarter+note-D4_quarter+note-E4_quarter+\
+                 note-F4_quarter+note-G4_quarter+note-A4_quarter+note-B4_quarter",
+            ))
+            .expect("major key renders");
+            let expected: Vec<_> = "CDEFGAB"
+                .chars()
+                .zip(alterations)
+                .map(|(step, alter)| (step, 4, alter))
+                .collect();
+            assert_eq!(musicxml_pitches(&xml), expected, "keySignature-{key}");
+        }
+    }
+
+    #[test]
+    fn musicxml_accidentals_carry_by_octave_until_the_barline() {
+        let xml = semantic_to_musicxml(concat!(
+            "keySignature-DM+note-C4N_quarter+rest-eighth+nonote_eighth+",
+            "note-C4_quarter|note-C5_quarter+note-F4bb_quarter+",
+            "note-F4_quarter+note-F5_quarter+barline+note-C4_quarter+note-F4_quarter",
+        ))
+        .expect("bar-local accidentals render");
+        assert_eq!(
+            musicxml_pitches(&xml),
+            [
+                ('C', 4, 0),
+                ('C', 4, 0),
+                ('C', 5, 1),
+                ('F', 4, -2),
+                ('F', 4, -2),
+                ('F', 5, 1),
+                ('C', 4, 1),
+                ('F', 4, 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn musicxml_key_changes_replace_signature_and_accidental_state() {
+        let xml = semantic_to_musicxml(concat!(
+            "keySignature-EbM+note-B4_quarter+note-E4_quarter+note-A4_quarter+",
+            "note-D4##_quarter+note-D4_quarter+keySignature-GM+",
+            "note-B4_quarter+note-D4_quarter+note-F4_quarter+",
+            "keySignature-CM+note-F4_quarter",
+        ))
+        .expect("key changes render");
+        assert_eq!(
+            musicxml_pitches(&xml),
+            [
+                ('B', 4, -1),
+                ('E', 4, -1),
+                ('A', 4, -1),
+                ('D', 4, 2),
+                ('D', 4, 2),
+                ('B', 4, 0),
+                ('D', 4, 0),
+                ('F', 4, 1),
+                ('F', 4, 0),
+            ],
+        );
+    }
+
+    #[test]
+    fn musicxml_multirests_end_measure_accidentals() {
+        let xml =
+            semantic_to_musicxml("keySignature-GM+note-F4N_quarter+multirest-2+note-F4_quarter")
+                .expect("multirest renders");
+        assert_eq!(musicxml_pitches(&xml), [('F', 4, 0), ('F', 4, 1)]);
+    }
+
+    #[test]
+    fn musicxml_accidental_state_is_independent_for_each_staff() {
+        let xml = staves_to_musicxml(&[
+            "keySignature-GM+note-F4N_quarter+note-F4_quarter".to_owned(),
+            "keySignature-GM+note-F4_quarter".to_owned(),
+            "note-F4_quarter".to_owned(),
+        ])
+        .expect("independent staves render");
+        assert_eq!(
+            musicxml_pitches(&xml),
+            [('F', 4, 0), ('F', 4, 0), ('F', 4, 1), ('F', 4, 0)],
+        );
     }
 
     #[test]
