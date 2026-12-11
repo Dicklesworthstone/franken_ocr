@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 #[path = "pdf_base_fonts.rs"]
 mod base_fonts;
+#[path = "pdf_blend.rs"]
+mod blend;
 #[path = "pdf_forms.rs"]
 mod forms;
 #[path = "pdf_image_paint.rs"]
@@ -25,6 +27,8 @@ use image::{DynamicImage, GrayImage, RgbImage};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use ttf_parser::{Face, GlyphId, OutlineBuilder, cff};
+
+use blend::BlendMode;
 
 #[derive(Clone, Copy)]
 pub(super) enum Resolution {
@@ -315,6 +319,7 @@ struct GraphicsState {
     stroke: [u8; 3],
     fill_alpha: f64,
     stroke_alpha: f64,
+    blend_mode: BlendMode,
     text_paint: TextPaint,
     line_width: f64,
     dash: Vec<f64>,
@@ -333,6 +338,7 @@ impl Default for GraphicsState {
             stroke: [0; 3],
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
+            blend_mode: BlendMode::Normal,
             text_paint: TextPaint::Fill,
             line_width: 1.0,
             dash: Vec::new(),
@@ -792,6 +798,7 @@ impl TextRenderContext<'_> {
         if self.graphics.text_paint.fills() {
             self.raster.paint = self.graphics.fill;
             self.raster.paint_alpha = self.graphics.fill_alpha;
+            self.raster.paint_blend = self.graphics.blend_mode;
             self.raster.fill(&path, FillRule::NonZero)?;
         }
         if self.graphics.text_paint.strokes() {
@@ -845,15 +852,17 @@ impl ClipMask {
 /// Storage is allocated once, bounded together with the page and live clips.
 struct PaintBackdrop {
     samples: Vec<u8>,
+    blended: Vec<u16>,
     seen: Vec<u64>,
     touched: Vec<usize>,
     active: bool,
 }
 
 impl PaintBackdrop {
-    fn new(samples: usize, words: usize) -> Self {
+    fn new(samples: usize, blended: usize, words: usize) -> Self {
         Self {
             samples: vec![0; samples],
+            blended: vec![0; blended],
             seen: vec![0; words],
             touched: Vec::with_capacity(words),
             active: false,
@@ -862,6 +871,7 @@ impl PaintBackdrop {
 
     fn bytes(&self) -> usize {
         self.samples.len()
+            + self.blended.len() * size_of::<u16>()
             + self.seen.len() * size_of::<u64>()
             + self.touched.capacity() * size_of::<usize>()
     }
@@ -874,6 +884,20 @@ impl PaintBackdrop {
     }
 
     fn capture(&mut self, index: usize, offset: usize, current: &[u8]) -> &[u8] {
+        if self.first_touch(index) {
+            self.samples[offset..offset + current.len()].copy_from_slice(current);
+        }
+        &self.samples[offset..offset + current.len()]
+    }
+
+    fn capture_blended(&mut self, index: usize, offset: usize, current: &[u16]) -> &[u16] {
+        if self.first_touch(index) {
+            self.blended[offset..offset + current.len()].copy_from_slice(current);
+        }
+        &self.blended[offset..offset + current.len()]
+    }
+
+    fn first_touch(&mut self, index: usize) -> bool {
         let word = index / 64;
         let bit = 1_u64 << (index % 64);
         if self.seen[word] & bit == 0 {
@@ -881,9 +905,10 @@ impl PaintBackdrop {
                 self.touched.push(word);
             }
             self.seen[word] |= bit;
-            self.samples[offset..offset + current.len()].copy_from_slice(current);
+            true
+        } else {
+            false
         }
-        &self.samples[offset..offset + current.len()]
     }
 }
 
@@ -898,13 +923,27 @@ struct SupersampledRaster {
     channels: usize,
     paint: [u8; 3],
     paint_alpha: f64,
+    paint_blend: BlendMode,
     ink: Vec<u8>,
+    // Exactly one of ink/blended is allocated. Normal-only pages retain the
+    // established byte-exact white-backed route. Non-Normal pages need the
+    // page group's real alpha and store premultiplied color followed by alpha.
+    blended: Vec<u16>,
     clip: Option<Arc<ClipMask>>,
     backdrop: Option<PaintBackdrop>,
 }
 
 impl SupersampledRaster {
     fn new(bounds: [f64; 4], color: bool, resolution: Resolution) -> Result<Self, String> {
+        Self::new_with_blending(bounds, color, resolution, false)
+    }
+
+    fn new_with_blending(
+        bounds: [f64; 4],
+        color: bool,
+        resolution: Resolution,
+        blending: bool,
+    ) -> Result<Self, String> {
         if !bounds.into_iter().all(f64::is_finite)
             || bounds[2] <= bounds[0]
             || bounds[3] <= bounds[1]
@@ -934,10 +973,23 @@ impl SupersampledRaster {
             .checked_mul(u64::from(high_height))
             .ok_or_else(|| "vector working pixel count overflow".to_owned())?;
         let channels = if color { 3 } else { 1 };
-        let working_bytes = working_pixels * channels;
-        if working_bytes > MAX_VECTOR_WORKING_BYTES {
+        let bytes_per_sample = if blending {
+            (channels + 1) * size_of::<u16>() as u64
+        } else {
+            channels
+        };
+        let working_bytes = working_pixels * bytes_per_sample;
+        // Blended samples must coexist with their final u8 output during
+        // downsampling. Object backdrops and clips are released first.
+        let finish_bytes = working_bytes
+            + if blending {
+                output_pixels * channels
+            } else {
+                0
+            };
+        if finish_bytes > MAX_VECTOR_WORKING_BYTES {
             return Err(format!(
-                "vector page needs {working_bytes} supersampled bytes, exceeding the {MAX_VECTOR_WORKING_BYTES}-byte limit"
+                "vector page needs {finish_bytes} raster bytes, exceeding the {MAX_VECTOR_WORKING_BYTES}-byte limit"
             ));
         }
         let allocation = usize::try_from(working_bytes)
@@ -953,14 +1005,28 @@ impl SupersampledRaster {
             channels: channels as usize,
             paint: [0; 3],
             paint_alpha: 1.0,
-            ink: vec![0; allocation],
+            paint_blend: BlendMode::Normal,
+            ink: if blending {
+                Vec::new()
+            } else {
+                vec![0; allocation]
+            },
+            blended: if blending {
+                vec![0; allocation / size_of::<u16>()]
+            } else {
+                Vec::new()
+            },
             clip: None,
             backdrop: None,
         })
     }
 
     fn working_bytes(&self) -> usize {
-        self.ink.len() + self.backdrop.as_ref().map_or(0, PaintBackdrop::bytes)
+        self.sample_bytes() + self.backdrop.as_ref().map_or(0, PaintBackdrop::bytes)
+    }
+
+    fn sample_bytes(&self) -> usize {
+        self.ink.len() + self.blended.len() * size_of::<u16>()
     }
 
     fn begin_object(
@@ -969,7 +1035,7 @@ impl SupersampledRaster {
         graphics: &GraphicsState,
         stack: &[(GraphicsState, PersistentTextState)],
     ) -> Result<(), String> {
-        if !translucent {
+        if !translucent && graphics.blend_mode == BlendMode::Normal {
             self.end_object();
             return Ok(());
         }
@@ -977,10 +1043,14 @@ impl SupersampledRaster {
             let bytes = self
                 .clip_words()
                 .checked_mul(size_of::<u64>() + size_of::<usize>())
-                .and_then(|masks| masks.checked_add(self.ink.len()))
+                .and_then(|masks| masks.checked_add(self.sample_bytes()))
                 .ok_or_else(|| "vector paint memory count overflow".to_owned())?;
             check_clip_memory(self.working_bytes(), bytes, graphics, stack)?;
-            self.backdrop = Some(PaintBackdrop::new(self.ink.len(), self.clip_words()));
+            self.backdrop = Some(PaintBackdrop::new(
+                self.ink.len(),
+                self.blended.len(),
+                self.clip_words(),
+            ));
         }
         if let Some(backdrop) = &mut self.backdrop {
             backdrop.begin();
@@ -1380,6 +1450,15 @@ impl SupersampledRaster {
         if self.clip.as_ref().is_some_and(|mask| !mask.contains(index)) {
             return Ok(());
         }
+        if !self.blended.is_empty() {
+            self.composite_blended(
+                index,
+                self.paint.map(|c| f64::from(c) / 255.0),
+                self.paint_alpha,
+                self.paint_blend,
+            );
+            return Ok(());
+        }
         let offset = index * self.channels;
         let backdrop = self.backdrop.as_mut().filter(|backdrop| backdrop.active);
         let original = backdrop.map(|backdrop| {
@@ -1404,10 +1483,50 @@ impl SupersampledRaster {
         Ok(())
     }
 
+    fn composite_blended(&mut self, index: usize, source: [f64; 3], alpha: f64, mode: BlendMode) {
+        let components = self.channels + 1;
+        let offset = index * components;
+        let current = &mut self.blended[offset..offset + components];
+        let original = self
+            .backdrop
+            .as_mut()
+            .filter(|backdrop| backdrop.active)
+            .map(|backdrop| backdrop.capture_blended(index, offset, current));
+        let result = blend::composite(original.unwrap_or(current), source, alpha, mode);
+        current.copy_from_slice(&result[..components]);
+    }
+
     fn finish(mut self) -> Result<DynamicImage, String> {
+        self.backdrop = None;
+        self.clip = None;
         let channels = self.channels;
         let factor = self.samples_per_pixel;
-        let output = if factor == 1 {
+        let output = if !self.blended.is_empty() {
+            let components = channels + 1;
+            let denominator = u64::from(u16::MAX) * u64::from(factor * factor);
+            let mut output =
+                Vec::with_capacity(self.width as usize * self.height as usize * channels);
+            for y in 0..self.height {
+                for x in 0..self.width {
+                    let mut sums = [0_u64; 3];
+                    for sy in 0..factor {
+                        let row = (y * factor + sy) as usize * self.high_width as usize;
+                        let start = (row + (x * factor) as usize) * components;
+                        let end = start + factor as usize * components;
+                        for sample in self.blended[start..end].chunks_exact(components) {
+                            let white = u64::from(u16::MAX - sample[channels]);
+                            for (sum, &color) in sums.iter_mut().zip(&sample[..channels]) {
+                                *sum += u64::from(color) + white;
+                            }
+                        }
+                    }
+                    for sum in &sums[..channels] {
+                        output.push(((sum * 255 + denominator / 2) / denominator) as u8);
+                    }
+                }
+            }
+            output
+        } else if factor == 1 {
             for byte in &mut self.ink {
                 *byte = 255 - *byte;
             }
@@ -1802,6 +1921,7 @@ pub(super) fn render_page(
         .operations
         .as_deref()
         .unwrap_or(&content.operations);
+    let blending = content_uses_blending(doc, page_id, operations, &expanded.states)?;
     // Keep monochrome documents at one byte per supersample. Neutral CMYK
     // inks (C=M=Y) and neutral RGB also render identically in one channel.
     let color = !expanded.images.is_empty()
@@ -1809,7 +1929,11 @@ pub(super) fn render_page(
             matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K")
                 && device_color(&op.operator, &op.operands).is_ok_and(|[r, g, b]| r != g || g != b)
         });
-    let mut raster = SupersampledRaster::new(bounds, color, resolution)?;
+    let mut raster = if blending {
+        SupersampledRaster::new_with_blending(bounds, color, resolution, true)?
+    } else {
+        SupersampledRaster::new(bounds, color, resolution)?
+    };
     let mut graphics = GraphicsState::default();
     let mut stack = Vec::<(GraphicsState, PersistentTextState)>::new();
     let mut path = PaintPath::default();
@@ -1974,6 +2098,7 @@ pub(super) fn render_page(
                     )?;
                     raster.paint = graphics.fill;
                     raster.paint_alpha = graphics.fill_alpha;
+                    raster.paint_blend = graphics.blend_mode;
                     raster.fill(&path, rule)?;
                     if op.starts_with(['B', 'b']) {
                         stroke_current_path(&mut raster, &path, &graphics)?;
@@ -1998,7 +2123,7 @@ pub(super) fn render_page(
                 }
                 "BT" => {
                     require_no_operands(&operation.operands, "BT")?;
-                    // Alpha can change between glyphs. Capture the original
+                    // Alpha and blend mode can change between glyphs. Capture the original
                     // backdrop from the first glyph, even if it is opaque,
                     // whenever this text object will use transparency.
                     let translucent = graphics.fill_alpha < 1.0
@@ -2019,7 +2144,10 @@ pub(super) fn render_page(
                                     .copied()
                                     .or_else(|| page_ext_gstate(doc, page_id, name).ok());
                                 state.is_some_and(|state| {
-                                    [b"ca".as_slice(), b"CA".as_slice()].iter().any(|key| {
+                                    state.get(b"BM").ok().is_some_and(|value| {
+                                        BlendMode::parse(doc, value)
+                                            .is_ok_and(|mode| mode != BlendMode::Normal)
+                                    }) || [b"ca".as_slice(), b"CA".as_slice()].iter().any(|key| {
                                         state.get(key).ok().is_some_and(|value| {
                                             doc.dereference(value)
                                                 .ok()
@@ -2187,14 +2315,7 @@ pub(super) fn render_page(
                         .images
                         .get(*index as usize)
                         .ok_or("invalid image binding")?;
-                    image_budget.paint(
-                        &mut raster,
-                        graphics.ctm,
-                        graphics.fill,
-                        graphics.fill_alpha,
-                        doc,
-                        *source,
-                    )
+                    image_budget.paint(&mut raster, &graphics, doc, *source)
                 }
                 "gs" => {
                     let [Object::Name(name)] = operation.operands.as_slice() else {
@@ -2240,7 +2361,48 @@ pub(super) fn render_page(
     if marked_content_depth != 0 {
         return Err("unterminated marked content (BMC/BDC without EMC)".to_owned());
     }
+    // Let finish release the last page clip and object snapshot before it
+    // allocates the output; no graphics-state Arc may keep an old clip live.
+    drop(graphics);
+    drop(stack);
+    drop(path);
+    drop(text_clip);
     raster.finish()
+}
+
+fn content_uses_blending(
+    doc: &Document,
+    page_id: ObjectId,
+    operations: &[Operation],
+    scoped_states: &BTreeMap<Vec<u8>, &Dictionary>,
+) -> Result<bool, String> {
+    let mut blending = false;
+    for (index, operation) in operations.iter().enumerate() {
+        if operation.operator != "gs" {
+            continue;
+        }
+        let result = (|| -> Result<(), String> {
+            let [Object::Name(name)] = operation.operands.as_slice() else {
+                return Err("gs expects one graphics-state resource name".to_owned());
+            };
+            let state = match scoped_states.get(name) {
+                Some(state) => *state,
+                None => page_ext_gstate(doc, page_id, name)?,
+            };
+            if let Ok(value) = state.get(b"BM") {
+                let mode = BlendMode::parse(doc, value).map_err(|error| {
+                    format!(
+                        "ExtGState /{} key /BM: {error}",
+                        String::from_utf8_lossy(name)
+                    )
+                })?;
+                blending |= mode != BlendMode::Normal;
+            }
+            Ok(())
+        })();
+        result.map_err(|error| format!("vector content operation {index} (gs) failed: {error}"))?;
+    }
+    Ok(blending)
 }
 
 fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String> {
@@ -2293,6 +2455,7 @@ fn stroke_current_path(
 ) -> Result<(), String> {
     raster.paint = graphics.stroke;
     raster.paint_alpha = graphics.stroke_alpha;
+    raster.paint_blend = graphics.blend_mode;
     let (width, dash, dash_phase) = page_space_stroke_parameters(graphics)?;
     raster.stroke(
         path,
@@ -3508,7 +3671,7 @@ fn page_ext_gstate<'a>(
 
 /// ISO 32000-1, 8.4.5 (Table 58): entries are optional and cumulative.
 /// A producer can set line geometry through `gs` instead of `w/J/j/M/d`.
-/// Constant opacity uses the Normal blend mode (11.6.4.4). Other transparency
+/// Blend modes operate in the admitted page RGB space (11.6.3). Other transparency
 /// and device-dependent operations still refuse rather than silently changing
 /// the page's appearance.
 fn apply_ext_gstate(
@@ -3564,7 +3727,10 @@ fn apply_ext_gstate(
                     }
                     Ok(())
                 }
-                b"BM" if value.as_name().is_ok_and(|name| name == b"Normal") => Ok(()),
+                b"BM" => {
+                    graphics.blend_mode = BlendMode::parse(doc, value)?;
+                    Ok(())
+                }
                 b"SMask" if value.as_name().is_ok_and(|name| name == b"None") => Ok(()),
                 b"SA" | b"AIS" | b"OP" | b"op" if value.as_bool().is_ok_and(|v| !v) => Ok(()),
                 b"TK" if value.as_bool().is_ok_and(|v| v) => Ok(()),
@@ -5003,6 +5169,353 @@ mod tests {
     }
 
     #[test]
+    fn standard_blend_modes_match_pinned_opaque_pixel_oracles() {
+        // Independent CPU capture: PyMuPDF 1.27.2.2 / MuPDF 1.27.2,
+        // Page.get_pixmap(colorspace=csRGB, alpha=False), at 72 and 300 DPI.
+        // Poppler 26.05.0 agrees to <=1 component value. Backdrop RGB is
+        // (.2,.6,.8), source RGB is (.8,.4,.2), both opaque, over the page.
+        // Interior samples avoid differences in edge antialiasing.
+        let oracle = [
+            ("Normal", [204, 102, 51]),
+            ("Multiply", [41, 61, 41]),
+            ("Screen", [214, 194, 214]),
+            ("Overlay", [82, 133, 173]),
+            ("Darken", [51, 102, 51]),
+            ("Lighten", [204, 153, 204]),
+            ("ColorDodge", [255, 255, 255]),
+            ("ColorBurn", [0, 0, 0]),
+            ("HardLight", [173, 122, 82]),
+            ("SoftLight", [89, 141, 180]),
+            ("Difference", [153, 51, 153]),
+            ("Exclusion", [173, 133, 173]),
+            ("Hue", [205, 103, 52]),
+            ("Saturation", [51, 153, 204]),
+            ("Color", [205, 103, 52]),
+            ("Luminosity", [50, 152, 203]),
+        ];
+        let base = type1c_pdf(false);
+        for (mode, expected) in oracle {
+            let bytes = pdf_with_states(
+                Document::load_mem(&base).unwrap(),
+                dictionary! { "Blend" => dictionary! { "BM" => mode } },
+                b"0.2 0.6 0.8 rg 0 0 100 100 re f
+                  /Blend gs 0.8 0.4 0.2 rg 0 0 100 100 re f",
+            );
+            let pdf = PdfPages::from_bytes(&bytes).unwrap();
+            for (image, point) in [
+                (pdf.render(0).unwrap(), 50),
+                (pdf.render_for_ocr(0).unwrap(), 208),
+            ] {
+                let actual = image.into_rgb8().get_pixel(point, point).0;
+                for (actual, expected) in actual.into_iter().zip(expected) {
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "{mode}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translucent_blend_modes_match_the_independent_alpha_oracle() {
+        // Poppler 26.05.0, pdftoppm -r 72, on the same RGB pair as above,
+        // with backdrop ca=.4 and source ca=.6. Quantization differs by <=1
+        // from the full ISO premultiplied equation stored at 16 bits here.
+        // MuPDF 1.27.2 agrees on separable modes to <=3 but its non-isolated
+        // nonseparable path differs materially; see DISC-PDF-001. An isolated
+        // source Form in that same pinned MuPDF confirms these expectations.
+        let oracle = [
+            ("Normal", [191, 146, 124]),
+            ("Multiply", [152, 136, 121]),
+            ("Screen", [194, 168, 164]),
+            ("Overlay", [161, 154, 154]),
+            ("Darken", [155, 146, 124]),
+            ("Lighten", [191, 158, 161]),
+            ("ColorDodge", [203, 183, 173]),
+            ("ColorBurn", [142, 122, 112]),
+            ("HardLight", [184, 152, 131]),
+            ("SoftLight", [164, 156, 155]),
+            ("Difference", [179, 134, 148]),
+            ("Exclusion", [184, 154, 154]),
+            ("Hue", [191, 147, 124]),
+            ("Saturation", [155, 158, 161]),
+            ("Color", [191, 147, 124]),
+            ("Luminosity", [155, 158, 161]),
+        ];
+        let base = type1c_pdf(false);
+        for (mode, expected) in oracle {
+            let bytes = pdf_with_states(
+                Document::load_mem(&base).unwrap(),
+                dictionary! {
+                    "Back" => dictionary! { "ca" => 0.4 },
+                    "Blend" => dictionary! { "BM" => mode, "ca" => 0.6 },
+                },
+                b"/Back gs 0.2 0.6 0.8 rg 0 0 100 100 re f
+                  /Blend gs 0.8 0.4 0.2 rg 0 0 100 100 re f",
+            );
+            let pdf = PdfPages::from_bytes(&bytes).unwrap();
+            for (image, point) in [
+                (pdf.render(0).unwrap(), 50),
+                (pdf.render_for_ocr(0).unwrap(), 208),
+            ] {
+                let actual = image.into_rgb8().get_pixel(point, point).0;
+                for (actual, expected) in actual.into_iter().zip(expected) {
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "{mode}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn achromatic_blend_pages_keep_the_gray_route_and_render_expected_values() {
+        // Poppler 26.05.0, pdftoppm -r 72 and -r 300, with g=.4 then
+        // g=.8. Its 8-bit multiplication differs from our 16-bit intermediate
+        // by one level. Nonseparable RGB functions must stay achromatic and
+        // preserve the backdrop except for Luminosity, which takes the source.
+        let base = type1c_pdf(false);
+        for (mode, expected) in [
+            ("Multiply", 81_u8),
+            ("Screen", 225),
+            ("Hue", 102),
+            ("Saturation", 102),
+            ("Color", 102),
+            ("Luminosity", 204),
+        ] {
+            let bytes = pdf_with_states(
+                Document::load_mem(&base).unwrap(),
+                dictionary! { "Blend" => dictionary! { "BM" => mode } },
+                b"0.4 g 0 0 100 100 re f /Blend gs 0.8 g 0 0 100 100 re f",
+            );
+            let pdf = PdfPages::from_bytes(&bytes).unwrap();
+            for (image, point) in [
+                (pdf.render(0).unwrap(), 50),
+                (pdf.render_for_ocr(0).unwrap(), 208),
+            ] {
+                let DynamicImage::ImageLuma8(image) = image else {
+                    panic!("{mode} unnecessarily expanded a gray page to RGB");
+                };
+                let actual = image.get_pixel(point, point).0[0];
+                assert!(
+                    actual.abs_diff(expected) <= 1,
+                    "{mode}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_blended_object_sees_a_transparent_page_not_white_paint() {
+        for mode in [
+            "Screen",
+            "Difference",
+            "Exclusion",
+            "Hue",
+            "Color",
+            "Luminosity",
+        ] {
+            let states = dictionary! { "Blend" => dictionary! { "BM" => mode } };
+            let image = alpha_page(states.clone(), b"/Blend gs 1 0 0 rg 10 10 60 60 re f");
+            assert_eq!(image.get_pixel(20, 50).0, [255, 0, 0], "{mode}");
+            assert_eq!(image.get_pixel(80, 50).0, [255; 3]);
+            // Explicit white paint is real backdrop coverage, unlike the
+            // output medium. Difference over it must produce cyan.
+            if mode == "Difference" {
+                let white = alpha_page(
+                    states,
+                    b"1 g 0 0 100 100 re f /Blend gs 1 0 0 rg 10 10 60 60 re f",
+                );
+                assert_eq!(white.get_pixel(20, 50).0, [0, 255, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn blend_mode_restores_with_q_and_respects_clipping() {
+        let image = alpha_page(
+            dictionary! { "Blend" => dictionary! { "BM" => "Multiply" } },
+            b"0 0 1 rg 0 0 100 100 re f
+              q /Blend gs 0 0 50 100 re W n 1 0 0 rg 0 0 100 100 re f Q
+              1 0 0 rg 70 0 30 100 re f",
+        );
+        assert_eq!(image.get_pixel(20, 50).0, [0; 3]);
+        assert_eq!(image.get_pixel(60, 50).0, [0, 0, 255]);
+        assert_eq!(image.get_pixel(80, 50).0, [255, 0, 0]);
+    }
+
+    #[test]
+    fn opaque_blended_stroke_and_fill_stroke_are_single_paint_objects() {
+        let states = dictionary! { "Blend" => dictionary! { "BM" => "Screen" } };
+        let prefix = b"0.2 0.6 0.8 rg 0 0 100 100 re f /Blend gs
+            0.8 0.4 0.2 rg 0.8 0.4 0.2 RG 10 w 1 J 1 j ";
+        let once = alpha_page(
+            states.clone(),
+            &[prefix.as_slice(), b"20 50 m 80 50 l S"].concat(),
+        );
+        let repeated = alpha_page(
+            states.clone(),
+            &[prefix.as_slice(), b"20 50 m 80 50 l 20 50 m 80 50 l S"].concat(),
+        );
+        assert_eq!(repeated, once, "overlapping segments must not self-blend");
+        let separate = alpha_page(
+            states.clone(),
+            &[prefix.as_slice(), b"20 50 m 80 50 l S 20 50 m 80 50 l S"].concat(),
+        );
+        assert_ne!(separate, once, "two objects must blend in paint order");
+        let combined = alpha_page(
+            states.clone(),
+            &[prefix.as_slice(), b"20 20 60 60 re B"].concat(),
+        );
+        let filled = alpha_page(states, &[prefix.as_slice(), b"20 20 60 60 re f"].concat());
+        assert_eq!(
+            combined.get_pixel(22, 50),
+            filled.get_pixel(22, 50),
+            "the stroke uses the pre-fill backdrop even at alpha=1"
+        );
+    }
+
+    #[test]
+    fn late_blend_mode_in_text_captures_color_and_alpha_before_the_first_glyph() {
+        let states = dictionary! {
+            "Back" => dictionary! { "ca" => 0.4 },
+            "Opaque" => dictionary! { "ca" => 1 },
+            "Blend" => dictionary! { "BM" => "Screen", "ca" => 0.6 },
+        };
+        let prefix = b"/Back gs 0.2 0.6 0.8 rg 0 0 100 100 re f /Opaque gs ";
+        let once = alpha_page(
+            states.clone(),
+            &[
+                prefix.as_slice(),
+                b"/Blend gs 0.8 0.4 0.2 rg BT /F1 20 Tf 1 0 0 1 20 60 Tm <00> Tj ET",
+            ]
+            .concat(),
+        );
+        let late = alpha_page(
+            states,
+            &[
+                prefix.as_slice(),
+                b"1 0 0 rg BT /F1 20 Tf 1 0 0 1 20 60 Tm <00> Tj
+              /Blend gs 0.8 0.4 0.2 rg 1 0 0 1 20 60 Tm <00> Tj ET",
+            ]
+            .concat(),
+        );
+        assert_eq!(late, once, "TK=true snapshots must include the page alpha");
+    }
+
+    #[test]
+    fn nested_form_blend_preflight_resolves_indirect_arrays_and_local_names() {
+        let base = type1c_pdf(false);
+        let mut doc = Document::load_mem(&base).unwrap();
+        let page = doc.get_pages()[&1];
+        let multiply = doc.add_object(Object::Name(b"Multiply".to_vec()));
+        let choices = doc.add_object(vec![Object::Name(b"FutureMode".to_vec()), multiply.into()]);
+        let local = doc.add_object(dictionary! { "BM" => choices });
+        let inner = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 50.into(), 100.into()],
+                "Resources" => dictionary! { "ExtGState" => dictionary! { "Mode" => local } },
+            },
+            b"/Mode gs 0.8 0.4 0.2 rg 0 0 100 100 re f".to_vec(),
+        ));
+        let outer = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 10.into(), 0.into()],
+                "BBox" => vec![0.into(), 0.into(), 50.into(), 100.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Inner" => inner } },
+            },
+            b"/Inner Do".to_vec(),
+        ));
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("XObject", dictionary! { "Outer" => outer });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let bytes = pdf_with_states(
+            doc,
+            dictionary! { "Mode" => dictionary! { "BM" => "Screen" } },
+            b"0.2 0.6 0.8 rg 0 0 100 100 re f /Mode gs /Outer Do
+              0.8 0.4 0.2 rg 70 0 30 100 re f",
+        );
+        let expected = pdf_with_states(
+            Document::load_mem(&base).unwrap(),
+            dictionary! {
+                "Multiply" => dictionary! { "BM" => "Multiply" },
+                "Screen" => dictionary! { "BM" => "Screen" },
+            },
+            b"0.2 0.6 0.8 rg 0 0 100 100 re f
+             q 10 0 50 100 re W n /Multiply gs 0.8 0.4 0.2 rg 10 0 100 100 re f Q
+             /Screen gs 0.8 0.4 0.2 rg 70 0 30 100 re f",
+        );
+        let actual = PdfPages::from_bytes(&bytes).unwrap();
+        let expected = PdfPages::from_bytes(&expected).unwrap();
+        assert_eq!(actual.render(0).unwrap(), expected.render(0).unwrap());
+        assert_eq!(
+            actual.render_for_ocr(0).unwrap(),
+            expected.render_for_ocr(0).unwrap()
+        );
+    }
+
+    #[test]
+    fn blended_color_alpha_and_object_backdrops_share_the_existing_memory_cap() {
+        for (color, components) in [(false, 2), (true, 4)] {
+            let mut raster = SupersampledRaster::new_with_blending(
+                [0., 0., 8., 8.],
+                color,
+                Resolution::PagePoints,
+                true,
+            )
+            .unwrap();
+            let graphics = GraphicsState {
+                blend_mode: BlendMode::Multiply,
+                ..GraphicsState::default()
+            };
+            assert!(
+                raster.ink.is_empty(),
+                "do not retain an unused u8 page buffer"
+            );
+            assert_eq!(raster.blended.len(), 32 * 32 * components);
+            let sample_bytes = raster.blended.len() * size_of::<u16>();
+            raster.begin_object(false, &graphics, &[]).unwrap();
+            let backdrop = raster.backdrop.as_ref().unwrap();
+            assert!(backdrop.samples.is_empty());
+            let pointer = backdrop.blended.as_ptr();
+            assert_eq!(
+                raster.working_bytes(),
+                sample_bytes * 2 + raster.clip_words() * (size_of::<u64>() + size_of::<usize>())
+            );
+            raster.paint_blend = BlendMode::Multiply;
+            raster.paint_alpha = 0.5;
+            raster.mark(0, 0).unwrap();
+            let once = raster.blended[..components].to_vec();
+            raster.mark(0, 0).unwrap();
+            assert_eq!(&raster.blended[..components], once);
+            raster.end_object();
+            raster.begin_object(false, &graphics, &[]).unwrap();
+            raster.mark(0, 0).unwrap();
+            assert_ne!(&raster.blended[..components], once);
+            assert_eq!(raster.backdrop.as_ref().unwrap().blended.as_ptr(), pointer);
+            let bytes = raster.working_bytes();
+            let available = MAX_VECTOR_WORKING_BYTES as usize - bytes;
+            check_clip_memory(bytes, available, &graphics, &[]).unwrap();
+            assert!(check_clip_memory(bytes, available + 1, &graphics, &[]).is_err());
+        }
+        assert!(
+            SupersampledRaster::new_with_blending(
+                [0., 0., 2048., 2048.],
+                true,
+                Resolution::PagePoints,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn page_rgb_transparency_group_preserves_non_knockout_compositing() {
         let states = dictionary! { "Half" => dictionary! { "ca" => 0.5 } };
         let content = b"/Half gs 10 10 60 60 re f 40 40 50 50 re f";
@@ -5329,7 +5842,7 @@ mod tests {
             ("CA", Object::Real(1.01)),
             ("ca", Object::Real(-0.01)),
             ("ca", Object::Boolean(false)),
-            ("BM", Object::Name(b"Multiply".to_vec())),
+            ("BM", Object::Name(b"UnrecognizedMode".to_vec())),
             ("SMask", Object::Dictionary(Dictionary::new())),
             ("SA", Object::Boolean(true)),
             ("AIS", Object::Boolean(true)),

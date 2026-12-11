@@ -556,17 +556,25 @@ Image-free pages can also render embedded glyph outlines, including LilyPond sco
 embedded TrueType fonts, including compressed font programs. It handles
 grayscale, RGB, and device CMYK fills and strokes, including white overpainting.
 Named graphics states (`gs` / `ExtGState`) can set line widths, caps, joins,
-miter limits and dash patterns. Constant opacity (`CA`/`ca` from 0 to 1) is supported
-for strokes, fills, glyphs and images with `Normal` blending; image opacity also
-multiplies the image's supported soft mask. Overlapping segments of one stroke,
+miter limits and dash patterns. Constant opacity (`CA`/`ca` from 0 to 1) and all
+sixteen standard PDF blend modes are supported for strokes, fills, glyphs and
+images in the admitted RGB blending space, including `Multiply`, `Screen`,
+`SoftLight`, `Hue`, `Saturation`, `Color` and `Luminosity`. Image opacity also
+multiplies the image's supported soft mask. Blend-mode fallback arrays choose the
+first recognized name. Blending retains the page's color and alpha, so an
+unpainted area remains transparent until the final white output is produced.
+Overlapping segments of one stroke,
 combined fill/stroke operations and glyphs in one text object retain their PDF
 knockout behavior, so their overlaps do not acquire unintended extra opacity.
 Settings accumulate and follow graphics-state save/restore, including inside text
 objects and nested Forms. Page transparency groups with the default or `DeviceRGB`
-blending space and no knockout are supported. Other blend modes, graphics-state
-soft masks, unsupported transparency groups and overprint settings still produce
+blending space and no knockout are supported. Graphics-state soft masks,
+unsupported transparency groups and overprint settings still produce
 a diagnostic rather than an inaccurate raster. Transparency buffers share the
-renderer’s bounded memory budget with the page and its clipping masks.
+renderer’s bounded memory budget with the page and its clipping masks. See
+[PDF blend modes and oracle coverage](docs/pdf-blend-modes.md) for the supported
+contract and the measured reference-renderer differences; this does not claim
+pixel-exact MuPDF preprocessing parity.
 Vector clipping paths use nonzero or even-odd winding (`W`/`W*`), intersect with
 the active clip, and survive graphics-state save/restore. Clipping applies to
 fills, strokes, and embedded glyphs on the same antialiased sample grid; saved

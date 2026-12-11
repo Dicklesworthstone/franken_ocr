@@ -321,6 +321,65 @@ fn text_outline_clipping_masks_the_scan_in_the_complete_ocr_raster() {
     );
 }
 
+#[test]
+fn blend_modes_reach_ocr_with_the_complete_paths_and_scan() {
+    use lopdf::{Document, Stream, dictionary};
+
+    let mut doc = Document::load_mem(MIXED).unwrap();
+    let page = doc.get_pages()[&1];
+    let parent = doc
+        .get_dictionary(page)
+        .unwrap()
+        .get(b"Parent")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    doc.get_dictionary_mut(parent)
+        .unwrap()
+        .get_mut(b"Resources")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set(
+            "ExtGState",
+            dictionary! {
+                "Blend" => dictionary! { "BM" => "Multiply" },
+            },
+        );
+    let content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"0 0 1 rg 0 0 100 100 re f /Blend gs 1 0 0 rg
+          10 10 2 12 re 18 10 2 12 re 12 15 6 2 re f
+          q 40 0 0 40 45 40 cm /Scan Do Q"
+            .to_vec(),
+    ));
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("Contents", content);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let pdf = PdfPages::from_bytes(&bytes).unwrap();
+    assert_eq!(pdf.extract_text(0).unwrap(), "");
+    let preview = pdf.render(0).unwrap().into_rgb8();
+    assert_eq!(preview.dimensions(), (100, 100));
+    assert_eq!(preview.get_pixel(11, 84).0, [0; 3]);
+    assert_eq!(preview.get_pixel(55, 29).0, [0, 0, 65]);
+    let mut calls = 0;
+    let text = pdf
+        .extract_text_or_ocr(0, |raster| {
+            calls += 1;
+            let raster = raster.into_rgb8();
+            assert_eq!(raster.dimensions(), (417, 417));
+            assert_eq!(raster.get_pixel(46, 350).0, [0; 3]);
+            assert_eq!(raster.get_pixel(230, 120).0, [0, 0, 65]);
+            assert_eq!(raster.get_pixel(4, 4).0, [0, 0, 255]);
+            Ok("blended H and scan".into())
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(text, "blended H and scan");
+}
+
 #[cfg(feature = "native")]
 mod cli {
     use std::fs::File;

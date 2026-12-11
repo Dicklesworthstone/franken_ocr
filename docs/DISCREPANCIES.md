@@ -1404,6 +1404,59 @@ transformers 4.52.1), both in `docs/truth-pack/PINNED_SOURCES.md` under "Unlimit
     EXACT under the kill-switch once the L0 fixture exists)
 - Review date: 2026-07-01
 
+## DISC-PDF-001: Native PDF blends and the pinned MuPDF nonisolated path
+
+- claim_id / evidence_id: CLAIM-pdf-standard-blends →
+    `src/pdf_vector.rs::tests::translucent_blend_modes_match_the_independent_alpha_oracle`,
+    `src/pdf_image_paint.rs::tests::interpolated_soft_mask_blends_without_invisible_color_bleeding`
+    and the self-contained probe in [PDF blend modes](pdf-blend-modes.md).
+- Provenance: PDF rasterization only; no model weights or model-source changes.
+    PyMuPDF **1.27.2.2 / MuPDF 1.27.2**, the PDF pin in
+    `docs/truth-pack/PINNED_SOURCES.md`, versus Poppler **26.05.0**. The recipe
+    prints SHA-256 hashes of its generated fixtures. The content is two RGB
+    rectangles, backdrop `(0.2, 0.6, 0.8)` at alpha 0.4 followed by source
+    `(0.8, 0.4, 0.2)` at alpha 0.6. Native implementation follows ISO 32000-1
+    sections 11.3.5/11.3.6, including the June 2009 Adobe boundary corrections.
+    The recipe's `Color` fixture without an explicit page group has SHA-256
+    `4f5e13c413fdcb5bc5d13db34ea2a47dadcb4adfaa3f59d21d74f3f01188de42`.
+- CPU feature string: x86_64 Linux; native compositing uses scalar f64 with
+    sixteen-bit premultiplied color/alpha storage and has no SIMD dispatch.
+- Exact command + env: the Python block in `docs/pdf-blend-modes.md`, with
+    pinned PyMuPDF on `PYTHONPATH`, and `pdftoppm -r 72 -singlefile -`.
+    Model-free native regression:
+    `cargo test --locked --no-default-features --features library --lib pdf:: -- --test-threads=1`.
+- Reference behavior: pinned MuPDF's nonisolated rectangle output at pixel
+    `(50, 50)` is Hue `(209,140,105)`, Saturation `(160,156,154)`, Color
+    `(220,137,93)` and Luminosity `(172,152,142)`. Poppler produces
+    `(191,147,124)`, `(155,158,161)`, `(191,147,124)` and `(155,158,161)`
+    respectively. Adding an explicit RGB page group or flattening MuPDF RGBA
+    onto white does not remove the split. Wrapping only the source rectangle
+    in an isolated RGB Form gives MuPDF values within two levels of Poppler.
+- Our impl: `src/pdf_blend.rs::composite` unpremultiplies the actual backdrop
+    and applies the full ISO alpha equation, then flattens onto white at final
+    output. Native tests retain the Poppler/ISO expectations with a one-level
+    quantization allowance. The isolated Form probe diagnoses the reference
+    split; native Form transparency groups remain unsupported.
+- Fallback / kill-switch state: no runtime reference-mode switch. No silent
+    Python or external-renderer fallback is introduced. An explicit external
+    rasterization with pinned MuPDF remains available for comparison. This
+    entry does not grant an accepted L0 divergence or close the parity gate.
+- Measured impact: the two reference renderers differ by up to **31/255** per
+    channel on the four nonseparable rectangle samples above. The masked blue
+    `Screen` image over opaque `(0.2,0.6,0.8)` at alpha 0.6 also differs:
+    MuPDF `(67,177,251)`, Poppler `(51,153,234)`, ISO `(51,153,235)` at its fully
+    covered interior. Opaque sixteen-mode RGB samples agree within one level;
+    this is not a claim about every translucent image or every interpolation
+    grid. OCR CER, token differences and preprocessing-tensor parity are
+    **unmeasured** for these PDF inputs.
+- Resolution: **INVESTIGATING** for pinned MuPDF/L0 parity. The new renderer
+    functionality preserves the primary compositing equation; the broader
+    `bd-0a7.4` PDF coverage work remains open.
+- Tests affected: the native alpha and masked-image tests above assert ISO/
+    Poppler behavior. No existing oracle expectation, skip or XFAIL is changed
+    to conceal the measured reference split.
+- Review date: 2026-12-11.
+
 ---
 
 Entry shape reference (a **template**, not a measurement):
