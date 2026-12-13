@@ -13,12 +13,21 @@ use super::super::scan::PaintImage;
 const MAX_FORM_INVOCATIONS: usize = 4096;
 const MAX_RESOURCE_BINDINGS: usize = 1024;
 
+#[derive(Clone, Copy)]
+pub(super) enum GroupBoundary {
+    Begin,
+    End,
+}
+
 #[derive(Default)]
 pub(super) struct Expanded<'a> {
     pub operations: Option<Vec<Operation>>,
     pub fonts: BTreeMap<Vec<u8>, &'a Dictionary>,
     pub states: BTreeMap<Vec<u8>, &'a Dictionary>,
     pub images: Vec<PaintImage<'a>>,
+    // Boundaries are attached to expanded instruction offsets, never encoded
+    // as synthetic PDF operators that an input stream could impersonate.
+    pub groups: Vec<(usize, GroupBoundary)>,
 }
 
 pub(super) fn expand<'a>(
@@ -180,14 +189,13 @@ impl<'a> Expander<'a> {
                 "unsupported FormType"
             );
         }
-        for key in [
-            b"Group".as_slice(),
-            b"OC",
-            b"Ref",
-            b"OPI",
-            b"PS",
-            b"Subtype2",
-        ] {
+        let isolated = if dict.has(b"Group") {
+            check_isolated_group(self.doc, dict.get_deref(b"Group", self.doc)?.as_dict()?)?;
+            true
+        } else {
+            false
+        };
+        for key in [b"OC".as_slice(), b"Ref", b"OPI", b"PS", b"Subtype2"] {
             ensure!(
                 !dict.has(key),
                 "unsupported Form /{}",
@@ -232,12 +240,52 @@ impl<'a> Expander<'a> {
         };
         let bytes = self.budget.read_stream(stream)?;
         let content = self.budget.operations(&bytes)?;
+        if isolated {
+            self.bindings
+                .groups
+                .push((self.ops.len(), GroupBoundary::Begin));
+        }
         self.stack.push(id);
         self.walk(&content.operations, local)?;
         self.stack.pop();
+        if isolated {
+            self.bindings
+                .groups
+                .push((self.ops.len(), GroupBoundary::End));
+        }
         self.ops.push(Operation::new("Q", vec![]));
         Ok(())
     }
+}
+
+/// ISO 32000-1, 11.4.5 and 11.6.6: an isolated, non-knockout group starts
+/// transparent, blends in its own space, then paints once into its parent.
+/// Keep other group semantics explicit until their compositors exist.
+fn check_isolated_group(doc: &Document, group: &Dictionary) -> Result<()> {
+    ensure!(
+        group.get_deref(b"S", doc)?.as_name()? == b"Transparency"
+            && group.get_deref(b"I", doc).and_then(Object::as_bool).ok() == Some(true),
+        "unsupported Form /Group: requires isolated transparency (/I true)"
+    );
+    for (key, value) in group {
+        let value = doc.dereference(value)?.1;
+        let supported = match key.as_slice() {
+            b"Type" => value.as_name().ok() == Some(b"Group".as_slice()),
+            b"S" => value.as_name().ok() == Some(b"Transparency".as_slice()),
+            b"I" => value.as_bool().ok() == Some(true),
+            b"K" => value.as_bool().ok() == Some(false),
+            // The surrounding page painter admits RGB blending. Omitted CS
+            // inherits that space; other explicit spaces need conversions.
+            b"CS" => value.as_name().ok() == Some(b"DeviceRGB".as_slice()),
+            _ => false,
+        };
+        ensure!(
+            supported,
+            "unsupported Form /Group /{}",
+            String::from_utf8_lossy(key)
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -324,5 +372,29 @@ mod tests {
             },
         );
         assert!(expanded_error(&doc).contains("Form nesting limit"));
+    }
+
+    #[test]
+    fn isolated_group_attributes_are_dereferenced_and_strictly_validated() {
+        let mut doc = Document::new();
+        let yes = doc.add_object(Object::Boolean(true));
+        let rgb = doc.add_object(Object::Name(b"DeviceRGB".to_vec()));
+        let valid = dictionary! {
+            "S" => "Transparency", "I" => yes, "CS" => rgb, "K" => false,
+        };
+        check_isolated_group(&doc, &valid).unwrap();
+        for (key, value) in [
+            ("I", Object::Boolean(false)),
+            ("I", Object::Integer(1)),
+            ("K", Object::Boolean(true)),
+            ("K", Object::Integer(0)),
+            ("CS", Object::Name(b"DeviceCMYK".to_vec())),
+            ("Type", Object::Name(b"Other".to_vec())),
+            ("S", Object::Name(b"Other".to_vec())),
+        ] {
+            let mut invalid = valid.clone();
+            invalid.set(key, value);
+            assert!(check_isolated_group(&doc, &invalid).is_err(), "key {key}");
+        }
     }
 }
