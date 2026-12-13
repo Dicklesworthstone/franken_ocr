@@ -5,6 +5,59 @@ use franken_ocr::{FocrError, pdf::PdfPages};
 const MIXED: &[u8] = include_bytes!("fixtures/mixed_text_and_scan.pdf");
 
 #[test]
+fn isolated_transparency_group_preserves_outlined_text_and_scan_for_ocr() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::load_mem(MIXED).unwrap();
+    let page = doc.get_pages()[&1];
+    let parent = doc
+        .get_dictionary(page)
+        .unwrap()
+        .get(b"Parent")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let resources = doc
+        .get_dictionary(parent)
+        .unwrap()
+        .get(b"Resources")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .clone();
+    let form = doc.add_object(Stream::new(
+        dictionary! {
+            "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Group" => dictionary! { "S" => "Transparency", "I" => true },
+            "Resources" => resources,
+        },
+        b"0 g 10 10 2 12 re 18 10 2 12 re 12 15 6 2 re f
+          q 40 0 0 40 45 40 cm /Scan Do Q"
+            .to_vec(),
+    ));
+    let content = doc.add_object(Stream::new(dictionary! {}, b"/Art Do".to_vec()));
+    let page_dict = doc.get_dictionary_mut(page).unwrap();
+    page_dict.set("Contents", Object::Reference(content));
+    page_dict.set(
+        "Resources",
+        dictionary! { "XObject" => dictionary! { "Art" => form } },
+    );
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let pdf = PdfPages::from_bytes(&bytes).unwrap();
+    assert!(pdf.extract_text(0).unwrap().trim().is_empty());
+    let text = pdf
+        .extract_text_or_ocr(0, |raster| {
+            let raster = raster.into_rgb8();
+            assert_eq!(raster.dimensions(), (417, 417));
+            assert!(raster[(46, 350)][0] < 32, "outlined letter was lost");
+            assert!(raster[(230, 120)][0] < 220, "scan was lost");
+            Ok("H and scan".into())
+        })
+        .unwrap();
+    assert_eq!(text, "H and scan");
+}
+
+#[test]
 fn mixed_pages_prefer_embedded_text_and_recognize_only_the_scan() {
     let document = PdfPages::from_bytes(MIXED).unwrap();
     let mut calls = 0;

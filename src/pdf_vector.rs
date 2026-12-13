@@ -60,6 +60,7 @@ const MAX_VECTOR_CONTOURS: usize = 200_000;
 const MAX_VECTOR_GLYPHS: usize = 1_000_000;
 const MAX_VECTOR_FONT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VECTOR_FONT_COUNT: usize = 32;
+const MAX_GROUP_SAMPLES: u64 = 1 << 28;
 const MAX_TYPE1_GLYPH_NAME_BYTES: usize = 255;
 const QUADRATIC_STEPS: usize = 12;
 const CUBIC_STEPS: usize = 16;
@@ -256,9 +257,21 @@ struct RenderBudget {
     path_segments: usize,
     contours: usize,
     glyphs: usize,
+    group_samples: u64,
 }
 
 impl RenderBudget {
+    fn charge_group(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.group_samples = self
+            .group_samples
+            .checked_add(u64::from(width) * u64::from(height))
+            .ok_or_else(|| "transparency group sample count overflow".to_owned())?;
+        if self.group_samples > MAX_GROUP_SAMPLES {
+            return Err("transparency group sampling budget exceeded".to_owned());
+        }
+        Ok(())
+    }
+
     fn charge_path_growth(
         &mut self,
         path: &PaintPath,
@@ -929,6 +942,9 @@ struct SupersampledRaster {
     // established byte-exact white-backed route. Non-Normal pages need the
     // page group's real alpha and store premultiplied color followed by alpha.
     blended: Vec<u16>,
+    // Parent group buffers remain live during child paint. Include them in
+    // every subsequent clip, text and object-backdrop allocation check.
+    retained_bytes: usize,
     clip: Option<Arc<ClipMask>>,
     backdrop: Option<PaintBackdrop>,
 }
@@ -1016,17 +1032,74 @@ impl SupersampledRaster {
             } else {
                 Vec::new()
             },
+            retained_bytes: 0,
             clip: None,
             backdrop: None,
         })
     }
 
     fn working_bytes(&self) -> usize {
-        self.sample_bytes() + self.backdrop.as_ref().map_or(0, PaintBackdrop::bytes)
+        self.retained_bytes
+            + self.sample_bytes()
+            + self.backdrop.as_ref().map_or(0, PaintBackdrop::bytes)
     }
 
     fn sample_bytes(&self) -> usize {
         self.ink.len() + self.blended.len() * size_of::<u16>()
+    }
+
+    fn isolated_layer(
+        &mut self,
+        graphics: &GraphicsState,
+        stack: &[(GraphicsState, PersistentTextState)],
+        budget: &mut RenderBudget,
+    ) -> Result<Self, String> {
+        if self.blended.is_empty() {
+            return Err("transparency group requires an alpha raster".to_owned());
+        }
+        budget.charge_group(self.high_width, self.high_height)?;
+        // A Form invocation is outside every path/text paint object. Its
+        // parent's completed-object snapshot can be released before allocating
+        // the group's plane; retaining it would double the live memory.
+        self.backdrop = None;
+        let retained_bytes = self.working_bytes();
+        check_clip_memory(retained_bytes, self.sample_bytes(), graphics, stack)?;
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            high_width: self.high_width,
+            high_height: self.high_height,
+            bounds: self.bounds,
+            samples_per_point: self.samples_per_point,
+            samples_per_pixel: self.samples_per_pixel,
+            channels: self.channels,
+            paint: [0; 3],
+            paint_alpha: 1.0,
+            paint_blend: BlendMode::Normal,
+            ink: Vec::new(),
+            blended: vec![0; self.blended.len()],
+            retained_bytes,
+            // All child paint is clipped to the caller and transformed BBox.
+            // The parent does not need this extra Arc during final compositing;
+            // q/Q restores the caller's original clip after the group ends.
+            clip: self.clip.take(),
+            backdrop: None,
+        })
+    }
+
+    fn composite_group(&mut self, child: Self, alpha: f64, mode: BlendMode) {
+        let components = self.channels + 1;
+        let scale = f64::from(u16::MAX);
+        for (index, sample) in child.blended.chunks_exact(components).enumerate() {
+            let coverage = f64::from(sample[self.channels]);
+            if coverage == 0.0 {
+                continue;
+            }
+            let color = std::array::from_fn(|i| {
+                f64::from(sample[if self.channels == 1 { 0 } else { i }]) / coverage
+            });
+            self.composite_blended(index, color, alpha * coverage / scale, mode);
+        }
     }
 
     fn begin_object(
@@ -1921,7 +1994,8 @@ pub(super) fn render_page(
         .operations
         .as_deref()
         .unwrap_or(&content.operations);
-    let blending = content_uses_blending(doc, page_id, operations, &expanded.states)?;
+    let blending = content_uses_blending(doc, page_id, operations, &expanded.states)?
+        || !expanded.groups.is_empty();
     // Keep monochrome documents at one byte per supersample. Neutral CMYK
     // inks (C=M=Y) and neutral RGB also render identically in one channel.
     let color = !expanded.images.is_empty()
@@ -1945,8 +2019,35 @@ pub(super) fn render_page(
     let mut fonts = BTreeMap::<Vec<u8>, EmbeddedFont>::new();
     let mut budget = RenderBudget::default();
     let mut image_budget = image_paint::ImageBudget::default();
+    let mut group_boundaries = expanded.groups.iter().peekable();
+    let mut groups = Vec::<(SupersampledRaster, f64, BlendMode)>::new();
 
     for (operation_index, operation) in operations.iter().enumerate() {
+        while let Some((_, boundary)) =
+            group_boundaries.next_if(|(index, _)| *index == operation_index)
+        {
+            match boundary {
+                forms::GroupBoundary::Begin => {
+                    let child = raster.isolated_layer(&graphics, &stack, &mut budget)?;
+                    groups.push((
+                        std::mem::replace(&mut raster, child),
+                        graphics.fill_alpha,
+                        graphics.blend_mode,
+                    ));
+                    // ISO 32000-1, Table 52 and 11.6.6: these parameters
+                    // apply once to the group's result, not to each child.
+                    graphics.fill_alpha = 1.0;
+                    graphics.stroke_alpha = 1.0;
+                    graphics.blend_mode = BlendMode::Normal;
+                }
+                forms::GroupBoundary::End => {
+                    let (mut parent, alpha, mode) =
+                        groups.pop().ok_or("unbalanced transparency group end")?;
+                    parent.composite_group(raster, alpha, mode);
+                    raster = parent;
+                }
+            }
+        }
         if pending_clip.is_some()
             && !matches!(
                 operation.operator.as_str(),
@@ -2351,6 +2452,9 @@ pub(super) fn render_page(
     }
     if pending_clip.is_some() {
         return Err("unterminated clipping path (W/W* without a path-ending operator)".to_owned());
+    }
+    if !groups.is_empty() || group_boundaries.next().is_some() {
+        return Err("unterminated transparency group".to_owned());
     }
     if !stack.is_empty() {
         return Err("unbalanced vector graphics-state save (q)".to_owned());
@@ -5820,6 +5924,161 @@ mod tests {
         let image = pages.render(0).unwrap().into_luma8();
         assert_eq!(image.get_pixel(20, 80)[0], 191);
         assert_eq!(image.get_pixel(70, 80)[0], 128);
+    }
+
+    fn isolated_form_page(body: &[u8], form_states: Dictionary, content: &[u8]) -> PdfPages {
+        let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+        let page = doc.get_pages()[&1];
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 90.into(), 100.into()],
+                "Group" => dictionary! { "S" => "Transparency", "I" => true },
+                "Resources" => dictionary! { "ExtGState" => form_states },
+            },
+            body.to_vec(),
+        ));
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("XObject", dictionary! { "Box" => form });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let bytes = pdf_with_states(
+            doc,
+            dictionary! {
+                "Half" => dictionary! { "ca" => 0.5, "CA" => 0.25 },
+                "Multiply" => dictionary! { "BM" => "Multiply" },
+            },
+            content,
+        );
+        PdfPages::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn isolated_form_opacity_applies_once_to_overlapping_objects() {
+        let page = isolated_form_page(
+            b"1 0 0 rg 0 0 60 100 re f 30 0 60 100 re f",
+            Dictionary::new(),
+            b"0 0 1 rg 0 0 100 100 re f /Half gs /Box Do
+              0 1 0 rg 90 0 10 100 re f",
+        );
+        let image = page.render(0).unwrap().into_rgb8();
+        for x in [10, 40, 80] {
+            assert_eq!(image[(x, 50)].0, [128, 0, 128], "group opacity at {x}");
+        }
+        assert_eq!(image[(95, 50)].0, [0, 128, 128], "caller alpha restored");
+        let ocr = page.render_for_ocr(0).unwrap().into_rgb8();
+        assert_eq!(ocr[(167, 208)].0, [128, 0, 128]);
+    }
+
+    #[test]
+    fn isolated_form_resets_inherited_blend_and_stroke_alpha() {
+        let page = isolated_form_page(
+            b"1 0 0 rg 0 0 60 100 re f
+              0 1 0 rg 30 0 60 100 re f
+              1 1 1 RG 10 w 10 10 m 80 10 l S",
+            Dictionary::new(),
+            b"0.2 0.6 0.8 rg 0 0 100 100 re f /Half gs /Multiply gs /Box Do",
+        );
+        let image = page.render(0).unwrap().into_rgb8();
+        // Internal Normal blending makes the overlap green before the entire
+        // group is multiplied against the backdrop with the caller's ca=0.5.
+        assert_eq!(image[(40, 50)].0, [26, 153, 102]);
+        assert_eq!(image[(10, 50)].0, [51, 77, 102]);
+        // CA=0.25 belongs to the caller. The group's white stroke is opaque,
+        // so multiplying it leaves the colored backdrop unchanged.
+        assert_eq!(image[(40, 90)].0, [51, 153, 204]);
+    }
+
+    #[test]
+    fn isolated_form_internal_blend_never_sees_the_page_backdrop() {
+        let page = isolated_form_page(
+            b"/Mode gs 0.8 0.4 0.2 rg 0 0 100 100 re f",
+            dictionary! { "Mode" => dictionary! { "BM" => "Multiply" } },
+            b"0.2 0.6 0.8 rg 0 0 100 100 re f /Box Do",
+        );
+        let image = page.render(0).unwrap().into_rgb8();
+        assert_eq!(image[(40, 50)].0, [204, 102, 51]);
+        assert_eq!(image[(95, 50)].0, [51, 153, 204], "Form BBox clips paint");
+    }
+
+    #[test]
+    fn nested_isolated_forms_composite_once_and_restore_transforms_and_clips() {
+        let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+        let page = doc.get_pages()[&1];
+        let group = doc.add_object(dictionary! {
+            "Type" => "Group", "S" => "Transparency", "I" => true, "K" => false,
+            "CS" => "DeviceRGB",
+        });
+        let inner = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form", "Group" => group,
+                "BBox" => vec![0.into(), 0.into(), 50.into(), 100.into()],
+            },
+            b"0 g 0 0 100 100 re f 0 0 100 100 re f".to_vec(),
+        ));
+        let empty = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form", "Group" => group,
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            Vec::new(),
+        ));
+        let outer = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form", "Group" => group,
+                "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 10.into(), 0.into()],
+                "BBox" => vec![0.into(), 0.into(), 40.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Inner" => inner, "Empty" => empty },
+                    "ExtGState" => dictionary! { "Half" => dictionary! { "ca" => 0.5 } },
+                },
+            },
+            b"/Half gs /Empty Do /Inner Do".to_vec(),
+        ));
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("XObject", dictionary! { "Outer" => outer });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let bytes = pdf_with_states(
+            doc,
+            dictionary! { "Half" => dictionary! { "ca" => 0.5 } },
+            b"q 20 0 60 100 re W n /Half gs /Outer Do Q
+              0 g 90 0 10 100 re f",
+        );
+        let image = PdfPages::from_bytes(&bytes)
+            .unwrap()
+            .render(0)
+            .unwrap()
+            .into_luma8();
+        assert_eq!(image[(15, 50)][0], 255, "caller clip");
+        assert_eq!(image[(25, 50)][0], 191, "nested opacity 0.5 * 0.5");
+        assert_eq!(image[(55, 50)][0], 255, "transformed Form BBox");
+        assert_eq!(image[(95, 50)][0], 0, "parent clip/CTM/opacity restored");
+    }
+
+    #[test]
+    fn isolated_group_buffers_and_sampling_share_bounded_page_resources() {
+        let mut raster = SupersampledRaster::new_with_blending(
+            [0., 0., 8., 8.],
+            true,
+            Resolution::PagePoints,
+            true,
+        )
+        .unwrap();
+        let graphics = GraphicsState::default();
+        let mut budget = RenderBudget::default();
+        let bytes = raster.sample_bytes();
+        let mut child = raster.isolated_layer(&graphics, &[], &mut budget).unwrap();
+        assert_eq!(child.working_bytes(), bytes * 2);
+        let grandchild = child.isolated_layer(&graphics, &[], &mut budget).unwrap();
+        assert_eq!(grandchild.working_bytes(), bytes * 3);
+        assert_eq!(budget.group_samples, 2 * 32 * 32);
+        raster.retained_bytes = MAX_VECTOR_WORKING_BYTES as usize - 2 * bytes + 1;
+        assert!(raster.isolated_layer(&graphics, &[], &mut budget).is_err());
+        budget.group_samples = MAX_GROUP_SAMPLES;
+        assert!(budget.charge_group(1, 1).is_err());
     }
 
     #[test]
