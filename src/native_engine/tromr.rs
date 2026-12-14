@@ -34,6 +34,9 @@ use super::tensor::Mat;
 use super::vision_sam::Linear;
 use super::weights::Weights;
 
+mod kern;
+pub use kern::{semantic_to_kern, staves_to_kern};
+
 // Clock seam: `std::time::Instant` traps on wasm32-unknown-unknown; `web-time`
 // re-exports std's types on native targets, so native behavior is unchanged.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1196,8 +1199,8 @@ pub fn semantic_to_musicxml(merged: &str) -> FocrResult<String> {
 }
 
 /// Multi-staff MusicXML: one `<part>` per staff (P1..PN, top-to-bottom —
-/// the E5 full-page contract; cross-staff beat alignment is the deferred
-/// `**kern` follow-up's concern).
+/// the E5 full-page contract). [`staves_to_kern`] additionally aligns the
+/// staves' exact musical onsets for the secondary Humdrum export.
 ///
 /// # Errors
 /// As [`semantic_to_musicxml`], per staff.
