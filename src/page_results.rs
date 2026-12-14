@@ -209,7 +209,24 @@ impl PageResults {
         resume: Option<(&str, &crate::native_engine::DecodeReport)>,
         music: Option<&crate::native_engine::MusicPageMeta>,
     ) {
+        self.independent_with_kern(step, doc, size, resume, music, None);
+    }
+
+    /// Keep native recognition recoverable even when a requested music export
+    /// fails. The projection is part of the row before any resume seal is made.
+    pub(crate) fn independent_with_kern(
+        &self,
+        step: PageStep,
+        doc: &RecognizedDocument,
+        size: (u32, u32),
+        resume: Option<(&str, &crate::native_engine::DecodeReport)>,
+        music: Option<&crate::native_engine::MusicPageMeta>,
+        kern: Option<&FocrResult<String>>,
+    ) {
         let mut row = independent_page_row(step, doc, size, music);
+        if let Some(kern) = kern {
+            crate::cli::merge_kern_result(&mut row, kern);
+        }
         if let Some((raster, report)) = resume {
             crate::page_resume::seal(&mut row, raster, report);
         }
@@ -412,6 +429,137 @@ mod tests {
         assert_eq!(next["source_page"], 5);
         assert!(next.get("staves").is_none());
         assert!(next.get("warnings").is_none());
+    }
+
+    #[test]
+    fn kern_export_failure_keeps_native_page_recoverable() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "focr-page-results-kern-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("score.ndjson");
+        let input = dir.join("score.tiff");
+        let results = PageResults::open(&path, &input, &[&input], 3, 3, false, None).unwrap();
+        let semantic = " clef-G2+note-F4N_quarter|note-A4_quarter+nonote_eighth+barline\n";
+        let music = crate::native_engine::MusicPageMeta {
+            staves: vec![crate::native_engine::MusicStaffResult {
+                index: 1,
+                bbox: (4, 120, 800, 90),
+                semantic: semantic.into(),
+            }],
+            skips: vec![crate::native_engine::tromr::StaffSkip {
+                index: 0,
+                bbox: (4, 10, 800, 90),
+                reason: "decode budget".into(),
+            }],
+            warnings: vec![crate::native_engine::tromr::MusicWarning {
+                kind: "underfull_bar",
+                part: 1,
+                measure: 2,
+                detail: "incomplete measure".into(),
+            }],
+        };
+        let doc = RecognizedDocument {
+            markdown: "<score-partwise>\n  <part id=\"P1\"/>\n</score-partwise>".into(),
+            raw: "<score-partwise>\n  <part id=\"P1\"/>\n</score-partwise>\n".into(),
+            layout: Vec::new(),
+        };
+        let kern = Ok("**kern\n4fn 4a\n*-\n".to_owned());
+        results.independent_with_kern(
+            PageStep {
+                index: 0,
+                source_page: 1,
+                half: None,
+            },
+            &doc,
+            (808, 220),
+            None,
+            Some(&music),
+            Some(&kern),
+        );
+        let failed = Err(FocrError::InputDecode(
+            "**kern export cannot align the staff rhythms".into(),
+        ));
+        results.independent_with_kern(
+            PageStep {
+                index: 1,
+                source_page: 2,
+                half: Some(Half::Right),
+            },
+            &doc,
+            (808, 220),
+            None,
+            Some(&music),
+            Some(&failed),
+        );
+        let live = rows(&path);
+        assert_eq!(
+            live.len(),
+            3,
+            "both pages are durable before the writer closes"
+        );
+        assert_eq!(live[1]["output_format"], "kern");
+        assert_eq!(live[1]["kern"], kern.as_ref().unwrap().as_str());
+        assert!(live[1].get("export_error").is_none());
+        let retained = &live[2];
+        assert_eq!(retained["status"], "decoded");
+        assert_eq!(retained["input_index"], 2);
+        assert_eq!(retained["source_page"], 2);
+        assert_eq!(retained["half"], "right");
+        assert_eq!(retained["markdown"], doc.markdown);
+        assert_eq!(retained["raw"], doc.raw);
+        assert_eq!(retained["staves"][1]["semantic"], semantic);
+        assert_eq!(retained["staves"][0]["reason"], "decode budget");
+        assert_eq!(retained["warnings"][0]["detail"], "incomplete measure");
+        assert_eq!(retained["output_format"], "kern");
+        assert_eq!(
+            retained["export_error"],
+            failed.as_ref().unwrap_err().to_string()
+        );
+        assert!(retained.get("kern").is_none());
+        assert!(
+            results.error().is_none(),
+            "an export error is not a write error"
+        );
+
+        let recovered =
+            crate::page_recovery::recover(BufReader::new(File::open(&path).unwrap()), None)
+                .unwrap();
+        assert_eq!(
+            recovered.markdown(),
+            format!("{}\n\n{}", doc.markdown, doc.markdown)
+        );
+        assert_eq!(recovered.json()["pages"][1], *retained);
+
+        results.independent(
+            PageStep {
+                index: 2,
+                source_page: 3,
+                half: None,
+            },
+            &doc,
+            (808, 220),
+            None,
+            None,
+        );
+        let native = &rows(&path)[3];
+        for field in [
+            "output_format",
+            "kern",
+            "export_error",
+            "staves",
+            "warnings",
+        ] {
+            assert!(
+                native.get(field).is_none(),
+                "{field} must not leak to the next page"
+            );
+        }
     }
 
     #[test]

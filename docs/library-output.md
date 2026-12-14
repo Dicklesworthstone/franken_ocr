@@ -216,7 +216,8 @@ accidentals and model abstentions such as `nonote_quarter`. It is kept unchanged
 when MusicXML resolves sounding pitches or renders an abstention as a rest.
 Consumers can score the recognition or produce another notation format without
 running the model again. These records describe detected staff bands; they do
-not infer systems, voices or cross-staff beat alignment.
+not infer systems or voices. The optional `**kern` serializer below aligns the
+rhythms from those recognized streams without rewriting this evidence.
 
 The staff record replaces the earlier `(index, bbox)` tuple in the Rust API.
 Callers should use `.index` and `.bbox` and can now read `.semantic`. The JSON
@@ -229,9 +230,44 @@ For `focr ocr --json`, a single image carries top-level `staves`; independent
 PDF, TIFF and image-directory reads carry each page's staff results in
 `pages[].staves`, beside its source page and optional spread half. Robot `staff`
 events carry the same semantic strings; document `staff` and `music_warning`
-events also identify `source_page` and, for a split spread, `half`. Plain text,
-MusicXML and `--raw` keep their existing output. `ocr-batch` does not yet export
-this staff metadata.
+events also identify `source_page` and, for a split spread, `half`. Independent
+`ocr-batch --json` results and batch progress `result` objects keep each image's
+metadata under `staves`. Collecting library calls expose the input-aligned
+metadata through `OcrModel::take_batch_music` or
+`OcrEngine::take_batch_music_page_metas`; streaming calls deliver it in each
+owned `BatchOutcome::music`.
+
+### Optional Humdrum `**kern` export
+
+`native_engine::tromr::staves_to_kern(&[String]) -> FocrResult<String>` is a pure
+serializer of the exact recognized semantic streams. Pass recognized staves in
+top-to-bottom order; skipped staves have no semantic stream and must not be
+replaced with invented notes or rests. It aligns event onsets across the supplied
+staff streams and emits bottom-to-top Humdrum spines, identifying the original
+top staff as `*staff1`. Staff timelines must have equal total durations and
+barlines at the same musical times. Incompatible rhythms or ambiguous independent
+voices return an error instead of inferred padding. A conversion error leaves
+the MusicXML and staff metadata in the caller's possession; no second inference
+is required.
+
+The CLI requests this projection with `--emit kern --model tromr`, while
+`--emit native` remains the default. Plain text and output files contain the
+selected notation. JSON retains canonical MusicXML in `markdown` and the exact
+`staves[].semantic` evidence, adding `output_format: "kern"` and `kern`.
+Independent document pages each get their own export; the final text joins
+independently terminated Humdrum segments in page order. No score-system
+grouping or continuation across pages is inferred. `--multi-page` is an
+Unlimited-OCR decoding mode and is refused with this export.
+
+Robot `page` and `run_complete` events use the same additive export fields,
+leaving native `text` and `markdown` unchanged. `--raw` is allowed alongside
+JSON or robot output; it conflicts with requesting plain-text `**kern`.
+Per-page recovery records write the native result before proceeding to the
+next page. A page whose export fails remains `status: "decoded"`, retains
+its MusicXML, exact semantics and musical warnings, and adds `export_error`
+instead of `kern`. `recover-pages` can still recover that native recognition;
+JSON recovery also retains the export fields and error. Final document export
+reports the failure after these page records have been saved.
 
 ## Confidence
 

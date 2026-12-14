@@ -184,7 +184,7 @@
       "batch_end"
     ],
     "flag": "focr ocr-batch --progress-events <PATH>",
-    "image_results": "When an independent image produced text, result is its final JSON row, including markdown, finish reason and warnings when available. A partial cancellation retains that row on batch_cancelled.",
+    "image_results": "When an independent image produced text, result is its final JSON row, including markdown, finish reason and warnings when available. TrOMR rows include ordered staves with exact semantics for recognized staves and reasons for skipped ones. A partial cancellation retains that row on batch_cancelled.",
     "outcomes": [
       "completed",
       "cancelled",
@@ -306,7 +306,10 @@
         "tokens",
         "finish",
         "elapsed_ms",
-        "window"
+        "window",
+        "output_format",
+        "kern",
+        "export_error"
       ],
       "required": [
         "schema_version",
@@ -330,7 +333,10 @@
         "windows",
         "extra_markers",
         "chart",
-        "raw"
+        "raw",
+        "output_format",
+        "kern",
+        "export_error"
       ],
       "required": [
         "schema_version",

@@ -220,7 +220,8 @@ pub struct OcrArgs {
     pub json: bool,
     /// Write the result to FILE instead of stdout. The format follows the
     /// extension: `.json` emits structured JSON (markdown + bounding boxes),
-    /// any other extension (e.g. `.md`) emits markdown. `--json` forces JSON.
+    /// any other extension emits the selected notation (native by default,
+    /// or **kern with --emit kern). `--json` forces JSON.
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
     /// Stream recovered page text and layout to an NDJSON file as a PDF,
@@ -271,7 +272,7 @@ pub struct OcrBatchArgs {
     /// against the current directory, not the list's.
     #[arg(long, value_name = "FILE")]
     pub inputs_from: Option<PathBuf>,
-    /// Write each image's markdown to DIR/<stem>.md as it ends, in place of
+    /// Write each image's text to DIR/<stem>.md (or .krn with --emit kern) as it ends, in place of
     /// printing it, so a long batch keeps what it finished if it is stopped.
     /// With FOCR_BATCH_SPINE, completed admission groups are saved before the
     /// next group starts. Two inputs with the same stem are refused before work.
@@ -294,6 +295,11 @@ pub struct OcrBatchArgs {
     /// mapping, text and layout of each mapped page, and its decode windows.
     #[arg(long)]
     pub json: bool,
+    /// Output the model's native text, or derive aligned **kern from TrOMR
+    /// staff semantics. JSON keeps the native MusicXML and adds `kern`.
+    /// With --output-dir, kern files use the `.krn` extension.
+    #[arg(long, value_enum, default_value_t = OcrEmission::Native)]
+    pub emit: OcrEmission,
     /// Use the experimental all-int8 decoder. This also requires
     /// `FOCR_INT8_ATTN=1` and `FOCR_INT8_LMHEAD=1`; the default follows the
     /// conservative recipe and keeps attention plus `lm_head` high precision.
@@ -458,13 +464,21 @@ pub struct OcrRequestArgs {
     /// (`--model got-ocr2…`); a no-op for the default unlimited-ocr model.
     #[arg(long)]
     pub format: bool,
+    /// Output the model's native text, or derive aligned **kern from TrOMR
+    /// staff semantics. JSON keeps native MusicXML, raw text and staff
+    /// evidence, and adds `kern`. Requires --model tromr; independent
+    /// document pages become separate, terminated Humdrum segments.
+    #[arg(long, value_enum, default_value_t = OcrEmission::Native)]
+    pub emit: OcrEmission,
     /// Task selector — convenience routing over the model zoo (`focr models`).
     /// `ocr` (the default) is today's behavior, unchanged. The specialized tasks
     /// are served by got-ocr2's `OCR with format:` mode, so they imply `--format`
     /// (an explicit `--format` composes idempotently) and need a got-ocr2 model:
     /// `focr pull got-ocr2`, then `--model got-ocr2.int8.focrq`. `describe`
     /// (photo description / VQA) is served by smolvlm2: `--model
-    /// smolvlm2.int8.focrq --task describe [--question "…"]`.
+    /// smolvlm2.int8.focrq --task describe [--question "…"]`. Music also
+    /// supports the TrOMR specialist: --model tromr outputs MusicXML,
+    /// or aligned **kern with --emit kern.
     #[arg(long, value_enum, default_value_t = OcrTask::Ocr)]
     pub task: OcrTask,
     /// The natural-language question for `--task describe` (smolvlm2 VQA) —
@@ -582,6 +596,7 @@ pub struct OcrRequest {
     pub ngram_window: Option<u32>,
     pub max_page_tokens: Option<u32>,
     pub format: bool,
+    pub emit: OcrEmission,
     /// Pad the image to a square before GOT sees it (per [`OcrTask::pads_got_image`]).
     pub square_pad: bool,
     /// The region GOT reads, from `--box` or `--color`.
@@ -647,6 +662,8 @@ fn decode_overrides_from(request: &OcrRequest) -> native_engine::DecodeOverrides
 impl OcrRequestArgs {
     fn to_request(&self) -> FocrResult<OcrRequest> {
         validate_task_selection(self.task, self.effective_model_spec().as_deref())?;
+        self.emit
+            .validate_selection(self.effective_model_spec().as_deref(), self.multi_page)?;
         if self.question.is_some() && self.task != OcrTask::Describe {
             return Err(FocrError::Usage(
                 "--question is the smolvlm2 VQA prompt and requires --task describe".into(),
@@ -688,6 +705,7 @@ impl OcrRequestArgs {
             // `--format` and a format-implying `--task` compose OR-wise: an
             // explicit `--format` wins / is idempotent alongside `--task`.
             format: self.format || self.task.implies_got_format(),
+            emit: self.emit,
             square_pad: self.task.pads_got_image(),
             region,
             question: self.question.clone(),
@@ -992,6 +1010,61 @@ impl std::fmt::Display for CropMode {
     }
 }
 
+/// A derived serialization choice; it never changes inference or the native
+/// recognition evidence, including when a resident daemon serves the decode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum OcrEmission {
+    #[default]
+    Native,
+    Kern,
+}
+
+impl std::fmt::Display for OcrEmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Native => "native",
+            Self::Kern => "kern",
+        })
+    }
+}
+
+impl OcrEmission {
+    fn validate_selection(self, model: Option<&Path>, multi_page: bool) -> FocrResult<()> {
+        if self == Self::Native {
+            return Ok(());
+        }
+        if multi_page {
+            return Err(FocrError::Usage(
+                "--emit kern reads TrOMR pages independently; drop --multi-page, which \
+                 selects an Unlimited-OCR cross-page decode"
+                    .into(),
+            ));
+        }
+        if model_spec_is_knowably_not_tromr(model) {
+            return Err(FocrError::Usage(
+                "--emit kern needs TrOMR staff semantics: pass --model tromr. For \
+                 got-ocr2's native sheet-music output, use --task music or --format"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_header(self, model: &Path) -> FocrResult<()> {
+        if self == Self::Kern
+            && let Some(id) = native_engine::model_id_at(model)
+            && id != "tromr"
+        {
+            return Err(FocrError::Usage(format!(
+                "--emit kern needs TrOMR staff semantics, but {} holds {id}; \
+                 pass --model tromr or use --emit native",
+                model.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// `--task` selector: route a run to the model/mode serving that task (the
 /// model-zoo convenience surface, bd-3jo6.1.5). Values mirror the registry's
 /// task names (`focr models`); the engine's `.focrq` arch tag stays the real
@@ -1010,7 +1083,8 @@ pub enum OcrTask {
     Molecular,
     /// Geometry → TikZ (got-ocr2; implies `--format`).
     Geometry,
-    /// Sheet music → `**kern` (got-ocr2; implies `--format`).
+    /// Sheet music → MusicXML (tromr; --emit kern exports **kern), or
+    /// native **kern through got-ocr2's implied --format mode.
     Music,
     /// Photo description / VQA (smolvlm2; `--question` asks about the image).
     Describe,
@@ -1439,6 +1513,49 @@ impl Recognition {
         if raw { self.raw() } else { self.markdown() }
     }
 
+    /// Derive an export without changing the native MusicXML, raw text or
+    /// staff evidence. Page boundaries remain separate Humdrum segments;
+    /// the detector does not infer cross-page systems or instrument identity.
+    fn kern(&self, music: Option<&native_engine::MusicPageMeta>) -> FocrResult<KernExport> {
+        match self {
+            Self::Single(_) => Ok(KernExport {
+                text: kern_from_music(music)?,
+                pages: Vec::new(),
+            }),
+            Self::Document(DocumentRecognition {
+                pages: DocumentPageList::Layouts(pages),
+                ..
+            }) => {
+                if pages.is_empty() {
+                    return Err(FocrError::InputDecode(
+                        "**kern export has no recognized music pages".into(),
+                    ));
+                }
+                let exports = pages
+                    .iter()
+                    .map(|page| {
+                        kern_from_music(page.music.as_ref()).map_err(|error| {
+                            FocrError::InputDecode(format!(
+                                "**kern export for page {}{}: {error}",
+                                page.page,
+                                page.half
+                                    .map(|half| format!(" ({half})"))
+                                    .unwrap_or_default()
+                            ))
+                        })
+                    })
+                    .collect::<FocrResult<Vec<_>>>()?;
+                Ok(KernExport {
+                    text: exports.concat(),
+                    pages: exports,
+                })
+            }
+            Self::Document(_) => Err(FocrError::Usage(
+                "--emit kern requires independently recognized TrOMR pages".into(),
+            )),
+        }
+    }
+
     /// The structured JSON form. Always carries `schema_version` + `markdown`; a
     /// single image adds a top-level `layout` array, a document adds a `pages`
     /// array of `{page, layout}` (plus `half` on a split spread's halves). A
@@ -1509,6 +1626,55 @@ impl Recognition {
     }
 }
 
+/// A requested export beside the immutable native recognition. The page list
+/// has the same order as `Recognition::to_json`, including split-page halves.
+struct KernExport {
+    text: String,
+    pages: Vec<String>,
+}
+
+impl KernExport {
+    fn merge_into(&self, value: &mut serde_json::Value) {
+        value["output_format"] = "kern".into();
+        value["kern"] = self.text.as_str().into();
+        if let Some(pages) = value
+            .get_mut("pages")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for (page, kern) in pages.iter_mut().zip(&self.pages) {
+                page["output_format"] = "kern".into();
+                page["kern"] = kern.as_str().into();
+            }
+        }
+    }
+}
+
+/// Staff semantics come from the same owned result on inline, resident and
+/// batch paths. Never reconstruct them by parsing rendered MusicXML.
+pub(crate) fn kern_from_music(music: Option<&native_engine::MusicPageMeta>) -> FocrResult<String> {
+    let music = music.ok_or_else(|| {
+        FocrError::InputDecode(
+            "**kern export has no TrOMR staff semantics; use --model tromr, or \
+             --emit native to retain the model's native output"
+                .into(),
+        )
+    })?;
+    let mut staves: Vec<_> = music.staves.iter().collect();
+    staves.sort_by_key(|staff| staff.index);
+    let semantics: Vec<_> = staves.iter().map(|staff| staff.semantic.clone()).collect();
+    native_engine::tromr::staves_to_kern(&semantics)
+}
+
+/// Additive projection for page recovery records and progress events. A failed
+/// export retains the recognized MusicXML and exact semantics for recovery.
+pub(crate) fn merge_kern_result(value: &mut serde_json::Value, result: &FocrResult<String>) {
+    value["output_format"] = "kern".into();
+    match result {
+        Ok(kern) => value["kern"] = kern.as_str().into(),
+        Err(error) => value["export_error"] = error.to_string().into(),
+    }
+}
+
 /// Serialize a page's layout spans as a JSON array of `{label, boxes}` (plus
 /// `level` on a leveled Unlimited-OCR-2 title), where each box is the
 /// `[x1, y1, x2, y2]` pixel rectangle the model grounded that span to.
@@ -1572,7 +1738,9 @@ fn write_ocr_output(
         s.push('\n');
         s
     } else {
-        let text = rec.text(shape.raw);
+        let text = extras
+            .kern
+            .map_or_else(|| rec.text(shape.raw), |kern| kern.text.as_str());
         if text.ends_with('\n') {
             text.to_string()
         } else {
@@ -2324,6 +2492,18 @@ fn run_ocr_inner(
         ));
     }
     let mut request = args.to_request()?;
+    if request.emit == OcrEmission::Kern
+        && args.raw
+        && !args.json
+        && !robot_mode
+        && !output_is_json(args.output.as_deref())
+    {
+        return Err(FocrError::Usage(
+            "--raw and --emit kern select different text outputs; use --json or --robot \
+             to receive both the raw decode and the derived kern export"
+                .into(),
+        ));
+    }
     let stdin_input = (request.image.as_os_str() == STDIN_INPUT)
         .then(|| StdinInput::capture(StdinCommand::Ocr))
         .transpose()?;
@@ -2384,6 +2564,9 @@ fn run_ocr_inner(
     let pull_hint = apply_mode_default(&mut request.model, mode, &MODE_DEFAULTS);
     validate_task_for_header(args.request.task, &request)?;
     validate_region_for_header(&request)?;
+    request
+        .emit
+        .validate_header(&request.model.clone().unwrap_or_else(OcrEngine::model_path))?;
     // A model that splits a document into pages exactly (Unlimited-OCR-2,
     // U2-E3) gives one cross-page pass real pages, so its document mode
     // composes with --split-spreads and --extract-figures. v1 merges pages.
@@ -2531,7 +2714,12 @@ fn run_ocr_inner(
         .flatten();
     // Region prompts use whole-image coordinates. Specialty outputs such as
     // charts and music also require the whole image.
+    let music_input = args.request.task == OcrTask::Music
+        || request.emit == OcrEmission::Kern
+        || native_engine::model_id_at(&request.model.clone().unwrap_or_else(OcrEngine::model_path))
+            == Some("tromr");
     let strip_ocr = args.request.task == OcrTask::Ocr
+        && !music_input
         && request.region.is_none()
         && image_dims.is_some_and(|(w, h)| crate::tall::is_tall(w, h));
     let mut document_outcome = DocumentOutcome::default();
@@ -2693,6 +2881,9 @@ fn run_ocr_inner(
     }
 
     let markdown = recognition.markdown();
+    let kern = (request.emit == OcrEmission::Kern)
+        .then(|| recognition.kern(music_meta.as_ref()))
+        .transpose()?;
 
     // Low-yield guard (GH #15): a page-sized single image whose "successful"
     // run produced almost no text is the silent-failure signature of tall or
@@ -2700,7 +2891,7 @@ fn run_ocr_inner(
     // and with --fail-on-low-yield fail BEFORE any output is written so a
     // gating pipeline never records the run as good. Judged only for the
     // plain document-OCR task — a VQA answer is legitimately short.
-    let low_yield = if is_document || args.request.task != OcrTask::Ocr {
+    let low_yield = if is_document || args.request.task != OcrTask::Ocr || music_input {
         None
     } else {
         image_dims.and_then(|(w, h)| crate::tall::low_yield_assessment(markdown, w, h))
@@ -2738,6 +2929,7 @@ fn run_ocr_inner(
         chart: chart_meta.as_ref(),
         warnings: &run_warnings,
         model: model.as_ref(),
+        kern: kern.as_ref(),
     };
 
     // An `-o/--output FILE` writes the result to disk (markdown or JSON-with-boxes)
@@ -2783,6 +2975,9 @@ fn run_ocr_inner(
             if let Some(meta) = &chart_meta {
                 event["chart"] = chart_meta_to_json(meta);
             }
+            if let Some(kern) = &kern {
+                kern.merge_into(&mut event);
+            }
             if let Some(counts) = &document_outcome.counts {
                 event["pages_out"] = counts.pages_out.into();
                 event["pages_skipped"] = counts.pages_skipped.into();
@@ -2805,11 +3000,20 @@ fn run_ocr_inner(
         } else {
             format!(", {} figure(s)", figures.len())
         };
-        eprintln!("[focr] wrote {} ({}{figs})", path.display(), shape.name());
+        let name = if kern.is_some() && !shape.json {
+            "kern"
+        } else {
+            shape.name()
+        };
+        eprintln!("[focr] wrote {} ({name}{figs})", path.display());
     } else if args.json {
         let mut value = recognition.to_json(&figures, args.raw);
         extras.merge_into(&mut value);
         emit(&value);
+    } else if let Some(kern) = &kern {
+        // Humdrum records are newline-delimited; the serializer supplies the
+        // final newline, so do not append an empty record.
+        print!("{}", kern.text);
     } else {
         println!("{}", recognition.text(args.raw));
     }
@@ -2825,6 +3029,7 @@ struct RunExtras<'a> {
     chart: Option<&'a native_engine::ChartPageMeta>,
     warnings: &'a [native_engine::RunWarning],
     model: Option<&'a native_engine::ModelIdentity>,
+    kern: Option<&'a KernExport>,
 }
 
 impl RunExtras<'_> {
@@ -2842,6 +3047,9 @@ impl RunExtras<'_> {
         merge_run_warnings(value, self.warnings);
         if let Some(model) = self.model {
             model.merge_into(value);
+        }
+        if let Some(kern) = self.kern {
+            kern.merge_into(value);
         }
     }
 }
@@ -4223,8 +4431,14 @@ fn recognize_document_pages(
                     || report
                         .as_ref()
                         .is_none_or(|r| r.pages.is_some_and(|pages| pages.bodies > 0));
+                let kern = (request.emit == OcrEmission::Kern)
+                    .then(|| kern_from_music(music.as_ref()));
                 if include && let Some(results) = page_results {
-                    results.independent(step, doc, *size, raster.as_deref().zip(report.as_ref()), music.as_ref());
+                    let resume = raster.as_deref().zip(report.as_ref());
+                    match kern.as_ref() {
+                        Some(kern) => results.independent_with_kern(step, doc, *size, resume, music.as_ref(), Some(kern)),
+                        None => results.independent(step, doc, *size, resume, music.as_ref()),
+                    }
                 }
                 let decision = match report {
                     Some(report) if run.paged_model.is_some() => ends.record(step, report),
@@ -4235,7 +4449,11 @@ fn recognize_document_pages(
                     None => PageDecision::COMPLETE,
                 };
                 if run.robot_mode && decision.include {
-                    emit(&decoded_source_page(step, &doc.raw));
+                    let mut event = decoded_source_page(step, &doc.raw);
+                    if let Some(kern) = &kern {
+                        merge_kern_result(&mut event, kern);
+                    }
+                    emit(&event);
                     if let Some(music) = music {
                         for event in music_page_events(music, Some(step)) {
                             emit(&event);
@@ -4377,6 +4595,7 @@ impl PageEnd {
 #[derive(Default)]
 struct BatchOutput {
     json: bool,
+    emit: OcrEmission,
     events: Option<BatchEvents>,
     rows: Vec<serde_json::Value>,
 }
@@ -4416,10 +4635,25 @@ fn emit_batch_result(
     }
     match outcome {
         Ok(markdown) => {
-            let save_error = save_batch_markdown(saved, &markdown).err();
+            let kern =
+                (output.emit == OcrEmission::Kern).then(|| kern_from_music(end.music.as_ref()));
+            let export_error = kern.as_ref().and_then(|result| result.as_ref().err());
+            let text = kern
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .map_or(markdown.as_str(), String::as_str);
+            let save_error = if export_error.is_none() {
+                save_batch_markdown(saved, text).err()
+            } else {
+                None
+            };
             let output_failed = save_error.is_some();
-            let saved = saved.filter(|_| save_error.is_none());
-            let failure = end.partial.as_ref().or(save_error.as_ref());
+            let saved = saved.filter(|_| export_error.is_none() && save_error.is_none());
+            let failure = end
+                .partial
+                .as_ref()
+                .or(export_error)
+                .or(save_error.as_ref());
             if output.json || output.events.is_some() {
                 let mut result = serde_json::json!({
                     "image": image.display().to_string(),
@@ -4435,6 +4669,9 @@ fn emit_batch_result(
                 }
                 if let Some(err) = &save_error {
                     result["output_error"] = err.to_string().into();
+                }
+                if let Some(kern) = &kern {
+                    merge_kern_result(&mut result, kern);
                 }
                 RunExtras {
                     finish_reason: end.finish_reason,
@@ -4453,9 +4690,11 @@ fn emit_batch_result(
             }
             if !output.json {
                 print_run_warnings(&end.warnings);
-                if let Some(err) = &save_error {
+                if let Some(err) = export_error {
+                    eprintln!("[focr] {} FAILED ({secs:.2}s): {err}", image.display());
+                } else if let Some(err) = &save_error {
                     eprintln!(
-                        "[focr] {} FAILED ({secs:.2}s): {err}. Writing recognized Markdown to stdout.",
+                        "[focr] {} FAILED ({secs:.2}s): {err}. Writing recognized output to stdout.",
                         image.display()
                     );
                 } else if let Some(saved) = saved {
@@ -4467,13 +4706,24 @@ fn emit_batch_result(
                 } else {
                     eprintln!("[focr] {} ({secs:.2}s)", image.display());
                 }
-                if saved.is_none() {
-                    println!("===== {} =====", image.display());
-                    println!("{markdown}");
+                if saved.is_none() && export_error.is_none() {
+                    if output.emit == OcrEmission::Kern {
+                        // A global comment keeps piped batch output a valid
+                        // series of Humdrum segments, even for odd file names.
+                        let source = image.display().to_string().replace(['\r', '\n'], " ");
+                        println!("!! Source: {source}");
+                        print!("{text}");
+                    } else {
+                        println!("===== {} =====", image.display());
+                        println!("{text}");
+                    }
                 }
             }
             BatchDelivery {
-                failure: end.partial.or(save_error),
+                failure: end
+                    .partial
+                    .or_else(|| kern.and_then(Result::err))
+                    .or(save_error),
                 output_failed,
             }
         }
@@ -4616,9 +4866,13 @@ fn parse_input_list(text: &str) -> impl Iterator<Item = PathBuf> + '_ {
         .map(PathBuf::from)
 }
 
-/// Each image's `--output-dir` file, `DIR/<stem>.md`. Two images that would
+/// Each image's `--output-dir` file, `DIR/<stem>.md` or `.krn`. Two images that would
 /// write one file are refused, ignoring case: macOS and Windows disks do.
-fn batch_output_paths(dir: &Path, images: &[PathBuf]) -> FocrResult<Vec<PathBuf>> {
+fn batch_output_paths(
+    dir: &Path,
+    images: &[PathBuf],
+    emit: OcrEmission,
+) -> FocrResult<Vec<PathBuf>> {
     let mut seen: std::collections::HashMap<String, &Path> = std::collections::HashMap::new();
     images
         .iter()
@@ -4638,7 +4892,10 @@ fn batch_output_paths(dir: &Path, images: &[PathBuf]) -> FocrResult<Vec<PathBuf>
                 )));
             }
             let mut name = stem.to_os_string();
-            name.push(".md");
+            name.push(match emit {
+                OcrEmission::Native => ".md",
+                OcrEmission::Kern => ".krn",
+            });
             Ok(dir.join(name))
         })
         .collect()
@@ -4752,7 +5009,7 @@ struct BatchOutputPlan {
 
 fn prepare_batch_outputs(args: &OcrBatchArgs, images: &[PathBuf]) -> FocrResult<BatchOutputPlan> {
     let saved: Vec<Option<PathBuf>> = match &args.output_dir {
-        Some(dir) => batch_output_paths(dir, images)?
+        Some(dir) => batch_output_paths(dir, images, args.emit)?
             .into_iter()
             .map(Some)
             .collect(),
@@ -4922,6 +5179,10 @@ fn run_ocr_batch(args: OcrBatchArgs) -> FocrResult<()> {
         return Err(err);
     }
     apply_tuning(args.threads, args.timing)?;
+    let model = args.model.clone().unwrap_or_else(OcrEngine::model_path);
+    args.emit
+        .validate_selection(Some(&model), args.multi_page)?;
+    args.emit.validate_header(&model)?;
     let images = batch_inputs(&args)?;
     let spine = !args.multi_page && native_engine::batch_scheduler::spine_enabled();
     if args.multi_page && (args.output_dir.is_some() || args.fail_fast) {
@@ -5012,6 +5273,7 @@ fn run_batch_images(
     let total = std::time::Instant::now();
     let mut output = BatchOutput {
         json: args.json,
+        emit: args.emit,
         events: events.cloned(),
         rows: Vec::with_capacity(if args.json { count } else { 0 }),
     };
@@ -7453,6 +7715,7 @@ mod tests {
                     ngram_window: None,
                     max_page_tokens: None,
                     format: false,
+                    emit: OcrEmission::Native,
                     task: OcrTask::Ocr,
                     question: None,
                     region_box: None,
@@ -7498,6 +7761,7 @@ mod tests {
                         ngram_window: None,
                         max_page_tokens: None,
                         format: false,
+                        emit: OcrEmission::Native,
                         task: OcrTask::Ocr,
                         question: None,
                         region_box: None,
@@ -7534,6 +7798,7 @@ mod tests {
                 ngram_window: None,
                 max_page_tokens: None,
                 format: false,
+                emit: OcrEmission::Native,
                 task: OcrTask::Ocr,
                 question: None,
                 region_box: None,
@@ -8391,6 +8656,262 @@ mod tests {
     }
 
     #[test]
+    fn kern_emission_is_explicit_and_rejects_incompatible_models_and_modes() {
+        let single = Cli::try_parse_from([
+            "focr",
+            "ocr",
+            "score.png",
+            "--model",
+            "tromr",
+            "--emit",
+            "kern",
+        ])
+        .unwrap();
+        let Command::Ocr(args) = single.command else {
+            panic!("ocr args")
+        };
+        assert_eq!(args.to_request().unwrap().emit, OcrEmission::Kern);
+        let robot = Cli::try_parse_from([
+            "focr",
+            "robot",
+            "run",
+            "score.png",
+            "--model",
+            "tromr",
+            "--emit",
+            "kern",
+        ])
+        .unwrap();
+        let Command::Robot {
+            cmd: RobotCmd::Run(args),
+        } = robot.command
+        else {
+            panic!("robot args")
+        };
+        assert_eq!(args.request.to_request().unwrap().emit, OcrEmission::Kern);
+        let batch = Cli::try_parse_from([
+            "focr",
+            "ocr-batch",
+            "score.png",
+            "--model",
+            "tromr",
+            "--emit",
+            "kern",
+        ])
+        .unwrap();
+        let Command::OcrBatch(args) = batch.command else {
+            panic!("batch args")
+        };
+        assert_eq!(args.emit, OcrEmission::Kern);
+        assert_eq!(
+            batch_output_paths(Path::new("scores"), &args.images, args.emit).unwrap(),
+            [PathBuf::from("scores/score.krn")]
+        );
+        for model in [
+            None,
+            Some(Path::new("unlimited-ocr")),
+            Some(Path::new("got-ocr2")),
+        ] {
+            assert!(matches!(
+                OcrEmission::Kern.validate_selection(model, false),
+                Err(FocrError::Usage(_))
+            ));
+        }
+        assert!(
+            OcrEmission::Kern
+                .validate_selection(Some(Path::new("tromr")), true)
+                .is_err()
+        );
+        assert!(OcrEmission::Native.validate_selection(None, true).is_ok());
+        assert!(Cli::try_parse_from(["focr", "ocr", "score.png", "--emit", "midi"]).is_err());
+    }
+
+    #[test]
+    fn kern_output_preserves_native_musicxml_raw_and_staff_evidence() {
+        let semantic = "clef-G2+timeSignature-4/4+note-C4_quarter+barline";
+        let meta = music_page_evidence(semantic);
+        let xml = native_engine::tromr::semantic_to_musicxml(semantic).unwrap();
+        let rec = Recognition::Single(native_engine::RecognizedDocument {
+            markdown: xml.clone(),
+            raw: xml.clone(),
+            layout: vec![],
+        });
+        let kern = rec.kern(Some(&meta)).unwrap();
+        assert!(kern.text.starts_with("**kern\n"));
+        assert!(kern.text.contains("4c"));
+        let extras = RunExtras {
+            music: Some(&meta),
+            kern: Some(&kern),
+            ..RunExtras::default()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "focr-kern-output-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let score = dir.join("score.krn");
+        write_ocr_output(
+            &score,
+            &rec,
+            OutputShape {
+                json: false,
+                raw: false,
+            },
+            &[],
+            extras,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&score).unwrap(), kern.text);
+        let json = dir.join("score.json");
+        write_ocr_output(
+            &json,
+            &rec,
+            OutputShape {
+                json: true,
+                raw: true,
+            },
+            &[],
+            extras,
+        )
+        .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
+        assert_eq!(value["markdown"], xml);
+        assert_eq!(value["raw"], xml);
+        assert_eq!(value["kern"], kern.text);
+        assert_eq!(value["output_format"], "kern");
+        assert_eq!(value["staves"][1]["semantic"], semantic);
+        assert_eq!(value["staves"][0]["status"], "skipped");
+    }
+
+    #[test]
+    fn kern_document_exports_source_pages_as_separate_segments() {
+        let semantics = [
+            "clef-G2+note-C4_quarter+barline",
+            "clef-F4+note-D3_half+barline",
+        ];
+        let rec = Recognition::Document(DocumentRecognition {
+            markdown: "native MusicXML pages".into(),
+            raw: "native raw pages".into(),
+            pages: DocumentPageList::Layouts(
+                semantics
+                    .iter()
+                    .enumerate()
+                    .map(|(i, semantic)| DocumentPageLayout {
+                        page: 3,
+                        half: Some(if i == 0 { "left" } else { "right" }),
+                        raw: format!("raw {i}"),
+                        layout: vec![],
+                        music: Some(music_page_evidence(semantic)),
+                    })
+                    .collect(),
+            ),
+        });
+        let kern = rec.kern(None).unwrap();
+        assert_eq!(kern.pages.len(), 2);
+        assert_eq!(kern.text.matches("**kern").count(), 2);
+        assert_eq!(kern.text.matches("*-\n").count(), 2);
+        assert_eq!(kern.text, kern.pages.concat());
+        let mut value = rec.to_json(&[], true);
+        kern.merge_into(&mut value);
+        assert_eq!(value["markdown"], "native MusicXML pages");
+        assert_eq!(value["raw"], "native raw pages");
+        for (i, semantic) in semantics.iter().enumerate() {
+            assert_eq!(value["pages"][i]["page"], 3);
+            assert_eq!(value["pages"][i]["kern"], kern.pages[i]);
+            assert_eq!(value["pages"][i]["raw"], format!("raw {i}"));
+            assert_eq!(value["pages"][i]["staves"][1]["semantic"], *semantic);
+        }
+        assert_eq!(value["pages"][0]["half"], "left");
+        assert_eq!(value["pages"][1]["half"], "right");
+    }
+
+    #[test]
+    fn kern_batch_saves_exports_and_preserves_evidence_when_alignment_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "focr-kern-batch-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events_path = dir.join("events.ndjson");
+        let events = BatchEvents::open(&events_path).unwrap();
+        let mut output = BatchOutput {
+            json: true,
+            emit: OcrEmission::Kern,
+            events: Some(events),
+            rows: vec![],
+        };
+        let semantic = "clef-G2+note-C4_quarter+barline";
+        let meta = music_page_evidence(semantic);
+        let expected = kern_from_music(Some(&meta)).unwrap();
+        let saved = dir.join("score.krn");
+        let outcome = emit_batch_result(
+            &mut output,
+            1,
+            Path::new("score.png"),
+            0.5,
+            Ok("native XML".into()),
+            Some(&saved),
+            PageEnd {
+                music: Some(meta),
+                ..PageEnd::default()
+            },
+        );
+        assert!(outcome.failure.is_none());
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), expected);
+        assert_eq!(output.rows[0]["markdown"], "native XML");
+        assert_eq!(output.rows[0]["kern"], expected);
+
+        let mut mismatch = music_page_evidence(semantic);
+        mismatch.staves.push(native_engine::MusicStaffResult {
+            index: 2,
+            bbox: (4, 230, 800, 90),
+            semantic: "clef-F4+note-C3_half+barline".into(),
+        });
+        let outcome = emit_batch_result(
+            &mut output,
+            2,
+            Path::new("bad-score.png"),
+            0.5,
+            Ok("recoverable XML".into()),
+            Some(&saved),
+            PageEnd {
+                music: Some(mismatch),
+                ..PageEnd::default()
+            },
+        );
+        assert_eq!(
+            outcome.failure.unwrap().exit_code(),
+            crate::error::EXIT_INPUT_DECODE
+        );
+        assert!(!outcome.output_failed);
+        assert_eq!(
+            std::fs::read_to_string(saved).unwrap(),
+            expected,
+            "failed export must not truncate an earlier file"
+        );
+        assert_eq!(output.rows[1]["ok"], false);
+        assert_eq!(output.rows[1]["markdown"], "recoverable XML");
+        assert!(output.rows[1]["export_error"].is_string());
+        assert!(output.rows[1].get("output").is_none());
+        assert!(output.rows[1].get("kern").is_none());
+        assert_eq!(
+            output.rows[1]["staves"][2]["semantic"],
+            "clef-F4+note-C3_half+barline"
+        );
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(events_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["result"], output.rows[0]);
+        assert_eq!(events[1]["result"], output.rows[1]);
+        assert_eq!(events[1]["event"], "image_error");
+    }
+
+    #[test]
     fn music_page_events_keep_source_halves_and_detection_order() {
         let semantic = "clef-G2+note-F4N_quarter|note-A4_quarter+nonote_eighth+barline";
         let meta = music_page_evidence(semantic);
@@ -8925,6 +9446,7 @@ mod tests {
         let page = Path::new("a.png");
         let mut output = BatchOutput {
             json: true,
+            emit: OcrEmission::Native,
             events: None,
             rows: Vec::new(),
         };
@@ -9012,6 +9534,7 @@ mod tests {
             let mut state = BatchStreamOutput {
                 output: BatchOutput {
                     json,
+                    emit: OcrEmission::Native,
                     events: Some(BatchEvents::open(&event_path).unwrap()),
                     rows: Vec::new(),
                 },
@@ -9104,6 +9627,7 @@ mod tests {
         let mut state = BatchStreamOutput {
             output: BatchOutput {
                 json: true,
+                emit: OcrEmission::Native,
                 events: Some(BatchEvents::open(&event_path).unwrap()),
                 rows: Vec::new(),
             },
@@ -9224,6 +9748,7 @@ mod tests {
         let events = BatchEvents::open(&path).expect("event stream");
         let mut output = BatchOutput {
             json: true,
+            emit: OcrEmission::Native,
             events: Some(events.clone()),
             rows: Vec::new(),
         };
@@ -9315,6 +9840,7 @@ mod tests {
             let events = BatchEvents::open(&path).unwrap();
             let mut output = BatchOutput {
                 json,
+                emit: OcrEmission::Native,
                 events: Some(events.clone()),
                 rows: Vec::new(),
             };
@@ -9635,6 +10161,7 @@ mod tests {
                 ngram_window: None,
                 max_page_tokens: None,
                 format: false,
+                emit: OcrEmission::Native,
                 task: OcrTask::Ocr,
                 question: None,
                 region_box: None,

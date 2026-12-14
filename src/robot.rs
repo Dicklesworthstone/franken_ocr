@@ -137,10 +137,12 @@ pub fn event_fields() -> Value {
             "required": ["schema_version", "event", "status", "page"],
             // The source-page fields are on Unlimited-OCR-2 runs (U2-E3);
             // `tokens`, `finish`, `elapsed_ms` and `window` (null in one
-            // pass, U2-D5) on its decoded pages.
+            // pass, U2-D5) on its decoded pages. A requested music export
+            // adds `kern` or `export_error` without changing native `text`.
             "optional": [
                 "chars", "text", "error_kind", "message", "source_page", "half", "model_id",
                 "tokens", "finish", "elapsed_ms", "window",
+                "output_format", "kern", "export_error",
             ],
         },
         // One decode window ended (U2-D5). `pages` is `[lo, hi)`, 0-based;
@@ -170,11 +172,13 @@ pub fn event_fields() -> Value {
             // run picked up an interrupted document (U2-D4); `pages_out`,
             // `pages_skipped`, `windows` and `extra_markers` on an
             // Unlimited-OCR-2 document (U2-D5); `chart` on a OneChart run;
-            // `raw`, the undecorated decode, under `--raw`.
+            // `raw`, the undecorated decode, under `--raw`; a requested
+            // music export adds fields beside the native `markdown`.
             "optional": [
                 "finish_reason", "warnings", "low_yield", "yield_chars", "input_megapixels",
                 "model_id", "source_sha256", "resumed_from", "pages_out", "pages_skipped",
                 "windows", "extra_markers", "chart", "raw",
+                "output_format", "kern", "export_error",
             ],
         },
         "run_error": {

@@ -11,6 +11,7 @@ focr ocr --no-repeat-ngram Set value=NO_REPEAT_NGRAM env=FOCR_NO_REPEAT_NGRAM
 focr ocr --ngram-window Set value=NGRAM_WINDOW
 focr ocr --max-page-tokens Set value=MAX_PAGE_TOKENS
 focr ocr --format SetTrue
+focr ocr --emit Set value=EMIT possible=native,kern default=native
 focr ocr --task Set value=TASK possible=ocr,formula,tables,chart,molecular,geometry,music,describe,chart-data default=ocr
 focr ocr --question Set value=QUESTION
 focr ocr --box Set value=X1,Y1,X2,Y2
@@ -27,6 +28,7 @@ focr ocr --timing SetTrue
 focr ocr --fail-on-low-yield SetTrue
 focr ocr --json SetTrue
 focr ocr -o --output Set value=OUTPUT
+focr ocr --page-results Set value=FILE
 focr ocr --extract-figures SetTrue
 focr ocr --figures-dir Set value=DIR
 focr ocr --robot SetTrue
@@ -39,16 +41,21 @@ focr ocr-batch --output-dir Set value=DIR
 focr ocr-batch --fail-fast SetTrue
 focr ocr-batch --model Set value=MODEL
 focr ocr-batch --json SetTrue
+focr ocr-batch --emit Set value=EMIT possible=native,kern default=native
 focr ocr-batch --experimental-full-int8 SetTrue
 focr ocr-batch --multi-page SetTrue
 focr ocr-batch --pages Set value=PAGES
 focr ocr-batch --page-window Set value=N|auto|off
+focr ocr-batch --resume Set value=MODE num=0..=1 possible=matching,recompute
 focr ocr-batch --progress-events Set value=PATH
 focr ocr-batch --threads Set value=N
 focr ocr-batch --timing SetTrue
 focr pdf-text
 focr pdf-text <path> Set value=PATH required
 focr pdf-text --pages Set value=PAGES
+focr pdf-text --glyphs-jsonl SetTrue
+focr pdf-text --ocr-fallback SetTrue
+focr pdf-text --model Set value=MODEL
 focr recover-pages
 focr recover-pages <stream> Set value=STREAM required
 focr recover-pages --run Set value=RUN
@@ -82,6 +89,7 @@ focr robot run --no-repeat-ngram Set value=NO_REPEAT_NGRAM env=FOCR_NO_REPEAT_NG
 focr robot run --ngram-window Set value=NGRAM_WINDOW
 focr robot run --max-page-tokens Set value=MAX_PAGE_TOKENS
 focr robot run --format SetTrue
+focr robot run --emit Set value=EMIT possible=native,kern default=native
 focr robot run --task Set value=TASK possible=ocr,formula,tables,chart,molecular,geometry,music,describe,chart-data default=ocr
 focr robot run --question Set value=QUESTION
 focr robot run --box Set value=X1,Y1,X2,Y2

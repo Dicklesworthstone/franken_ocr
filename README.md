@@ -84,7 +84,7 @@ The exact-recipe artifact emits EOS on `page0590` and passes the complete 20-pag
 | **Model routing** | Unlimited-OCR for general documents, GOT-OCR2 for structured OCR modes, SmolVLM2 for describe/VQA, OneChart for chart data, and TrOMR for MusicXML. |
 | **Runtime core** | `OcrEngine` owns one asupersync runtime, caches one model per process, exposes blocking Rust calls, and records best-effort run telemetry through fsqlite. |
 | **CPU execution** | Fixed-shape Rust forwards call scalar-or-proven SIMD kernels. Apple Silicon advertises SDOT/SMMLA hardware but uses measured-faster LLVM autovec for ordinary dense int8 by default; Intel/AMD selects AVX-512-VNNI, AVX-VNNI, AVX2, or scalar. |
-| **Outputs** | Markdown, structured JSON with layout boxes, cropped figure assets, MusicXML, versioned robot NDJSON, run-history JSON/NDJSON/JSONL, and release evidence artifacts. |
+| **Outputs** | Markdown, structured JSON with layout boxes, cropped figure assets, MusicXML, optional TrOMR `**kern`, versioned robot NDJSON, run-history JSON/NDJSON/JSONL, and release evidence artifacts. |
 
 ---
 
@@ -172,9 +172,9 @@ With `FOCR_MODEL_PATH` set, default-model inference runs fully offline. Compatib
 
 **Scanned books are addressable.** PDF input no longer means "the whole document or nothing." `--pages 3,5-9` selects source pages with 1-based ranges, reports out-of-range requests against the document page count, and keeps source page numbers in JSON/robot output. The native renderer applies both PDF page `/Rotate` metadata and the rotation implied by the image placement matrix, which fixes scanned-book files that store portrait page images but display them landscape through a rotated `cm` transform. `--split-spreads` is opt-in for common two-page book scans: a wide rasterized page with a near-blank center gutter becomes left and right logical pages, while pages without a qualifying gutter pass through unsplit.
 
-**TrOMR page OMR is resilient.** TrOMR accepts either a staff crop or a full printed/scanned page. The page path runs pure-Rust staff detection with global deskew, trims horizontal page margins to the detected ink extent, grows wide staff bands toward neighbor midlines so they fit the model's 1280-column position budget where possible, orders crops top-to-bottom, recognizes each staff sequentially through the certified ResNetV2 plus ViT encoder and four-head decoder, merges the semantic streams, and emits partwise MusicXML. If a band is still too wide, setting `FOCR_TROMR_SPLIT=1` arms an experimental rescue that detects thin full-span barlines, splits the band into in-budget segments, and splices the streams (off by default: isolated segments measurably lose absolute pitch registration, so this trades content fidelity for recognition coverage; the skip with a named reason is the honest default). If one detected staff fails, the page still succeeds with the staves that recognized and logs the skipped staff's bbox and reason; if every staff fails, the error names each staff reason. JSON output includes the ordered `staves` array for music runs, and robot mode emits one `staff` event for each recognized or skipped staff before `run_complete`. The MusicXML emitter also adds annotate-only sanity comments for overfull bars, underfull middle bars, impossible durations, and cross-staff key mismatches; JSON and robot mode expose the same observations as `warnings` and `music_warning` events. Remaining TrOMR work is narrower: optional `**kern` export, camera-photo dewarp, and broader corpus-quality metrics.
+**TrOMR page OMR is resilient.** TrOMR accepts either a staff crop or a full printed/scanned page. The page path runs pure-Rust staff detection with global deskew, trims horizontal page margins to the detected ink extent, grows wide staff bands toward neighbor midlines so they fit the model's 1280-column position budget where possible, orders crops top-to-bottom, recognizes each staff sequentially through the certified ResNetV2 plus ViT encoder and four-head decoder, merges the semantic streams, and emits partwise MusicXML. If a band is still too wide, setting `FOCR_TROMR_SPLIT=1` arms an experimental rescue that detects thin full-span barlines, splits the band into in-budget segments, and splices the streams (off by default: isolated segments measurably lose absolute pitch registration, so this trades content fidelity for recognition coverage; the skip with a named reason is the honest default). If one detected staff fails, the page still succeeds with the staves that recognized and logs the skipped staff's bbox and reason; if every staff fails, the error names each staff reason. JSON output includes the ordered `staves` array for music runs, and robot mode emits one `staff` event for each recognized or skipped staff before `run_complete`. The MusicXML emitter also adds annotate-only sanity comments for overfull bars, underfull middle bars, impossible durations, and cross-staff key mismatches; JSON and robot mode expose the same observations as `warnings` and `music_warning` events. `--emit kern` derives aligned Humdrum `**kern` from the same recognized staff streams. Remaining TrOMR work includes camera-photo dewarp and broader corpus-quality metrics.
 
-**Music recognition keeps the native tokens.** Successful TrOMR staff results now carry their exact extended-PrIMuS `semantic` string in library metadata, `--json` and robot `staff` events, associated with the original detection index and bounding box. Chords, printed accidentals and `nonote` abstentions remain available for scoring and custom exports after the MusicXML is produced. Independent PDF, TIFF and image-directory reads retain each page's staff results under `pages[].staves`; document robot events identify the source page and any spread half. Independent `ocr-batch --model tromr.int8.focrq --json` runs retain each image's staff results under `results[].staves`, including when `FOCR_BATCH_SPINE=1` selects TrOMR's sequential fallback. Library callers take the input-aligned metadata through `OcrModel::take_batch_music` or `OcrEngine::take_batch_music_page_metas`. Failed or unstarted images have no music metadata. Skipped staves keep their reasons and do not acquire invented semantic content. This output does not infer systems or cross-staff beat alignment.
+**Music recognition keeps the native tokens.** Successful TrOMR staff results now carry their exact extended-PrIMuS `semantic` string in library metadata, `--json` and robot `staff` events, associated with the original detection index and bounding box. Chords, printed accidentals and `nonote` abstentions remain available for scoring and custom exports after the MusicXML is produced. Independent PDF, TIFF and image-directory reads retain each page's staff results under `pages[].staves`; document robot events identify the source page and any spread half. Independent `ocr-batch --model tromr.int8.focrq --json` runs retain each image's staff results under `results[].staves`, including when `FOCR_BATCH_SPINE=1` selects TrOMR's sequential fallback. Library callers take the input-aligned metadata through `OcrModel::take_batch_music` or `OcrEngine::take_batch_music_page_metas`. Failed or unstarted images have no music metadata. Skipped staves keep their reasons and do not acquire invented semantic content. The native evidence does not infer systems; optional `**kern` export aligns the recognized rhythms without changing those tokens.
 
 **Performance claims are ledgered.** The A11 zoo gauntlet records native runs beside pinned Hugging Face CPU references for GOT-OCR2, SmolVLM2, and OneChart. Decode-per-token speedups are documented where the native path is ahead, and full end-to-end rows stay in the ledger even when artifact loading or preprocessing makes the total slower. The CPU backend also records losing rows, such as the f32 TrOMR baseline, instead of turning them into marketing claims. The README summarizes measured rows; `docs/PERF_LEDGER.md` is the audit trail.
 
@@ -746,6 +746,35 @@ A reading that does not pass that check says so with a `chart_unverified` warnin
 specialized task at the wrong model family fails with usage guidance before any weights
 load.
 
+**TrOMR notation output (`--emit native|kern`).** The default `native` output is
+MusicXML. `kern` converts the recognized staff streams to Humdrum `**kern` without
+another model forward. It works for a staff crop, a full score image, independent
+PDF/TIFF/directory pages, and independent image batches:
+
+```bash
+focr ocr score.png --model tromr --task music --emit kern -o score.krn
+focr ocr score.pdf --model tromr --task music --emit kern --json --raw \
+  --page-results score.pages.ndjson -o score.json
+focr ocr-batch score1.png score2.png --model tromr --emit kern --output-dir scores
+```
+
+Plain text and file output use the selected notation. JSON keeps native MusicXML
+in `markdown`, retains staff semantics and warnings, and adds `output_format:
+"kern"` plus `kern`. Document JSON also adds these fields to each recognized page;
+the combined `kern` is a sequence of independently terminated page segments, in
+source order. The exporter does not guess which staves belong to a system or join
+music across page boundaries. `--emit kern` requires TrOMR and does not combine
+with the Unlimited-OCR `--multi-page` mode. `--raw` can accompany JSON or robot
+output to retain native text alongside the export; it conflicts with plain-text
+`--emit kern`.
+
+An export can fail when the recognized rhythms cannot be aligned. With
+`--page-results`, completed native MusicXML, exact staff semantics and musical
+warnings remain recoverable: that page adds `export_error` instead of `kern` and
+remains `status: "decoded"`. Robot page events and independent batch progress
+results preserve the same native evidence and report the export error. A document
+whose requested export fails exits with an error after saving its page records.
+
 Tuning flags: `--base-size` and `--image-size` (preprocessing resolution), `--crop-mode` (`gundam` or `base`), `--max-length` (decode token cap), `--temperature` (only 0: every model decodes greedily, and anything else exits 2 before a model loads), `--no-repeat-ngram` and `--ngram-window` (the sliding no-repeat n-gram decode guard).
 
 ### `focr ocr-batch <images...>`
@@ -795,7 +824,8 @@ event's `result`, so a consumer can save its Markdown before the next forward.
 The row includes any warnings and the output path after a successful save.
 For TrOMR, the same result retains its ordered `staves`, exact recognized
 `semantic` streams, skipped-staff reasons and musical-sanity warnings. Its
-MusicXML text and saved output are unchanged.
+native MusicXML remains in `markdown`; `--emit kern` adds the requested `kern`
+or an `export_error` and saves the selected notation.
 A failed save preserves the Markdown and records `output_error`. If an
 Unlimited-OCR-2 decode is cancelled after producing a body, `batch_cancelled`
 carries that partial result and its input ordinal, and the batch exits 6.
@@ -840,8 +870,9 @@ processing time divided by its input count; progress event timing measures
 wall time between deliveries. Neither is an individual scheduler latency.
 
 `--inputs-from FILE` reads more paths, one per line, after any named on the
-command line (`-` reads stdin). `--output-dir DIR` writes each image's markdown
-to `DIR/<stem>.md` as it ends, so a stopped batch keeps what it finished; two
+command line (`-` reads stdin). `--output-dir DIR` writes each image's native text
+to `DIR/<stem>.md`, or its `--emit kern` export to `DIR/<stem>.krn`, as it ends,
+so a stopped batch keeps what it finished; two
 inputs that would write one file are refused before any work. The spine saves
 each completed group before admitting another, and does not retain all its
 text in memory unless `--json` needs it for the final results array.
@@ -1034,6 +1065,11 @@ musical sanity observations: overfull bars, underfull non-final bars,
 impossible note durations, and cross-staff key mismatches. Existing consumers
 can ignore these additive events; strict consumers should refresh their schema
 with `focr robot schema`.
+
+With `--emit kern`, `page` and `run_complete` events can additionally carry
+`output_format: "kern"`, `kern`, or `export_error`. Native page `text`, final
+`markdown`, `--raw` evidence and recognized `staff.semantic` strings retain
+their existing meanings.
 
 ### `focr runs` and `focr sync`
 
