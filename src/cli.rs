@@ -273,7 +273,8 @@ pub struct OcrBatchArgs {
     pub inputs_from: Option<PathBuf>,
     /// Write each image's markdown to DIR/<stem>.md as it ends, in place of
     /// printing it, so a long batch keeps what it finished if it is stopped.
-    /// Two inputs with the same stem are refused before any work.
+    /// With FOCR_BATCH_SPINE, completed admission groups are saved before the
+    /// next group starts. Two inputs with the same stem are refused before work.
     #[arg(long, value_name = "DIR")]
     pub output_dir: Option<PathBuf>,
     /// Stop at the first image that fails and exit with its code. By default
@@ -340,6 +341,8 @@ pub struct OcrBatchArgs {
     /// reported after its pages. stdout does not change. `focr robot schema`
     /// lists the events under `batch_progress`. For independent images, each
     /// result carries the same Markdown and diagnostics as its final JSON row.
+    /// FOCR_BATCH_SPINE publishes completed groups in input order before
+    /// admitting the next group; the group size is bounded by FOCR_BATCH_SIZE.
     #[arg(long, value_name = "PATH")]
     pub progress_events: Option<PathBuf>,
     /// The kernel thread budget for this run; outranks FOCR_THREADS. Default:
@@ -4338,7 +4341,7 @@ impl PageEnd {
             engine.take_last_decode_report(),
             engine.take_chart_page_meta(),
             engine.take_music_page_meta(),
-            engine,
+            engine.loaded_model_identity().as_ref(),
         )
     }
 
@@ -4348,7 +4351,7 @@ impl PageEnd {
         report: Option<native_engine::DecodeReport>,
         chart: Option<native_engine::ChartPageMeta>,
         music: Option<native_engine::MusicPageMeta>,
-        engine: &OcrEngine,
+        model: Option<&native_engine::ModelIdentity>,
     ) -> Self {
         let mut warnings = report
             .as_ref()
@@ -4357,7 +4360,7 @@ impl PageEnd {
         warnings.extend(chart.as_ref().and_then(native_engine::chart_warning));
         let partial = report
             .as_ref()
-            .zip(engine.loaded_model_identity().as_ref())
+            .zip(model)
             .and_then(|(report, model)| native_engine::partial_output(report, &warnings, model));
         Self {
             finish_reason: report
@@ -4371,10 +4374,18 @@ impl PageEnd {
     }
 }
 
-struct BatchOutput<'a> {
+#[derive(Default)]
+struct BatchOutput {
     json: bool,
-    events: Option<&'a BatchEvents>,
+    events: Option<BatchEvents>,
     rows: Vec<serde_json::Value>,
+}
+
+/// A page can fail during recognition or while publishing its output.
+/// Streaming publication failures stop admission even when --fail-fast is off.
+struct BatchDelivery {
+    failure: Option<FocrError>,
+    output_failed: bool,
 }
 
 /// Emit ONE batch image's outcome in the shared `ocr-batch` shape — a JSON object
@@ -4382,27 +4393,31 @@ struct BatchOutput<'a> {
 /// stdout/stderr, or under `--output-dir` the line naming its `saved` file.
 /// Factored so the sequential and spine drivers render byte-for-byte
 /// identically; only the source of `outcome` and `end` differs between them.
-/// Returns the image's failure, once reported.
+/// Returns the image's failure, once reported, and whether saving failed.
 fn emit_batch_result(
-    output: &mut BatchOutput<'_>,
+    output: &mut BatchOutput,
     ordinal: usize,
     image: &std::path::Path,
     secs: f64,
     outcome: FocrResult<String>,
     saved: Option<&Path>,
     end: PageEnd,
-) -> Option<FocrError> {
+) -> BatchDelivery {
     if outcome.is_ok()
         && matches!(&end.partial, Some(FocrError::Partial(p)) if p.cancelled() && p.pages_out == 0)
     {
-        if let Some(events) = output.events {
+        if let Some(events) = &output.events {
             events.image_ended(ordinal, image, end.partial.as_ref());
         }
-        return end.partial;
+        return BatchDelivery {
+            failure: end.partial,
+            output_failed: false,
+        };
     }
     match outcome {
         Ok(markdown) => {
             let save_error = save_batch_markdown(saved, &markdown).err();
+            let output_failed = save_error.is_some();
             let saved = saved.filter(|_| save_error.is_none());
             let failure = end.partial.as_ref().or(save_error.as_ref());
             if output.json || output.events.is_some() {
@@ -4429,7 +4444,7 @@ fn emit_batch_result(
                     ..RunExtras::default()
                 }
                 .merge_into(&mut result);
-                if let Some(events) = output.events {
+                if let Some(events) = &output.events {
                     events.image_result(ordinal, image, failure, Some(&result));
                 }
                 if output.json {
@@ -4457,15 +4472,21 @@ fn emit_batch_result(
                     println!("{markdown}");
                 }
             }
-            end.partial.or(save_error)
+            BatchDelivery {
+                failure: end.partial.or(save_error),
+                output_failed,
+            }
         }
         Err(err) => {
-            if let Some(events) = output.events {
+            if let Some(events) = &output.events {
                 events.image_ended(ordinal, image, Some(&err));
             }
             // A cancelled forward that returned no text has no result row.
             if err.exit_code() == crate::error::EXIT_CANCELLED {
-                return Some(err);
+                return BatchDelivery {
+                    failure: Some(err),
+                    output_failed: false,
+                };
             }
             if output.json {
                 output.rows.push(serde_json::json!({
@@ -4477,8 +4498,91 @@ fn emit_batch_result(
             } else {
                 eprintln!("[focr] {} FAILED ({secs:.2}s): {err}", image.display());
             }
-            Some(err)
+            BatchDelivery {
+                failure: Some(err),
+                output_failed: false,
+            }
         }
+    }
+}
+
+/// Owned by the blocking callback during inference and recovered by the CLI
+/// once delivery has quiesced. Only --json retains rows; files and progress
+/// events are published synchronously before the next group is admitted.
+#[derive(Default)]
+struct BatchStreamOutput {
+    output: BatchOutput,
+    next_index: usize,
+    ended: usize,
+    failed: usize,
+    first_failure: Option<FocrError>,
+    stopped: Option<&'static str>,
+}
+
+impl BatchStreamOutput {
+    fn accept(
+        &mut self,
+        outcome: native_engine::BatchOutcome,
+        images: &[PathBuf],
+        saved: &[Option<PathBuf>],
+    ) -> FocrResult<()> {
+        let native_engine::BatchOutcome {
+            index,
+            result,
+            report,
+            chart,
+            music,
+            elapsed,
+            model,
+        } = outcome;
+        if index != self.next_index {
+            return Err(FocrError::Other(anyhow::anyhow!(
+                "batch result {index} arrived out of order; expected {}",
+                self.next_index
+            )));
+        }
+        let image = images.get(index).ok_or_else(|| {
+            FocrError::Other(anyhow::anyhow!("batch result {index} has no input"))
+        })?;
+        let destination = saved.get(index).ok_or_else(|| {
+            FocrError::Other(anyhow::anyhow!("batch result {index} has no output plan"))
+        })?;
+        let end = PageEnd::from_report(report, chart, music, Some(&model));
+        self.next_index += 1;
+        if self.stopped == Some("cancelled") && matches!(&result, Err(FocrError::Cancelled)) {
+            // The collecting API preserves every input slot after a stop.
+            // Those unstarted placeholders add no new CLI result or event.
+            return Ok(());
+        }
+        self.ended += 1;
+        let delivery = emit_batch_result(
+            &mut self.output,
+            index + 1,
+            image,
+            elapsed.as_secs_f64(),
+            result,
+            destination.as_deref(),
+            end,
+        );
+        if let Some(error) = delivery.failure {
+            if delivery.output_failed {
+                self.failed += 1;
+                self.stopped = Some("output_failed");
+                return Err(error);
+            }
+            if error.exit_code() == crate::error::EXIT_CANCELLED {
+                self.stopped = Some("cancelled");
+                if !matches!(&self.first_failure, Some(FocrError::Partial(p)) if p.cancelled()) {
+                    self.first_failure = Some(error);
+                }
+                // Another input in this admitted group may already have
+                // finished. Keep publishing it; the producer stops admission.
+            } else {
+                self.failed += 1;
+                self.first_failure.get_or_insert(error);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4810,9 +4914,9 @@ fn batch_document_json(
 /// Load-once batch OCR: reuse one model across every image in the process. The
 /// conservative quant recipe is the default. `--experimental-full-int8` arms
 /// the legacy all-int8 cache only when both independent accuracy gates are also
-/// enabled. With the continuous-batch spine armed (`FOCR_BATCH_SPINE`) all pages
-/// decode together through the scheduler; otherwise the proven sequential
-/// per-image loop runs.
+/// enabled. With the continuous-batch spine armed (`FOCR_BATCH_SPINE`), bounded
+/// groups decode through the scheduler and publish before the next group starts;
+/// otherwise the proven sequential per-image loop runs.
 fn run_ocr_batch(args: OcrBatchArgs) -> FocrResult<()> {
     if let Some(err) = forced_test_error()? {
         return Err(err);
@@ -4827,10 +4931,10 @@ fn run_ocr_batch(args: OcrBatchArgs) -> FocrResult<()> {
                 .into(),
         ));
     }
-    if spine && (args.progress_events.is_some() || args.fail_fast) {
+    if spine && args.fail_fast {
         return Err(FocrError::Usage(
-            "--progress-events and --fail-fast act as each image ends, and FOCR_BATCH_SPINE \
-             decodes them together: unset it for this run"
+            "--fail-fast stops after one image, and FOCR_BATCH_SPINE decodes admission groups \
+             together: unset it for this run"
                 .into(),
         ));
     }
@@ -4908,7 +5012,7 @@ fn run_batch_images(
     let total = std::time::Instant::now();
     let mut output = BatchOutput {
         json: args.json,
-        events,
+        events: events.cloned(),
         rows: Vec::with_capacity(if args.json { count } else { 0 }),
     };
     // A model with a lever policy is admitted once here, so its refusal is
@@ -5049,46 +5153,53 @@ fn run_batch_images(
     let mut stopped = None;
     let mut failed = 0;
     let mut first_failure = None;
+    let mut ended = 0;
     if spine {
-        // Continuous-batch decode spine (FOCR_BATCH_SPINE=1): prefill + decode
-        // every page TOGETHER. The per-page markdown is byte-identical to the
-        // sequential loop below (bd-1azu.13), only throughput differs. A
-        // batch-level failure (ModelNotFound / timeout) propagates as the run's
-        // exit code rather than being folded into per-image results.
-        let image_refs: Vec<&std::path::Path> =
-            images.iter().map(std::path::PathBuf::as_path).collect();
-        let batch = match model.as_deref() {
-            Some(m) => engine.recognize_batch_with_model(m, &image_refs),
-            None => engine.recognize_batch(&image_refs),
-        }?;
-        let per_image = total.elapsed().as_secs_f64() / (count.max(1) as f64);
-        // One decode report and each model's metadata per image, so a page the
-        // runaway guard stopped is written and fails, and an unverified chart
-        // warns, as in the sequential loop (bd-iv8d, bd-v37k). TrOMR uses the
-        // native batch API's sequential fallback and keeps each page's staves.
-        let mut reports = engine.take_batch_decode_reports().into_iter();
-        let mut charts = engine.take_batch_chart_page_metas().into_iter();
-        let mut music = engine.take_batch_music_page_metas().into_iter();
-        for (i, ((image, outcome), saved)) in images.iter().zip(batch).zip(saved).enumerate() {
-            let saved = saved.as_deref();
-            let end = PageEnd::from_report(
-                reports.next().flatten(),
-                charts.next().flatten(),
-                music.next().flatten(),
-                &engine,
-            );
-            if let Some(err) =
-                emit_batch_result(&mut output, i + 1, image, per_image, outcome, saved, end)
+        // The callback owns each row and its matching metadata. Publishing
+        // inside it provides backpressure without another forward or queue.
+        let state = Arc::new(std::sync::Mutex::new(BatchStreamOutput {
+            output,
+            ..BatchStreamOutput::default()
+        }));
+        let callback_state = Arc::clone(&state);
+        let callback_images = images.to_vec();
+        let callback_saved = saved.to_vec();
+        let sink: crate::BatchSink = Box::new(move |outcome| {
+            callback_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .accept(outcome, &callback_images, &callback_saved)
+        });
+        let image_refs: Vec<&Path> = images.iter().map(PathBuf::as_path).collect();
+        let result = match model.as_deref() {
+            Some(path) => engine.recognize_batch_with_model_streaming(path, &image_refs, sink),
+            None => engine.recognize_batch_streaming(&image_refs, sink),
+        };
+        // The engine closes delivery before returning, including a timeout.
+        // Recover completed rows even when later admission or publication fails.
+        let delivered = std::mem::take(
+            &mut *state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        output = delivered.output;
+        ended = delivered.ended;
+        failed = delivered.failed;
+        stopped = delivered.stopped;
+        first_failure = delivered.first_failure;
+        if let Err(error) = result {
+            if ended == 0 {
+                return Err(error);
+            }
+            stopped = stopped.or(Some(if error.exit_code() == crate::error::EXIT_CANCELLED {
+                "cancelled"
+            } else {
+                "batch_failed"
+            }));
+            if error.exit_code() != crate::error::EXIT_CANCELLED
+                || !matches!(&first_failure, Some(FocrError::Partial(p)) if p.cancelled())
             {
-                if err.exit_code() == crate::error::EXIT_CANCELLED {
-                    stopped = Some("cancelled");
-                    first_failure = Some(err);
-                    // The spine has already returned every outcome. A later
-                    // input may have finished before this one was interrupted.
-                    continue;
-                }
-                failed += 1;
-                first_failure.get_or_insert(err);
+                first_failure = Some(error);
             }
         }
     } else {
@@ -5123,8 +5234,9 @@ fn run_batch_images(
             });
             bar.complete_item();
             bar.suspend();
+            ended += 1;
             if let Some(err) =
-                emit_batch_result(&mut output, i + 1, image, secs, outcome, saved, end)
+                emit_batch_result(&mut output, i + 1, image, secs, outcome, saved, end).failure
             {
                 if err.exit_code() == crate::error::EXIT_CANCELLED {
                     stopped = Some("cancelled");
@@ -5143,11 +5255,6 @@ fn run_batch_images(
     }
 
     let elapsed = total.elapsed().as_secs_f64();
-    let ended = if stopped.is_some() {
-        output.rows.len()
-    } else {
-        count
-    };
     let per_image = elapsed / (ended.max(1) as f64);
     if args.json {
         let mut value = serde_json::json!({
@@ -8821,8 +8928,9 @@ mod tests {
             events: None,
             rows: Vec::new(),
         };
-        let mut emit =
-            |end| emit_batch_result(&mut output, 1, page, 1.0, Ok("text".into()), None, end);
+        let mut emit = |end| {
+            emit_batch_result(&mut output, 1, page, 1.0, Ok("text".into()), None, end).failure
+        };
 
         let clean = PageEnd {
             finish_reason: Some(FinishReason::Stop),
@@ -8855,6 +8963,259 @@ mod tests {
         assert!(rows[2]["error"].as_str().unwrap().contains("stopped early"));
     }
 
+    fn streamed_batch_result(
+        index: usize,
+        result: FocrResult<String>,
+    ) -> native_engine::BatchOutcome {
+        native_engine::BatchOutcome {
+            index,
+            result,
+            report: Some(native_engine::DecodeReport {
+                ids: Vec::new(),
+                finish_reason: native_engine::FinishReason::Stop,
+                cap: None,
+                pages: None,
+                max_length: 128,
+                max_positions: 1024,
+                decodes: 1,
+                length_stops: 0,
+                runaway_stops: 0,
+                document: None,
+                admission_warnings: Vec::new(),
+            }),
+            chart: None,
+            music: None,
+            elapsed: std::time::Duration::from_millis(250),
+            model: native_engine::ModelIdentity {
+                model_id: "unlimited-ocr-2",
+                source_sha256: Some("batch-model-digest".into()),
+            },
+        }
+    }
+
+    #[test]
+    fn streamed_batch_persists_each_delivery_and_keeps_metadata_with_its_input() {
+        for json in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "focr-streamed-batch-{}-{}-{json}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let event_path = dir.join("events.ndjson");
+            let images = vec!["first.png".into(), "broken.png".into(), "last.png".into()];
+            let saved = vec![
+                Some(dir.join("first.md")),
+                Some(dir.join("broken.md")),
+                Some(dir.join("last.md")),
+            ];
+            let mut state = BatchStreamOutput {
+                output: BatchOutput {
+                    json,
+                    events: Some(BatchEvents::open(&event_path).unwrap()),
+                    rows: Vec::new(),
+                },
+                ..BatchStreamOutput::default()
+            };
+            let mut first = streamed_batch_result(0, Ok("first text".into()));
+            first.chart = Some(native_engine::ChartPageMeta {
+                pred_locs: vec![0.25, 0.75],
+                reliable_distance: None,
+                reliable: None,
+            });
+            state.accept(first, &images, &saved).unwrap();
+
+            // The callback has finished saving and flushing before the
+            // producer can begin another admission group.
+            assert_eq!(
+                std::fs::read_to_string(saved[0].as_ref().unwrap()).unwrap(),
+                "first text"
+            );
+            let first_event: serde_json::Value =
+                serde_json::from_str(std::fs::read_to_string(&event_path).unwrap().trim()).unwrap();
+            assert_eq!(first_event["ordinal"], 1);
+            assert_eq!(first_event["result"]["seconds"], 0.25);
+            assert_eq!(
+                first_event["result"]["chart"]["pred_locs"],
+                serde_json::json!([0.25, 0.75])
+            );
+            assert_eq!(
+                first_event["result"]["warnings"][0]["kind"],
+                "chart_unverified"
+            );
+
+            state
+                .accept(
+                    streamed_batch_result(1, Err(FocrError::InputDecode("bad image".into()))),
+                    &images,
+                    &saved,
+                )
+                .unwrap();
+            let mut last = streamed_batch_result(2, Ok("last text".into()));
+            last.music = Some(music_page_evidence("clef-G2+note-C4_quarter+barline"));
+            state.accept(last, &images, &saved).unwrap();
+            assert!(!saved[1].as_ref().unwrap().exists());
+            assert_eq!(
+                std::fs::read_to_string(saved[2].as_ref().unwrap()).unwrap(),
+                "last text"
+            );
+            let events: Vec<serde_json::Value> = std::fs::read_to_string(&event_path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[1]["event"], "image_error");
+            assert_eq!(events[2]["ordinal"], 3);
+            assert_eq!(events[2]["result"]["image"], "last.png");
+            assert!(events[2]["result"].get("chart").is_none());
+            assert_eq!(
+                events[2]["result"]["staves"][1]["semantic"],
+                "clef-G2+note-C4_quarter+barline"
+            );
+            assert_eq!(state.next_index, 3);
+            assert_eq!(state.failed, 1);
+            assert!(state.stopped.is_none());
+            if json {
+                assert_eq!(state.output.rows.len(), 3);
+                assert_eq!(events[0]["result"], state.output.rows[0]);
+                assert_eq!(events[2]["result"], state.output.rows[2]);
+                assert!(state.output.rows[1].get("chart").is_none());
+            } else {
+                assert!(
+                    state.output.rows.is_empty(),
+                    "plain output retains no result corpus"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_batch_output_failure_returns_backpressure_without_losing_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "focr-streamed-batch-write-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let event_path = dir.join("events.ndjson");
+        let images = vec!["done.png".into(), "unsaved.png".into()];
+        let saved = vec![Some(dir.join("done.md")), Some(dir.clone())];
+        let mut state = BatchStreamOutput {
+            output: BatchOutput {
+                json: true,
+                events: Some(BatchEvents::open(&event_path).unwrap()),
+                rows: Vec::new(),
+            },
+            ..BatchStreamOutput::default()
+        };
+        state
+            .accept(
+                streamed_batch_result(0, Ok("saved text".into())),
+                &images,
+                &saved,
+            )
+            .unwrap();
+        let error = state
+            .accept(
+                streamed_batch_result(1, Ok("unsaved text".into())),
+                &images,
+                &saved,
+            )
+            .expect_err("the producer must stop admitting after a consumer failure");
+        assert!(error.to_string().contains("writing OCR output"));
+        assert_eq!(state.stopped, Some("output_failed"));
+        assert_eq!(state.output.rows[1]["markdown"], "unsaved text");
+        assert!(state.output.rows[1]["output_error"].is_string());
+        assert_eq!(
+            std::fs::read_to_string(saved[0].as_ref().unwrap()).unwrap(),
+            "saved text"
+        );
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(event_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[1]["event"], "image_error");
+        assert_eq!(events[1]["result"], state.output.rows[1]);
+    }
+
+    #[test]
+    fn streamed_batch_cancellation_keeps_later_completed_inputs_from_the_same_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "focr-streamed-batch-cancel-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let event_path = dir.join("events.ndjson");
+        let images = vec![
+            "cancelled.png".into(),
+            "complete.png".into(),
+            "unstarted.png".into(),
+        ];
+        let saved = vec![None, None, None];
+        let mut state = BatchStreamOutput {
+            output: BatchOutput {
+                json: true,
+                events: Some(BatchEvents::open(&event_path).unwrap()),
+                ..BatchOutput::default()
+            },
+            ..BatchStreamOutput::default()
+        };
+        let mut cancelled = streamed_batch_result(0, Ok("partial text".into()));
+        let report = cancelled.report.as_mut().unwrap();
+        report.finish_reason = native_engine::FinishReason::Cancelled;
+        report.pages = Some(native_engine::PageBodies {
+            expected: 1,
+            bodies: 1,
+        });
+        report.document = Some(native_engine::DocumentStats {
+            page_finish: vec![native_engine::PageFinish::Cancelled],
+            ..native_engine::DocumentStats::default()
+        });
+        state.accept(cancelled, &images, &saved).unwrap();
+        state
+            .accept(
+                streamed_batch_result(1, Ok("completed text".into())),
+                &images,
+                &saved,
+            )
+            .unwrap();
+        state
+            .accept(
+                streamed_batch_result(2, Err(FocrError::Cancelled)),
+                &images,
+                &saved,
+            )
+            .unwrap();
+        assert_eq!(state.stopped, Some("cancelled"));
+        assert_eq!(state.ended, 2);
+        assert_eq!(state.output.rows.len(), 2);
+        assert_eq!(state.output.rows[0]["finish_reason"], "cancelled");
+        assert_eq!(state.output.rows[0]["markdown"], "partial text");
+        assert_eq!(state.output.rows[1]["markdown"], "completed text");
+        assert_eq!(state.output.rows[1]["ok"], true);
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(event_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "unstarted slots do not repeat cancellation"
+        );
+        assert_eq!(events[0]["event"], "batch_cancelled");
+        assert_eq!(events[1]["event"], "image_complete");
+        let Some(FocrError::Partial(partial)) = state.first_failure else {
+            panic!("the owned report and model must preserve the cancellation");
+        };
+        assert_eq!(partial.model_id, "unlimited-ocr-2");
+        assert_eq!(partial.source_sha256.as_deref(), Some("batch-model-digest"));
+        assert_eq!(partial.pages_out, 1);
+    }
+
     #[test]
     fn live_batch_retains_recognized_text_and_stops_on_partial_cancellation() {
         let dir = std::env::temp_dir().join(format!("focr-batch-result-{}", std::process::id()));
@@ -8863,12 +9224,12 @@ mod tests {
         let events = BatchEvents::open(&path).expect("event stream");
         let mut output = BatchOutput {
             json: true,
-            events: Some(&events),
+            events: Some(events.clone()),
             rows: Vec::new(),
         };
         let image = Path::new("scan.png");
         let saved = dir.join("scan.md");
-        let emit = |output: &mut BatchOutput<'_>, n, file: &Path, end| {
+        let emit = |output: &mut BatchOutput, n, file: &Path, end| {
             emit_batch_result(
                 output,
                 n,
@@ -8878,6 +9239,7 @@ mod tests {
                 Some(file),
                 end,
             )
+            .failure
         };
         // Repeated inputs are distinct by ordinal even though they share a name.
         assert!(emit(&mut output, 1, &saved, PageEnd::default()).is_none());
@@ -8953,7 +9315,7 @@ mod tests {
             let events = BatchEvents::open(&path).unwrap();
             let mut output = BatchOutput {
                 json,
-                events: Some(&events),
+                events: Some(events.clone()),
                 rows: Vec::new(),
             };
             let slot = std::cell::RefCell::new(Some(music_page_evidence("earlier image")));
@@ -8973,7 +9335,8 @@ mod tests {
                     text
                 });
                 let error =
-                    emit_batch_result(&mut output, ordinal, image, 1.0, outcome, destination, end);
+                    emit_batch_result(&mut output, ordinal, image, 1.0, outcome, destination, end)
+                        .failure;
                 assert!(slot.borrow().is_none(), "every attempted input is drained");
                 error
             };

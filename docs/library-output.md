@@ -71,6 +71,48 @@ orientation. Unsupported or corrupt frame data is a per-page error. A TIFF
 containing multiple pages is refused by the one-image-per-path APIs, including
 directory sources, with guidance to open it as a document instead.
 
+## Streaming independent image batches
+
+`OcrModel::recognize_batch_streaming` delivers owned `BatchOutcome` values in
+input order. With `FOCR_BATCH_SPINE=1`, it delivers all outcomes from a completed
+admission group before preparing the next group; `FOCR_BATCH_SIZE` bounds that
+group. The sequential fallback delivers after each image.
+
+```rust
+use std::path::Path;
+
+let inputs = [Path::new("page1.png"), Path::new("page2.png")];
+model.recognize_batch_streaming(&inputs, &mut |outcome| {
+    match outcome.result {
+        Ok(text) => println!("input {}: {text}", outcome.index + 1),
+        Err(error) => eprintln!("input {} failed: {error}", outcome.index + 1),
+    }
+    Ok(())
+})?;
+```
+
+Each outcome has a zero-based `index`, `result`, and that input's `report`,
+`chart`, `music`, and `model` identity. Its `elapsed` is the measured group
+processing time divided by the group's input count. It is an amortized cost;
+individual completion latency within a group is not measured. Unstarted inputs
+replaced by cancellation or timeout errors have zero elapsed time.
+
+The callback may save or forward each result immediately. It runs synchronously:
+the next group waits until delivery returns. Returning an error stops delivery
+and further admission. Previously delivered outcomes remain valid if a later
+group fails. Streaming does not retain completed text or populate the legacy
+`take_batch_*` metadata slots. The collecting APIs keep their existing result
+vectors and metadata accessors.
+
+With the `native` feature, `OcrEngine::recognize_batch_with_model_streaming` and
+`recognize_batch_streaming` accept a boxed `BatchSink` with the same outcomes.
+The sink runs on the blocking worker and must be `Send + 'static`. It must not
+start another OCR forward. The engine waits for any active sink invocation to
+finish and prevents later invocations before returning, including on timeout.
+A callback must therefore return: the stage budget cannot interrupt arbitrary
+blocking work inside it. An outer stage timeout may return before every input
+slot is delivered; previously saved results remain available to the caller.
+
 ## PDF rendering and annotation appearances
 
 `PdfPages::render` paints normal annotation appearances after page content, including
@@ -289,9 +331,11 @@ window estimator still uses conservative cached-vision scratch assumptions.
 For independent-image batches with the continuous-batch spine enabled,
 `FOCR_BATCH_SIZE` bounds each admitted group's image decoding, preprocessing,
 vision features, prefill KV and active decode streams. The next group is prepared
-after the previous group's buffers are released. Results and per-page metadata
-retain the caller's input order and accumulate until the call returns; their
-total size still depends on the corpus's output.
+after the previous group's buffers are released and its outcomes delivered.
+Results and per-page metadata retain the caller's input order. The collecting
+APIs accumulate them until the call returns; their total size depends on the
+corpus's output. The streaming APIs retain only the current group's outcomes,
+plus whatever the caller chooses to keep.
 
 ## Not promised
 

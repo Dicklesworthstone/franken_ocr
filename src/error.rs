@@ -172,23 +172,27 @@ impl FocrError {
     /// The low-level model API returns one row per input, even when all of
     /// them share one setup failure. Retain its typed recovery/exit contract.
     pub(crate) fn batch_rows<T>(self, count: usize) -> Vec<FocrResult<T>> {
+        self.batch_rows_iter(count).collect()
+    }
+
+    /// Repeat a shared failure without retaining a corpus-sized result vector.
+    /// Streaming batch consumers need only the next input's error at a time.
+    pub(crate) fn batch_rows_iter<T>(self, count: usize) -> impl Iterator<Item = FocrResult<T>> {
         let shared = std::sync::Arc::new(self);
-        (0..count)
-            .map(|_| {
-                Err(match shared.as_ref() {
-                    Self::Usage(s) => Self::Usage(s.clone()),
-                    Self::ModelNotFound(s) => Self::ModelNotFound(s.clone()),
-                    Self::InputDecode(s) => Self::InputDecode(s.clone()),
-                    Self::Timeout(s) => Self::Timeout(s.clone()),
-                    Self::Partial(p) => Self::Partial(p.clone()),
-                    Self::Cancelled => Self::Cancelled,
-                    Self::FormatMismatch(s) => Self::FormatMismatch(s.clone()),
-                    Self::LowYield(s) => Self::LowYield(s.clone()),
-                    Self::NotImplemented(s) => Self::NotImplemented(s.clone()),
-                    Self::Other(_) => Self::Other(anyhow::Error::new(shared.clone())),
-                })
+        (0..count).map(move |_| {
+            Err(match shared.as_ref() {
+                Self::Usage(s) => Self::Usage(s.clone()),
+                Self::ModelNotFound(s) => Self::ModelNotFound(s.clone()),
+                Self::InputDecode(s) => Self::InputDecode(s.clone()),
+                Self::Timeout(s) => Self::Timeout(s.clone()),
+                Self::Partial(p) => Self::Partial(p.clone()),
+                Self::Cancelled => Self::Cancelled,
+                Self::FormatMismatch(s) => Self::FormatMismatch(s.clone()),
+                Self::LowYield(s) => Self::LowYield(s.clone()),
+                Self::NotImplemented(s) => Self::NotImplemented(s.clone()),
+                Self::Other(_) => Self::Other(anyhow::Error::new(shared.clone())),
             })
-            .collect()
+        })
     }
 
     /// Stable process exit code (plan §7.4). Keep in sync with the `robot

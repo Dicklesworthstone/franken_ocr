@@ -444,7 +444,7 @@ fn progress_refuses_an_input_list_before_truncating_it() {
 }
 
 #[test]
-fn the_spine_has_no_per_image_progress_to_report() {
+fn the_spine_opens_progress_and_reports_a_model_setup_failure() {
     let dir = scratch("spine");
     let path = dir.join("events.ndjson");
     let out = focr()
@@ -459,9 +459,38 @@ fn the_spine_has_no_per_image_progress_to_report() {
         .env("FOCR_BATCH_SPINE", "1")
         .output()
         .expect("focr");
+    assert_eq!(out.status.code(), Some(EXIT_MODEL_NOT_FOUND));
+    let events = events_at(&path);
+    assert_declared(&events);
+    assert_eq!(kinds(&events), ["batch_start", "batch_end"]);
+    assert_eq!(events[0]["independent_images"], true);
+    assert_eq!(events[0]["total"], 1);
+    assert_eq!(events[1]["outcome"], "failed");
+    assert_eq!(events[1]["exit_code"], EXIT_MODEL_NOT_FOUND);
+}
+
+#[test]
+fn the_spine_refuses_fail_fast_before_opening_progress() {
+    let dir = scratch("spine-fail-fast");
+    let path = dir.join("events.ndjson");
+    fs::write(&path, "previous run").unwrap();
+    let out = focr()
+        .args([
+            "ocr-batch",
+            "a.png",
+            "--model",
+            NO_MODEL,
+            "--fail-fast",
+            "--progress-events",
+        ])
+        .arg(&path)
+        .env("FOCR_BATCH_SPINE", "1")
+        .output()
+        .expect("focr");
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("FOCR_BATCH_SPINE"));
-    assert!(!path.exists(), "refused before the stream opened");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--fail-fast") && stderr.contains("FOCR_BATCH_SPINE"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "previous run");
 }
 
 /// Real pages, a real broken image, and a real Ctrl+C after the first image.

@@ -832,14 +832,19 @@ Progress events describe the original pass. If capped pages are re-read, the
 final JSON results and `v2_page_reread` warnings describe their replacements;
 previously streamed text and counts are not rewritten.
 
-`focr robot schema` lists every field under `batch_progress`. The flag refuses
-`FOCR_BATCH_SPINE`, which decodes the images together and has no per-image end
-to report.
+`focr robot schema` lists every field under `batch_progress`. With
+`FOCR_BATCH_SPINE=1`, independent images decode in bounded groups, and each
+group's results are reported in input order before the next group starts.
+`FOCR_BATCH_SIZE` bounds the group size. The result's `seconds` is that group's
+processing time divided by its input count; progress event timing measures
+wall time between deliveries. Neither is an individual scheduler latency.
 
 `--inputs-from FILE` reads more paths, one per line, after any named on the
 command line (`-` reads stdin). `--output-dir DIR` writes each image's markdown
 to `DIR/<stem>.md` as it ends, so a stopped batch keeps what it finished; two
-inputs that would write one file are refused before any work.
+inputs that would write one file are refused before any work. The spine saves
+each completed group before admitting another, and does not retain all its
+text in memory unless `--json` needs it for the final results array.
 
 For a long image list, use `focr ocr-batch --multi-page --model unlimited-ocr-2
 --inputs-from pages.txt --resume` from the first run. If interrupted, rerun the
@@ -852,7 +857,12 @@ An image that fails does not stop the batch: the run goes on, and fails with the
 first failure's exit code only if no image was read. `--fail-fast` stops at the
 first failure instead. Ctrl+C stops at the image it interrupted, and the run
 exits 6. Either way the images that ended are still reported, and `--json` adds
-`"stopped": "image_failed"` or `"stopped": "cancelled"`.
+`"stopped": "image_failed"` or `"stopped": "cancelled"`. `--fail-fast` remains
+unavailable with `FOCR_BATCH_SPINE`, since a whole group is already decoding.
+If saving a spine result fails, the run stops further admission, retains the
+recognized text in JSON or stdout and the progress event, and reports
+`"stopped": "output_failed"`. A later batch-level failure likewise preserves
+earlier delivered results and reports `"stopped": "batch_failed"`.
 
 ### `focr pull`
 

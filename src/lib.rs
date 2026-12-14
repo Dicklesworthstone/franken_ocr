@@ -25,12 +25,6 @@ pub mod batch_events;
 #[cfg(feature = "native")]
 pub mod cli;
 #[cfg(feature = "native")]
-mod page_results;
-#[cfg(feature = "native")]
-mod page_recovery;
-#[cfg(feature = "native")]
-mod page_resume;
-#[cfg(feature = "native")]
 pub mod conformance;
 #[cfg(feature = "native")]
 pub mod dist;
@@ -38,6 +32,12 @@ pub mod dist;
 pub mod doctor;
 pub mod error;
 pub mod native_engine;
+#[cfg(feature = "native")]
+mod page_recovery;
+#[cfg(feature = "native")]
+mod page_results;
+#[cfg(feature = "native")]
+mod page_resume;
 pub mod page_source;
 #[cfg(feature = "pdf")]
 pub mod pdf;
@@ -65,8 +65,8 @@ pub use native_engine::checkpoint::{ResumeKey, RunFiles};
 /// epic bd-3jo6 / A1). Additive metadata layer; the live forward is unchanged.
 pub use native_engine::model_arch;
 pub use native_engine::{
-    DocumentEvent, DocumentOptions, ExtractedFigure, Half, LayoutSpan, PageFinish, PageOrigin,
-    PageResult, PageWindow, RecognizedDocument, ResumePolicy, StreamedPage,
+    BatchOutcome, DocumentEvent, DocumentOptions, ExtractedFigure, Half, LayoutSpan, PageFinish,
+    PageOrigin, PageResult, PageWindow, RecognizedDocument, ResumePolicy, StreamedPage,
 };
 
 /// The version of the document output contract, `docs/library-output.md`. A new
@@ -529,6 +529,13 @@ where
 /// runs on the engine's blocking pool.
 pub type DocumentSink = Box<dyn FnMut(&DocumentEvent<'_>) + Send>;
 
+/// Receives an independent batch input's completed result and its own metadata.
+/// Called synchronously on the engine's blocking worker before another group
+/// starts. Returning an error stops further admission; already delivered results
+/// remain the consumer's. The sink must not start another OCR forward.
+#[cfg(feature = "native")]
+pub type BatchSink = Box<dyn FnMut(BatchOutcome) -> FocrResult<()> + Send>;
+
 /// Told each stage a run enters: its name (`load`, `forward`) and its budget,
 /// if it has one (the robot `stage` event, plan §7.3).
 #[cfg(feature = "native")]
@@ -973,17 +980,91 @@ impl OcrEngine {
         model_path: &Path,
         images: &[&Path],
     ) -> FocrResult<Vec<FocrResult<String>>> {
-        // Model resolution can fail before the native batch clears its
-        // slots. An attempted new batch must not expose older staff results.
-        drop(self.take_music_page_meta());
-        drop(self.take_batch_music_page_metas());
-        let model = self.model_at(model_path)?;
+        let model = self.batch_model_at(model_path)?;
         let owned: Vec<std::path::PathBuf> = images.iter().map(|p| p.to_path_buf()).collect();
         let budget = Self::forward_budget(&model, owned.len());
         self.run_blocking_stage_with_budget("forward-batch", budget, move || {
             let refs: Vec<&Path> = owned.iter().map(std::path::PathBuf::as_path).collect();
             model.try_recognize_batch(&refs)
         })
+    }
+
+    /// Recognize independent inputs and deliver their results incrementally.
+    /// Uses [`Self::model_path`]; see [`Self::recognize_batch_with_model_streaming`]
+    /// for delivery, cancellation and error semantics.
+    ///
+    /// # Errors
+    /// As [`Self::recognize_batch_with_model_streaming`].
+    pub fn recognize_batch_streaming(&self, images: &[&Path], sink: BatchSink) -> FocrResult<()> {
+        self.recognize_batch_with_model_streaming(&Self::model_path(), images, sink)
+    }
+
+    /// Recognize `images` in bounded admission groups, handing each group's
+    /// outcomes to `sink` in input order before preparing the next group. With
+    /// the continuous spine disabled, each image is delivered as it finishes.
+    /// No corpus-sized result or metadata collection is retained by this API.
+    /// The sink owns each [`BatchOutcome`]; the `take_batch_*` slots stay empty.
+    ///
+    /// The model is acquired once, and one blocking stage drives the existing
+    /// numerical path. Synchronous delivery provides backpressure without a
+    /// second forward or an unbounded queue. The sink runs on that worker and
+    /// must not reenter OCR. A slow sink counts against the stage's budget.
+    /// No sink invocation can remain active or begin after this method returns.
+    /// The sink must return: stage timeouts stop inference cooperatively, but
+    /// cannot forcibly interrupt arbitrary blocking work inside a user callback.
+    ///
+    /// # Errors
+    /// Model/setup/execution errors and errors returned by the sink are outer
+    /// errors. Individual input failures are delivered in their original slots.
+    /// A cooperative stop delivers stop errors for unfinished inputs; an outer
+    /// stage timeout can return before every slot is delivered. Results already
+    /// delivered remain valid and are never replaced by a later failure.
+    pub fn recognize_batch_with_model_streaming(
+        &self,
+        model_path: &Path,
+        images: &[&Path],
+        sink: BatchSink,
+    ) -> FocrResult<()> {
+        let model = self.batch_model_at(model_path)?;
+        let owned: Vec<std::path::PathBuf> = images.iter().map(|p| p.to_path_buf()).collect();
+        let budget = Self::forward_budget(&model, owned.len());
+        // A timed-out blocking task can outlive the grace period. Retiring its
+        // delivery slot joins an active callback and prevents all later ones;
+        // callers may safely finish a file or reclaim their output state.
+        let delivery = Arc::new(Mutex::new(Some(sink)));
+        let worker_delivery = Arc::clone(&delivery);
+        let outcome = self.run_blocking_stage_with_budget("forward-batch", budget, move || {
+            let refs: Vec<&Path> = owned.iter().map(std::path::PathBuf::as_path).collect();
+            model.recognize_batch_streaming(&refs, &mut |row| {
+                let mut slot = worker_delivery
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let sink = slot.as_mut().ok_or(FocrError::Cancelled)?;
+                sink(row)
+            })
+        });
+        drop(
+            delivery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        outcome
+    }
+
+    /// A failed model lookup must not expose an idle previous batch's evidence.
+    /// Active forwards own their slots; cleanup must never wait for admission
+    /// on this caller thread, outside the forward stage's timeout.
+    fn batch_model_at(&self, model_path: &Path) -> FocrResult<Arc<OcrModel>> {
+        let previous = self
+            .model
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Arc::clone));
+        if let Some(previous) = previous {
+            previous.discard_batch_metadata_if_idle();
+        }
+        self.model_at(model_path)
     }
 
     /// Parse a document (U2-E2, D23; the reference `infer_multi` contract,

@@ -121,6 +121,22 @@ impl ExclusiveGate {
         }
     }
 
+    /// Inspect an idle gate without waiting outside a caller's stage budget.
+    #[cfg(feature = "native")]
+    fn try_acquire(&self) -> Option<ExclusivePermit<'_>> {
+        use std::sync::atomic::Ordering;
+
+        if self
+            .occupied
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(ExclusivePermit { gate: self })
+        } else {
+            None
+        }
+    }
+
     fn release(&self) {
         use std::sync::atomic::Ordering;
 
@@ -2439,6 +2455,29 @@ pub struct ChartPageMeta {
     /// [`onechart::ChartResult::reliable`]; `None` when the text gave no values
     /// to hold against the head.
     pub reliable: Option<bool>,
+}
+
+/// One independent batch input's result, delivered in original input order.
+/// Owns its text and evidence so a consumer can persist them before the next
+/// admission group begins, without reading mutable model metadata slots.
+#[derive(Debug)]
+pub struct BatchOutcome {
+    /// Zero-based position in the caller's input list, including failed inputs.
+    pub index: usize,
+    /// Recognized text, or the failure belonging to this input.
+    pub result: FocrResult<String>,
+    /// This input's decode report, when its backend records one.
+    pub report: Option<DecodeReport>,
+    /// OneChart's number-head verdict for this input.
+    pub chart: Option<ChartPageMeta>,
+    /// TrOMR's completed staff results for this input.
+    pub music: Option<MusicPageMeta>,
+    /// Measured group processing time divided by its input count. This is an
+    /// amortized cost, not a claim about an individual scheduler completion.
+    /// Inputs replaced by a stop error have zero elapsed time.
+    pub elapsed: std::time::Duration,
+    /// The model that served this batch.
+    pub model: ModelIdentity,
 }
 
 impl ChartPageMeta {
@@ -5298,7 +5337,17 @@ impl OcrModel {
     /// if a required tensor is absent from the loaded weights, or an image-decode
     /// error from [`preprocess::preprocess_image`].
     pub fn forward(&self, image_path: &Path) -> FocrResult<(String, u32, u32)> {
-        let _admission = forward_admission().acquire();
+        let admission = forward_admission().acquire();
+        self.forward_admitted(image_path, &admission)
+    }
+
+    /// The batch driver keeps admission through metadata transfer and delivery.
+    /// Reuse the exact file forward without recursively acquiring its permit.
+    fn forward_admitted(
+        &self,
+        image_path: &Path,
+        _admission: &ExclusivePermit<'_>,
+    ) -> FocrResult<(String, u32, u32)> {
         crate::cancel_checkpoint()?;
         match forward_route(self.arch())? {
             ForwardRoute::GotOcr2 => {
@@ -7038,6 +7087,69 @@ impl OcrModel {
         &self,
         image_paths: &[&Path],
     ) -> FocrResult<Vec<FocrResult<String>>> {
+        // Aggregate metadata is published by the collector before admission
+        // ends, so it cannot overwrite another batch's group-local slots.
+        let admission = forward_admission().acquire();
+        self.collect_batch_outcomes(image_paths.len(), |sink| {
+            self.clear_batch_metadata();
+            let result = self.run_batch_streaming(image_paths, &admission, sink);
+            self.clear_batch_metadata();
+            result
+        })
+    }
+
+    /// Deliver independent batch results in input order as each bounded group
+    /// completes. The sink owns the result and all of its metadata; no completed
+    /// corpus is retained in the model. The sequential fallback delivers after
+    /// each image. A sink error stops admission before another group starts.
+    ///
+    /// Callbacks run synchronously under the batch's forward admission permit
+    /// and must not reenter OCR. This provides backpressure without overlapping
+    /// forwards or changing the numerical decode path.
+    ///
+    /// # Errors
+    /// Shared setup/execution failures or an error returned by the sink. Input
+    /// failures are delivered in their own slots. Completed groups remain with
+    /// the consumer if a later group fails or is cancelled.
+    pub fn recognize_batch_streaming(
+        &self,
+        image_paths: &[&Path],
+        on_result: &mut dyn FnMut(BatchOutcome) -> FocrResult<()>,
+    ) -> FocrResult<()> {
+        let admission = forward_admission().acquire();
+        self.clear_batch_metadata();
+        let result = self.run_batch_streaming(image_paths, &admission, on_result);
+        // A failing backend may have recorded partial metadata. Streaming
+        // evidence travels only in outcomes, never through these legacy slots.
+        self.clear_batch_metadata();
+        result
+    }
+
+    /// Clear an idle previous run without waiting outside the engine's budget.
+    /// An active call retains its own metadata; the next admitted batch clears
+    /// the slots again on its budgeted worker before recognition starts.
+    #[cfg(feature = "native")]
+    pub(crate) fn discard_batch_metadata_if_idle(&self) {
+        if let Some(_admission) = forward_admission().try_acquire() {
+            self.clear_batch_metadata();
+        }
+    }
+
+    fn clear_batch_metadata(&self) {
+        drop(self.take_batch_decodes());
+        drop(self.take_batch_charts());
+        drop(self.take_batch_music());
+        drop(self.take_last_decode());
+        drop(self.take_chart_meta());
+        drop(self.take_music_meta());
+    }
+
+    fn run_batch_streaming(
+        &self,
+        image_paths: &[&Path],
+        admission: &ExclusivePermit<'_>,
+        on_result: &mut dyn FnMut(BatchOutcome) -> FocrResult<()>,
+    ) -> FocrResult<()> {
         // The spine reproduces the int8 R-SWA cached decode (`generate_cached_i8`),
         // which `generate` selects only when int8 is requested AND neither the
         // stateless O(n^2) oracle nor the all-f32 cache is asked for. Engage the
@@ -7052,18 +7164,8 @@ impl OcrModel {
             && std::env::var_os(DECODE_STATELESS_ENV).is_none()
             && std::env::var_os(DECODE_F32_ENV).is_none()
             && self.arch().unlimited_variant() == Some(model_arch::UnlimitedVariant::V1Rswa);
-        // One empty slot per image, filled by whichever path below has that
-        // image's report, chart verdict or music results: none outlives the
-        // batch it came from, and none from an earlier single page survives
-        // into it (bd-iv8d, bd-v37k).
-        self.set_batch_decodes(vec![None; image_paths.len()]);
-        self.set_batch_charts(vec![None; image_paths.len()]);
-        self.set_batch_music(vec![None; image_paths.len()]);
-        let _ = self.take_last_decode();
-        let _ = self.take_chart_meta();
-        drop(self.take_music_meta());
         if image_paths.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         crate::cancel_checkpoint()?;
         // A7.5 (bd-3jo6.1.7.5): the DENSE continuous-batch spine. GOT decode is
@@ -7074,125 +7176,212 @@ impl OcrModel {
             && batch_scheduler::spine_enabled()
             && matches!(self.arch().id(), "got-ocr2" | "smolvlm2" | "onechart")
         {
-            let _admission = forward_admission().acquire();
-            return self.recognize_bounded_batch(
+            return self.recognize_bounded_batch_streaming(
                 image_paths,
                 batch_scheduler::scheduler_batch_size(),
                 |pages| self.recognize_batch_dense(pages),
+                on_result,
             );
         }
         if !spine {
-            return Ok(self.recognize_sequential_batch(image_paths, |p| self.recognize(p)));
+            return self.recognize_sequential_batch_streaming(
+                image_paths,
+                |path| {
+                    let (decoded, width, height) = self.forward_admitted(path, admission)?;
+                    postprocess::finalize(&decoded, width, height)
+                },
+                on_result,
+            );
         }
-        let _admission = forward_admission().acquire();
-        self.recognize_bounded_batch(
+        self.recognize_bounded_batch_streaming(
             image_paths,
             batch_scheduler::scheduler_batch_size(),
             |pages| self.recognize_batch_spine(pages),
+            on_result,
         )
+    }
+
+    /// Preserve the original collecting API through the same delivery path.
+    /// Shared failures still clear its side-channel metadata, while streaming
+    /// callers retain the outcomes already handed to their own sinks.
+    fn collect_batch_outcomes(
+        &self,
+        count: usize,
+        run: impl FnOnce(&mut dyn FnMut(BatchOutcome) -> FocrResult<()>) -> FocrResult<()>,
+    ) -> FocrResult<Vec<FocrResult<String>>> {
+        let mut results = Vec::with_capacity(count);
+        let mut reports = vec![None; count];
+        let mut charts = vec![None; count];
+        let mut music = vec![None; count];
+        let result = run(&mut |row| {
+            if row.index != results.len() || row.index >= count {
+                return Err(FocrError::Other(anyhow::anyhow!(
+                    "batch delivered input {} while expecting {} of {count}",
+                    row.index,
+                    results.len()
+                )));
+            }
+            reports[row.index] = row.report;
+            charts[row.index] = row.chart;
+            music[row.index] = row.music;
+            results.push(row.result);
+            Ok(())
+        })
+        .and_then(|()| {
+            if results.len() == count {
+                Ok(())
+            } else {
+                Err(FocrError::Other(anyhow::anyhow!(
+                    "batch delivered {} rows for {count} inputs",
+                    results.len()
+                )))
+            }
+        });
+        if result.is_err() {
+            reports.fill(None);
+            charts.fill(None);
+            music.fill(None);
+        }
+        self.set_batch_decodes(reports);
+        self.set_batch_charts(charts);
+        self.set_batch_music(music);
+        result.map(|()| results)
     }
 
     /// Bound the entire preparation/vision/prefill/decode lifecycle, not just
     /// the scheduler's active streams. Neither batch backend may retain a
     /// corpus's worth of raster or KV storage before its first decode starts.
-    /// Only completed text and per-page metadata accumulate across groups.
-    /// A cooperative stop keeps those completed groups and fills the remaining
-    /// input slots with the stop error, matching the sequential batch path.
-    fn recognize_bounded_batch(
+    /// Deliver the group's completed text and metadata before admitting another
+    /// group. A cooperative stop fills the remaining slots with the stop error.
+    fn recognize_bounded_batch_streaming(
         &self,
         image_paths: &[&Path],
         batch_size: usize,
         mut recognize: impl FnMut(&[&Path]) -> FocrResult<Vec<FocrResult<String>>>,
-    ) -> FocrResult<Vec<FocrResult<String>>> {
+        on_result: &mut dyn FnMut(BatchOutcome) -> FocrResult<()>,
+    ) -> FocrResult<()> {
         let batch_size = batch_size.clamp(1, batch_scheduler::MAX_BATCH_SIZE);
-        let mut results = Vec::with_capacity(image_paths.len());
-        let mut reports = vec![None; image_paths.len()];
-        let mut charts = vec![None; image_paths.len()];
-        let result = (|| {
-            for (group, paths) in image_paths.chunks(batch_size).enumerate() {
-                let rows = match crate::cancel_checkpoint().and_then(|()| {
-                    // A backend may produce only one kind of metadata. Clear both
-                    // slots so the previous group cannot leak into this one's rows.
-                    self.set_batch_decodes(vec![None; paths.len()]);
-                    self.set_batch_charts(vec![None; paths.len()]);
-                    recognize(paths)
-                }) {
-                    Ok(rows) => rows,
-                    Err(stop @ (FocrError::Cancelled | FocrError::Timeout(_))) => {
-                        // A stopped group returned no completed rows. Preserve
-                        // earlier groups, but never publish this group's partial
-                        // metadata or prepare another input after the stop.
-                        results.extend(stop.batch_rows(image_paths.len() - results.len()));
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                };
-                if rows.len() != paths.len() {
-                    return Err(FocrError::Other(anyhow::anyhow!(
-                        "batch backend returned {} rows for {} inputs",
-                        rows.len(),
-                        paths.len()
-                    )));
+        let model = self.identity();
+        for (group, paths) in image_paths.chunks(batch_size).enumerate() {
+            let start = group * batch_size;
+            let started = Instant::now();
+            let attempted = crate::cancel_checkpoint().and_then(|()| {
+                self.set_batch_decodes(vec![None; paths.len()]);
+                self.set_batch_charts(vec![None; paths.len()]);
+                self.set_batch_music(vec![None; paths.len()]);
+                recognize(paths)
+            });
+            let mut reports = self.take_batch_decodes().into_iter();
+            let mut charts = self.take_batch_charts().into_iter();
+            let mut music = self.take_batch_music().into_iter();
+            let rows = match attempted {
+                Ok(rows) => rows,
+                Err(stop @ (FocrError::Cancelled | FocrError::Timeout(_))) => {
+                    // Partial metadata from a stopped group never accompanies
+                    // its replacement errors. Earlier delivered groups stand.
+                    return self.publish_batch_stop(start, image_paths.len(), stop, on_result);
                 }
-                results.extend(rows);
-                let start = group * batch_size;
-                let end = start + paths.len();
-                for (slot, report) in reports[start..end]
-                    .iter_mut()
-                    .zip(self.take_batch_decodes())
-                {
-                    *slot = report;
-                }
-                for (slot, chart) in charts[start..end].iter_mut().zip(self.take_batch_charts()) {
-                    *slot = chart;
-                }
+                Err(error) => return Err(error),
+            };
+            if rows.len() != paths.len() {
+                return Err(FocrError::Other(anyhow::anyhow!(
+                    "batch backend returned {} rows for {} inputs",
+                    rows.len(),
+                    paths.len()
+                )));
             }
-            Ok(results)
-        })();
-        // Shared setup/execution failures remain outer errors, as before.
-        // Their callers generate one error row per original input, so no
-        // partial group's metadata may be attached to those replacement rows.
-        if result.is_err() {
-            reports.fill(None);
-            charts.fill(None);
+            let elapsed = started.elapsed() / paths.len() as u32;
+            for (offset, result) in rows.into_iter().enumerate() {
+                on_result(BatchOutcome {
+                    index: start + offset,
+                    result,
+                    report: reports.next().flatten(),
+                    chart: charts.next().flatten(),
+                    music: music.next().flatten(),
+                    elapsed,
+                    model: model.clone(),
+                })?;
+            }
         }
-        self.set_batch_decodes(reports);
-        self.set_batch_charts(charts);
-        result
+        Ok(())
     }
 
-    fn recognize_sequential_batch(
+    fn recognize_sequential_batch_streaming(
         &self,
         image_paths: &[&Path],
         mut recognize: impl FnMut(&Path) -> FocrResult<String>,
-    ) -> Vec<FocrResult<String>> {
-        let mut results = Vec::with_capacity(image_paths.len());
-        let mut reports = vec![None; image_paths.len()];
-        let mut charts = vec![None; image_paths.len()];
-        let mut music = vec![None; image_paths.len()];
+        on_result: &mut dyn FnMut(BatchOutcome) -> FocrResult<()>,
+    ) -> FocrResult<()> {
+        let model = self.identity();
         for (i, &path) in image_paths.iter().enumerate() {
             // Input decode and cancellation can fail before forward_tromr
             // clears its own slot. No earlier page may survive that attempt.
+            drop(self.take_last_decode());
+            drop(self.take_chart_meta());
             drop(self.take_music_meta());
             if let Err(stop) = crate::cancel_checkpoint() {
-                // The caller still has one row per input. Only the pages
-                // that ran may carry metadata.
-                results.extend(stop.batch_rows(image_paths.len() - i));
-                break;
+                return self.publish_batch_stop(i, image_paths.len(), stop, on_result);
             }
-            let outcome = recognize(path);
-            let page_music = self.take_music_meta();
-            if outcome.is_ok() {
-                music[i] = page_music;
-            }
-            results.push(outcome);
-            reports[i] = self.take_last_decode();
-            charts[i] = self.take_chart_meta();
+            let started = Instant::now();
+            let result = recognize(path);
+            let music = self.take_music_meta().filter(|_| result.is_ok());
+            on_result(BatchOutcome {
+                index: i,
+                result,
+                report: self.take_last_decode(),
+                chart: self.take_chart_meta(),
+                music,
+                elapsed: started.elapsed(),
+                model: model.clone(),
+            })?;
         }
-        self.set_batch_decodes(reports);
-        self.set_batch_charts(charts);
-        self.set_batch_music(music);
-        results
+        Ok(())
+    }
+
+    fn publish_batch_stop(
+        &self,
+        start: usize,
+        count: usize,
+        stop: FocrError,
+        on_result: &mut dyn FnMut(BatchOutcome) -> FocrResult<()>,
+    ) -> FocrResult<()> {
+        let model = self.identity();
+        for (offset, result) in stop.batch_rows_iter(count - start).enumerate() {
+            on_result(BatchOutcome {
+                index: start + offset,
+                result,
+                report: None,
+                chart: None,
+                music: None,
+                elapsed: std::time::Duration::ZERO,
+                model: model.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn recognize_bounded_batch(
+        &self,
+        image_paths: &[&Path],
+        batch_size: usize,
+        recognize: impl FnMut(&[&Path]) -> FocrResult<Vec<FocrResult<String>>>,
+    ) -> FocrResult<Vec<FocrResult<String>>> {
+        self.collect_batch_outcomes(image_paths.len(), |sink| {
+            self.recognize_bounded_batch_streaming(image_paths, batch_size, recognize, sink)
+        })
+    }
+
+    #[cfg(test)]
+    fn recognize_sequential_batch(
+        &self,
+        image_paths: &[&Path],
+        recognize: impl FnMut(&Path) -> FocrResult<String>,
+    ) -> Vec<FocrResult<String>> {
+        self.collect_batch_outcomes(image_paths.len(), |sink| {
+            self.recognize_sequential_batch_streaming(image_paths, recognize, sink)
+        })
+        .unwrap_or_else(|error| error.batch_rows(image_paths.len()))
     }
 
     /// The DENSE continuous-batch body (A7.5): decode every page's image +
@@ -10053,6 +10242,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")]
+    fn nonblocking_admission_cannot_release_another_callers_permit() {
+        let gate = ExclusiveGate::new();
+        let owner = gate.acquire();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(gate.try_acquire().is_none());
+                    assert!(gate.try_acquire().is_none());
+                })
+                .join()
+                .unwrap();
+        });
+        assert!(gate.try_acquire().is_none());
+        drop(owner);
+        let next = gate.try_acquire().expect("released gate is reusable");
+        assert!(gate.try_acquire().is_none());
+        drop(next);
+        assert!(gate.try_acquire().is_some());
+    }
+
+    #[test]
     fn forward_admission_serializes_concurrent_callers() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12364,6 +12575,250 @@ mod tests {
         let next = model.recognize_sequential_batch(&paths[..1], |_| Ok("text".into()));
         assert_eq!(next[0].as_ref().unwrap(), "text");
         assert!(model.take_batch_music()[0].is_none());
+    }
+
+    #[test]
+    fn streaming_batch_publishes_each_group_before_admitting_the_next() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<streaming-batch-order>"),
+            SidecarBundle::default(),
+            model_arch::default_arch(),
+            Weights::default(),
+            None,
+        );
+        let paths = ["same.png", "bad.png", "same.png", "last.png"].map(Path::new);
+        let delivered = std::cell::RefCell::new(Vec::<BatchOutcome>::new());
+        let calls = std::cell::Cell::new(0);
+        let (_, music) = music_batch_page("clef-G2+note-C4_quarter+barline");
+        model
+            .recognize_bounded_batch_streaming(
+                &paths,
+                2,
+                |group| {
+                    let start = calls.get() * 2;
+                    assert_eq!(delivered.borrow().len(), start);
+                    calls.set(calls.get() + 1);
+                    model.set_batch_decodes(
+                        (start..start + group.len())
+                            .map(|i| {
+                                (i != 1).then(|| {
+                                    DecodeReport::v1_decode(
+                                        vec![i as u32],
+                                        &model.decode_params,
+                                        false,
+                                    )
+                                })
+                            })
+                            .collect(),
+                    );
+                    model.set_batch_charts(
+                        (start..start + group.len())
+                            .map(|i| {
+                                (i != 1).then_some(ChartPageMeta {
+                                    pred_locs: vec![i as f32],
+                                    reliable_distance: None,
+                                    reliable: Some(true),
+                                })
+                            })
+                            .collect(),
+                    );
+                    model.set_batch_music(
+                        (start..start + group.len())
+                            .map(|i| (i != 1).then(|| music.clone()))
+                            .collect(),
+                    );
+                    Ok((start..start + group.len())
+                        .map(|i| {
+                            if i == 1 {
+                                Err(FocrError::InputDecode("bad image".into()))
+                            } else {
+                                Ok(format!("page {i}"))
+                            }
+                        })
+                        .collect())
+                },
+                &mut |row| {
+                    // Group-local slots are consumed before entering user code.
+                    assert!(model.take_batch_decodes().is_empty());
+                    assert!(model.take_batch_charts().is_empty());
+                    assert!(model.take_batch_music().is_empty());
+                    delivered.borrow_mut().push(row);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.get(), 2);
+        let delivered = delivered.into_inner();
+        assert_eq!(delivered.len(), paths.len());
+        for (i, row) in delivered.iter().enumerate() {
+            assert_eq!(row.index, i);
+            assert_eq!(row.model, model.identity());
+            if i == 1 {
+                assert!(matches!(row.result, Err(FocrError::InputDecode(_))));
+                assert!(row.report.is_none());
+                assert!(row.chart.is_none());
+                assert!(row.music.is_none());
+            } else {
+                assert_eq!(row.result.as_ref().unwrap(), &format!("page {i}"));
+                assert_eq!(row.report.as_ref().unwrap().ids, [i as u32]);
+                assert_eq!(row.chart.as_ref().unwrap().pred_locs, [i as f32]);
+                assert_eq!(row.music.as_ref().unwrap().staves, music.staves);
+            }
+        }
+        assert_eq!(delivered[0].elapsed, delivered[1].elapsed);
+        assert_eq!(delivered[2].elapsed, delivered[3].elapsed);
+    }
+
+    #[test]
+    fn streaming_batch_consumer_failure_stops_admission_without_replacing_completed_rows() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<streaming-batch-sink-failure>"),
+            SidecarBundle::default(),
+            model_arch::default_arch(),
+            Weights::default(),
+            None,
+        );
+        let paths = ["saved", "disk-full", "never-opened"].map(Path::new);
+        let mut calls = 0;
+        let mut delivered = Vec::new();
+        let error = model
+            .recognize_bounded_batch_streaming(
+                &paths,
+                2,
+                |group| {
+                    calls += 1;
+                    Ok(group.iter().map(|p| Ok(p.display().to_string())).collect())
+                },
+                &mut |row| {
+                    let index = row.index;
+                    delivered.push((index, row.result.unwrap()));
+                    if index == 1 {
+                        Err(FocrError::Other(anyhow::anyhow!("output disk full")))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "output disk full");
+        assert_eq!(calls, 1);
+        assert_eq!(delivered, [(0, "saved".into()), (1, "disk-full".into())]);
+        assert!(model.take_batch_decodes().is_empty());
+        assert!(model.take_batch_charts().is_empty());
+        assert!(model.take_batch_music().is_empty());
+    }
+
+    #[test]
+    fn streaming_batch_later_backend_failure_preserves_published_results() {
+        for shared_failure in [false, true] {
+            let model = OcrModel::assemble(
+                PathBuf::from("<streaming-batch-later-failure>"),
+                SidecarBundle::default(),
+                model_arch::default_arch(),
+                Weights::default(),
+                None,
+            );
+            let paths = ["one", "two", "interrupted", "also-stopped", "unstarted"].map(Path::new);
+            let mut calls = 0;
+            let mut delivered = Vec::new();
+            let result = model.recognize_bounded_batch_streaming(
+                &paths,
+                2,
+                |group| {
+                    calls += 1;
+                    model.set_batch_decodes(vec![
+                        Some(DecodeReport::v1_decode(
+                            vec![calls as u32],
+                            &model.decode_params,
+                            false,
+                        ));
+                        group.len()
+                    ]);
+                    if calls == 2 {
+                        return Err(if shared_failure {
+                            FocrError::FormatMismatch("broken weights".into())
+                        } else {
+                            FocrError::Cancelled
+                        });
+                    }
+                    Ok(group.iter().map(|p| Ok(p.display().to_string())).collect())
+                },
+                &mut |row| {
+                    delivered.push(row);
+                    Ok(())
+                },
+            );
+            assert_eq!(calls, 2, "no third admission after a backend failure");
+            assert_eq!(delivered[0].result.as_ref().unwrap(), "one");
+            assert_eq!(delivered[1].result.as_ref().unwrap(), "two");
+            for row in &delivered[..2] {
+                assert_eq!(row.report.as_ref().unwrap().ids, [1]);
+            }
+            if shared_failure {
+                assert!(matches!(result, Err(FocrError::FormatMismatch(_))));
+                assert_eq!(delivered.len(), 2);
+            } else {
+                result.unwrap();
+                assert_eq!(delivered.len(), paths.len());
+                for (index, row) in delivered.iter().enumerate().skip(2) {
+                    assert_eq!(row.index, index);
+                    assert!(matches!(row.result, Err(FocrError::Cancelled)));
+                    assert!(row.report.is_none());
+                    assert!(row.chart.is_none());
+                    assert!(row.music.is_none());
+                    assert!(row.elapsed.is_zero());
+                }
+            }
+            assert!(model.take_batch_decodes().is_empty());
+        }
+    }
+
+    #[test]
+    fn sequential_streaming_delivers_music_before_next_input_and_clears_failed_evidence() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<streaming-music-batch>"),
+            SidecarBundle::default(),
+            model_arch::arch_by_id("tromr").unwrap(),
+            Weights::default(),
+            None,
+        );
+        let paths = ["first", "bad", "last"].map(Path::new);
+        let (xml, music) = music_batch_page("clef-F4+note-C3_half+barline");
+        let delivered = std::cell::RefCell::new(Vec::<BatchOutcome>::new());
+        let mut calls = 0;
+        model
+            .recognize_sequential_batch_streaming(
+                &paths,
+                |path| {
+                    assert_eq!(delivered.borrow().len(), calls);
+                    assert!(model.take_music_meta().is_none());
+                    calls += 1;
+                    *model.music_meta.lock().unwrap() = Some(music.clone());
+                    if path == paths[1] {
+                        Err(FocrError::InputDecode("staff attempt failed".into()))
+                    } else {
+                        Ok(xml.clone())
+                    }
+                },
+                &mut |row| {
+                    delivered.borrow_mut().push(row);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let delivered = delivered.into_inner();
+        for (index, row) in delivered.iter().enumerate() {
+            assert_eq!(row.index, index);
+            if index == 1 {
+                assert!(row.result.is_err());
+                assert!(row.music.is_none());
+            } else {
+                assert_eq!(row.result.as_ref().unwrap(), &xml);
+                assert_eq!(row.music.as_ref().unwrap().staves, music.staves);
+            }
+        }
+        assert!(model.take_music_meta().is_none());
+        assert!(model.take_batch_music().is_empty());
     }
 
     #[test]
