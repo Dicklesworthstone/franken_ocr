@@ -49,8 +49,12 @@ pub(super) fn render(
         RasterMode::TextFallback => Some(super::vector::Resolution::Ocr),
     };
     let page = doc.get_dictionary(page_id)?;
+    // Visible annotations are paint, even when the page is a single scan or
+    // has no Contents. Only the explicit scan-extraction API may omit them.
+    let has_appearances = resolution.is_some()
+        && !super::annotations::appearances(doc, page)?.is_empty();
     // Resource-only legacy pages have no placement matrix.
-    let viewport = if page.has(b"Contents") {
+    let viewport = if page.has(b"Contents") || has_appearances {
         visible_box(doc, page_id)
     } else {
         None
@@ -76,6 +80,10 @@ pub(super) fn render(
         let bytes = finder.budget.page(doc, contents)?;
         let content = finder.walk(&bytes, resources, Matrix::IDENTITY, Some([0; 3]))?;
         program = Some(content);
+    } else if has_appearances {
+        program = Some(lopdf::content::Content {
+            operations: Vec::new(),
+        });
     } else {
         // Preserve the resource-only single-scan input accepted by older
         // callers. Never guess among resources or borrow an inherited scan.
@@ -102,6 +110,7 @@ pub(super) fn render(
     }
     let rotation = super::page_rotation(doc, page_id);
     if let Some(candidates) = finder.tiles
+        && !has_appearances
         && (resolution.is_none() || !finder.needs_page_paint)
         && candidates.len() > 1
         && let Some(bounds) = viewport
@@ -110,12 +119,16 @@ pub(super) fn render(
         return Ok(Some(super::apply_rotation(layout.render(doc)?, rotation)));
     }
     if let (Some(resolution), Some(content)) = (resolution, program) {
-        let drawable = content
-            .operations
-            .iter()
-            .any(|op| !matches!(op.operator.as_str(), "q" | "Q" | "BT" | "ET"));
+        let drawable = has_appearances
+            || content
+                .operations
+                .iter()
+                .any(|op| !matches!(op.operator.as_str(), "q" | "Q" | "BT" | "ET"));
         if drawable
-            && (finder.best.is_none() || finder.visible_images > 1 || finder.needs_page_paint)
+            && (has_appearances
+                || finder.best.is_none()
+                || finder.visible_images > 1
+                || finder.needs_page_paint)
         {
             let bounds = viewport.context("invalid visible vector page bounds")?;
             super::vector::check_page(doc, page)?;

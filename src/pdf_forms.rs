@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use lopdf::content::Operation;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use super::super::digital::{ContentBudget, MAX_FORMS_DEEP};
 use super::super::scan::PaintImage;
@@ -36,7 +36,14 @@ pub(super) fn expand<'a>(
     page_id: ObjectId,
     page: &[Operation],
 ) -> Result<Expanded<'a>, String> {
-    if !page.iter().any(|op| op.operator == "Do") {
+    let appearances = doc
+        .get_dictionary(page_id)
+        .ok()
+        .map(|page| super::super::annotations::appearances(doc, page))
+        .transpose()
+        .map_err(|error| format!("page annotations: {error:#}"))?
+        .unwrap_or_default();
+    if appearances.is_empty() && !page.iter().any(|op| op.operator == "Do") {
         return Ok(Expanded::default());
     }
     let mut expander = Expander {
@@ -51,9 +58,35 @@ pub(super) fn expand<'a>(
         .map(|o| doc.dereference(o)?.1.as_dict())
         .transpose()
         .map_err(|error| format!("read page resources: {error}"))?;
+    let has_appearances = !appearances.is_empty();
+    if has_appearances {
+        expander.ops.push(Operation::new("q", vec![]));
+    }
     expander
         .walk(page, resources, ColorState::default())
         .map_err(|error| format!("vector Form content: {error:#}"))?;
+    if has_appearances {
+        // A page may leave an unpainted path. Discard it before restoring the
+        // initial state; the walk rejects pending W/W* instead of completing it.
+        expander.ops.push(Operation::new("n", vec![]));
+        expander.ops.push(Operation::new("Q", vec![]));
+    }
+    for appearance in appearances {
+        expander.ops.push(Operation::new("q", vec![]));
+        expander.ops.push(Operation::new(
+            "cm",
+            appearance.placement.into_iter().map(Object::Real).collect(),
+        ));
+        expander
+            .form(
+                appearance.id,
+                appearance.stream,
+                resources,
+                ColorState::default(),
+            )
+            .map_err(|error| format!("annotation appearance: {error:#}"))?;
+        expander.ops.push(Operation::new("Q", vec![]));
+    }
     expander.bindings.operations = Some(expander.ops);
     Ok(expander.bindings)
 }
@@ -96,6 +129,8 @@ impl<'a> Expander<'a> {
         let mut saves = Vec::new();
         let mut in_text = false;
         let mut in_path = false;
+        let mut pending_clip = false;
+        let mut marked_depth = 0usize;
         for op in instructions {
             super::check_paint_color_spaces(
                 self.doc,
@@ -193,8 +228,24 @@ impl<'a> Expander<'a> {
                 }
                 "BT" => in_text = true,
                 "ET" => in_text = false,
-                "m" | "l" | "c" | "v" | "y" | "re" | "h" | "W" | "W*" => in_path = true,
-                "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => in_path = false,
+                "BMC" | "BDC" => {
+                    marked_depth += 1;
+                    ensure!(marked_depth <= 64, "marked-content nesting exceeds 64 entries");
+                }
+                "EMC" => {
+                    marked_depth = marked_depth
+                        .checked_sub(1)
+                        .context("EMC has no matching BMC/BDC")?;
+                }
+                "m" | "l" | "c" | "v" | "y" | "re" | "h" => in_path = true,
+                "W" | "W*" => {
+                    in_path = true;
+                    pending_clip = true;
+                }
+                "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
+                    in_path = false;
+                    pending_clip = false;
+                }
                 _ => {}
             }
             self.ops.push(op.clone());
@@ -203,6 +254,8 @@ impl<'a> Expander<'a> {
         // a path/text object for the caller to finish.
         ensure!(saves.is_empty(), "unbalanced graphics state in content stream");
         ensure!(!in_text, "unterminated text object in content stream");
+        ensure!(marked_depth == 0, "unterminated marked content in content stream");
+        ensure!(!pending_clip, "unterminated clipping path in content stream");
         if !self.stack.is_empty() {
             ensure!(!in_path, "unterminated path in Form");
         }
@@ -249,6 +302,17 @@ impl<'a> Expander<'a> {
                 .push(Operation::new("Do", vec![Object::Integer(index as i64)]));
             return Ok(());
         }
+        self.form(id, stream, resources, colors)
+    }
+
+    fn form(
+        &mut self,
+        id: ObjectId,
+        stream: &'a Stream,
+        resources: Option<&'a Dictionary>,
+        colors: ColorState,
+    ) -> Result<()> {
+        let dict = &stream.dict;
         ensure!(
             dict.get_deref(b"Subtype", self.doc)?.as_name()? == b"Form",
             "unsupported XObject subtype"

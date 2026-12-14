@@ -71,6 +71,23 @@ orientation. Unsupported or corrupt frame data is a per-page error. A TIFF
 containing multiple pages is refused by the one-image-per-path APIs, including
 directory sources, with guidance to open it as a document instead.
 
+## PDF rendering and annotation appearances
+
+`PdfPages::render` paints normal annotation appearances after page content, including
+scan pages and pages with no content stream. It resolves `AP/N` and, for a dictionary
+of appearances, the annotation's `AS` state. Form resources, transformed bounding
+boxes, clipping, supported opacity and nested Forms use the same bounded renderer
+as ordinary page content. Device Gray/RGB/CMYK selections and their named resource
+aliases are supported; conversions requiring other color spaces are refused.
+
+Rendering uses screen visibility: Hidden and NoView annotations are omitted,
+while Print alone does not suppress an appearance. Appearance streams must already
+exist. The renderer does not create appearances from widget values, execute actions,
+or implement optional-content visibility, NoZoom or NoRotate placement. Unsupported
+visible appearances return a page-specific error instead of silently disappearing.
+`PdfPages::render_scan` remains the explicit embedded-scan API. Embedded-text
+extraction reads page content and Forms, not annotation appearance text.
+
 ## A page
 
 `DocumentResult::pages` holds one `PageResult` per page read, in run order.
@@ -110,7 +127,9 @@ paragraph, a heading, a table, a line of an index.
 
 **Boxes are pixels of that page's raster,** origin top left, `x` right and `y` down.
 The raster is the page after any EXIF orientation is applied. For a split spread it
-is that half. For a PDF it is the page's embedded scan, not PDF points.
+is that half. For a PDF it is the raster returned by `PdfPages::render_for_ocr`: an embedded
+scan on the scan fast path, or the composed page when paths, text or visible
+annotation appearances require painting. Coordinates are never PDF points.
 
 Each coordinate is `int(coord / 999 * extent)`, truncated toward zero, where `coord`
 is the model's 0–999 value and `extent` is `width` or `height`. Going back to the

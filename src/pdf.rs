@@ -31,8 +31,20 @@
 //! Embedded JBIG2 pages can reference a shared symbol dictionary through /JBIG2Globals.
 //!
 //! Pages without a painted scan can instead use the bounded vector renderer
-//! for paths and embedded Type1C or Identity-H TrueType glyphs. Unsupported
-//! operators or fonts produce a page-specific error.
+//! for paths and embedded Type1C or Identity-H TrueType glyphs. Device Gray,
+//! RGB and CMYK selections, scoped color-space names, and cubic path shortcuts
+//! use the same painter for page content and nested Forms.
+//!
+//! Visible annotations with normal appearance streams are composited after the
+//! page, including scan pages and pages with no Contents. Appearance state,
+//! Rect/BBox/Matrix placement, Form resources and clipping are honored. Hidden
+//! and NoView annotations do not paint; the Print flag does not affect this
+//! screen view. The explicit scan-extraction API remains scan-only.
+//!
+//! Appearance generation, actions, optional-content visibility, and NoZoom or
+//! NoRotate placement are unsupported. Visible annotations without a supported
+//! normal appearance, unsupported color conversions, operators or fonts produce
+//! a page-specific error. Embedded-text extraction does not read annotations.
 
 use std::path::Path;
 
@@ -44,6 +56,8 @@ use lopdf::{Document, Object, ObjectId};
 
 use crate::error::{FocrError, FocrResult};
 
+#[path = "pdf_annotations.rs"]
+mod annotations;
 #[path = "pdf_digital.rs"]
 mod digital;
 #[path = "pdf_fax.rs"]

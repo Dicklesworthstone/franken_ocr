@@ -2131,9 +2131,8 @@ impl OutlineBuilder for GlyphOutline<'_> {
     }
 }
 
-/// Only the page content is rendered. Link hotspots with an explicitly
-/// invisible border are safe to omit. Other annotation appearances need a
-/// compositor and must not silently disappear.
+/// Validate page-wide painting requirements and annotation visibility/state.
+/// Supported normal appearances are composed by the Form expander.
 pub(super) fn check_page(doc: &Document, page: &Dictionary) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     if page.has(b"UserUnit") {
@@ -2178,30 +2177,7 @@ pub(super) fn check_page(doc: &Document, page: &Dictionary) -> anyhow::Result<()
             );
         }
     }
-    if page.has(b"Annots") {
-        let annotations = page.get_deref(b"Annots", doc)?.as_array()?;
-        ensure!(
-            annotations.len() <= 256,
-            "vector page has too many annotations"
-        );
-        for annot in annotations {
-            let annot = doc.dereference(annot)?.1.as_dict()?;
-            let borderless = annot
-                .get_deref(b"Border", doc)
-                .and_then(Object::as_array)
-                .ok()
-                .and_then(|border| border.get(2))
-                .and_then(|v| v.as_float().ok())
-                == Some(0.0);
-            ensure!(
-                annot.get_deref(b"Subtype", doc)?.as_name()? == b"Link"
-                    && !annot.has(b"AP")
-                    && !annot.has(b"BS")
-                    && borderless,
-                "vector page contains an unsupported annotation appearance"
-            );
-        }
-    }
+    super::annotations::appearances(doc, page)?;
     Ok(())
 }
 
@@ -2257,6 +2233,7 @@ pub(super) fn render_page(
     let mut text_clip = TextClip::default();
     let mut in_text = false;
     let mut marked_content_depth = 0usize;
+    let mut text_marked_depth = 0usize;
     let mut fonts = BTreeMap::<Vec<u8>, EmbeddedFont>::new();
     let mut budget = RenderBudget::default();
     let mut image_budget = image_paint::ImageBudget::default();
@@ -2497,6 +2474,7 @@ pub(super) fn render_page(
                 }
                 "BT" => {
                     require_no_operands(&operation.operands, "BT")?;
+                    text_marked_depth = marked_content_depth;
                     // Alpha and blend mode can change between glyphs. Capture the original
                     // backdrop from the first glyph, even if it is opaque,
                     // whenever this text object will use transparency.
@@ -2539,7 +2517,7 @@ pub(super) fn render_page(
                 }
                 "ET" => {
                     require_no_operands(&operation.operands, "ET")?;
-                    if marked_content_depth != 0 {
+                    if marked_content_depth != text_marked_depth {
                         return Err(
                             "ET closes a text object with unterminated marked content".to_owned()
                         );
@@ -2569,6 +2547,12 @@ pub(super) fn render_page(
                 }
                 "EMC" => {
                     require_no_operands(&operation.operands, "EMC")?;
+                    if in_text
+                        && marked_content_depth > 0
+                        && marked_content_depth == text_marked_depth
+                    {
+                        return Err("EMC crosses a text-object boundary".to_owned());
+                    }
                     marked_content_depth = marked_content_depth
                         .checked_sub(1)
                         .ok_or_else(|| "EMC has no matching BMC/BDC".to_owned())?;
@@ -2820,8 +2804,9 @@ fn content_uses_blending(
 fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String> {
     let text_body_operator = matches!(
         operator,
-        "Tm" | "Td" | "TD" | "T*" | "TJ" | "Tj" | "'" | "\"" | "BMC" | "BDC" | "EMC"
+        "Tm" | "Td" | "TD" | "T*" | "TJ" | "Tj" | "'" | "\""
     );
+    let marked_content_operator = matches!(operator, "BMC" | "BDC" | "EMC");
     if operator == "BT" && in_text {
         return Err("nested BT in vector page".to_owned());
     }
@@ -2840,6 +2825,7 @@ fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String
     if in_text
         && operator != "ET"
         && !text_body_operator
+        && !marked_content_operator
         && !text_parameter
         && !graphics_parameter
         && !color
@@ -2852,6 +2838,9 @@ fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String
 }
 
 fn validate_marked_content_begin(operands: &[Object], operator: &str) -> Result<(), String> {
+    if matches!(operands.first(), Some(Object::Name(tag)) if tag == b"OC") {
+        return Err("optional marked content is outside the admitted vector subset".to_owned());
+    }
     match (operator, operands) {
         ("BMC", [Object::Name(_)]) => Ok(()),
         ("BDC", [Object::Name(_), Object::Dictionary(_)]) => Ok(()),
@@ -4998,15 +4987,45 @@ mod tests {
             .expect("balanced text marked content is metadata, not unsupported paint");
 
         let outside = Content {
-            operations: vec![operation(
-                "BDC",
-                vec![Object::Name(b"Span".to_vec()), Dictionary::new().into()],
-            )],
+            operations: vec![
+                operation(
+                    "BDC",
+                    vec![Object::Name(b"Span".to_vec()), Dictionary::new().into()],
+                ),
+                operation("BT", vec![]),
+                operation("ET", vec![]),
+                operation("EMC", vec![]),
+            ],
+        };
+        render_mtdt_vector_page(&Document::new(), (1, 0), &outside, [0.0, 0.0, 10.0, 10.0])
+            .expect("marked content can enclose a complete text object");
+
+        let crossing = Content {
+            operations: vec![
+                operation("BMC", vec![Object::Name(b"Tx".to_vec())]),
+                operation("BT", vec![]),
+                operation("EMC", vec![]),
+                operation("ET", vec![]),
+            ],
         };
         let error =
-            render_mtdt_vector_page(&Document::new(), (1, 0), &outside, [0.0, 0.0, 10.0, 10.0])
-                .expect_err("marked content outside BT/ET must remain outside the MTDT subset");
-        assert!(error.contains("outside BT/ET"), "{error}");
+            render_mtdt_vector_page(&Document::new(), (1, 0), &crossing, [0.0, 0.0, 10.0, 10.0])
+                .expect_err("marked content must not cross a text-object boundary");
+        assert!(error.contains("crosses a text-object boundary"), "{error}");
+
+        let optional = Content {
+            operations: vec![
+                operation(
+                    "BDC",
+                    vec![Object::Name(b"OC".to_vec()), Dictionary::new().into()],
+                ),
+                operation("EMC", vec![]),
+            ],
+        };
+        let error =
+            render_mtdt_vector_page(&Document::new(), (1, 0), &optional, [0.0, 0.0, 10.0, 10.0])
+                .expect_err("optional content needs a visibility evaluator");
+        assert!(error.contains("optional marked content"), "{error}");
 
         let unbalanced = Content {
             operations: vec![
