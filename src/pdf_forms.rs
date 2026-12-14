@@ -230,7 +230,10 @@ impl<'a> Expander<'a> {
                 "ET" => in_text = false,
                 "BMC" | "BDC" => {
                     marked_depth += 1;
-                    ensure!(marked_depth <= 64, "marked-content nesting exceeds 64 entries");
+                    ensure!(
+                        marked_depth <= 64,
+                        "marked-content nesting exceeds 64 entries"
+                    );
                 }
                 "EMC" => {
                     marked_depth = marked_depth
@@ -252,10 +255,19 @@ impl<'a> Expander<'a> {
         }
         // A malformed child may not restore a caller's stack frame or leave
         // a path/text object for the caller to finish.
-        ensure!(saves.is_empty(), "unbalanced graphics state in content stream");
+        ensure!(
+            saves.is_empty(),
+            "unbalanced graphics state in content stream"
+        );
         ensure!(!in_text, "unterminated text object in content stream");
-        ensure!(marked_depth == 0, "unterminated marked content in content stream");
-        ensure!(!pending_clip, "unterminated clipping path in content stream");
+        ensure!(
+            marked_depth == 0,
+            "unterminated marked content in content stream"
+        );
+        ensure!(
+            !pending_clip,
+            "unterminated clipping path in content stream"
+        );
         if !self.stack.is_empty() {
             ensure!(!in_path, "unterminated path in Form");
         }

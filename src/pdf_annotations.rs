@@ -34,8 +34,8 @@ pub(super) fn appearances<'a>(
     let mut result = Vec::new();
     for (index, annotation) in annotations.iter().enumerate() {
         let annotation = doc.dereference(annotation)?.1.as_dict()?;
-        if let Some(appearance) = appearance(doc, annotation)
-            .with_context(|| format!("annotation {}", index + 1))?
+        if let Some(appearance) =
+            appearance(doc, annotation).with_context(|| format!("annotation {}", index + 1))?
         {
             result.push(appearance);
         }
@@ -43,10 +43,7 @@ pub(super) fn appearances<'a>(
     Ok(result)
 }
 
-fn appearance<'a>(
-    doc: &'a Document,
-    annotation: &'a Dictionary,
-) -> Result<Option<Appearance<'a>>> {
+fn appearance<'a>(doc: &'a Document, annotation: &'a Dictionary) -> Result<Option<Appearance<'a>>> {
     let flags = if annotation.has(b"F") {
         annotation.get_deref(b"F", doc)?.as_i64()?
     } else {
@@ -64,10 +61,27 @@ fn appearance<'a>(
     if flags & 1 != 0 && !standard_subtype(subtype) {
         return Ok(None);
     }
+    if subtype == b"Popup" {
+        // ISO 32000-1, 12.5.6.14: a Popup has no appearance stream of its
+        // own. Its window is initially closed unless Open says otherwise.
+        // Closed popups commonly accompany visible markup appearances.
+        let open = annotation
+            .get(b"Open")
+            .ok()
+            .map(|value| doc.dereference(value)?.1.as_bool())
+            .transpose()?
+            .unwrap_or(false);
+        ensure!(!open, "open pop-up annotation windows are unsupported");
+        return Ok(None);
+    }
     if !annotation.has(b"AP") && borderless_link(doc, annotation, subtype)? {
         return Ok(None);
     }
-    let rect = normalized(numbers::<4>(doc, annotation.get(b"Rect")?, "annotation Rect")?);
+    let rect = normalized(numbers::<4>(
+        doc,
+        annotation.get(b"Rect")?,
+        "annotation Rect",
+    )?);
     if rect[0] == rect[2] || rect[1] == rect[3] {
         return Ok(None);
     }

@@ -38,8 +38,9 @@
 //! Visible annotations with normal appearance streams are composited after the
 //! page, including scan pages and pages with no Contents. Appearance state,
 //! Rect/BBox/Matrix placement, Form resources and clipping are honored. Hidden
-//! and NoView annotations do not paint; the Print flag does not affect this
-//! screen view. The explicit scan-extraction API remains scan-only.
+//! and NoView annotations and closed pop-up windows do not paint; the Print
+//! flag does not affect this screen view. The explicit scan-extraction API
+//! remains scan-only.
 //!
 //! Appearance generation, actions, optional-content visibility, and NoZoom or
 //! NoRotate placement are unsupported. Visible annotations without a supported

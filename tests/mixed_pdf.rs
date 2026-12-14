@@ -555,7 +555,9 @@ mod annotations {
         match content {
             Some(content) => {
                 let content = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
-                doc.get_dictionary_mut(page).unwrap().set("Contents", content);
+                doc.get_dictionary_mut(page)
+                    .unwrap()
+                    .set("Contents", content);
             }
             None => {
                 doc.get_dictionary_mut(page).unwrap().remove(b"Contents");
@@ -581,12 +583,7 @@ mod annotations {
         ))
     }
 
-    fn annotation(
-        doc: &mut Document,
-        normal: Object,
-        rect: [i64; 4],
-        subtype: &str,
-    ) -> ObjectId {
+    fn annotation(doc: &mut Document, normal: Object, rect: [i64; 4], subtype: &str) -> ObjectId {
         doc.add_object(dictionary! {
             "Type" => "Annot",
             "Subtype" => subtype,
@@ -598,7 +595,11 @@ mod annotations {
     fn attach(doc: &mut Document, page: ObjectId, annotations: &[ObjectId]) {
         doc.get_dictionary_mut(page).unwrap().set(
             "Annots",
-            annotations.iter().copied().map(Object::Reference).collect::<Vec<_>>(),
+            annotations
+                .iter()
+                .copied()
+                .map(Object::Reference)
+                .collect::<Vec<_>>(),
         );
     }
 
@@ -637,6 +638,55 @@ mod annotations {
     }
 
     #[test]
+    fn closed_popup_companions_do_not_hide_visible_annotation_appearances() {
+        let (flat, _) = document(Some(
+            b"q 100 0 0 100 0 0 cm /Scan Do Q 0 0 1 rg 20 20 20 20 re f",
+        ));
+        let expected = parsed(flat).render(0).unwrap().into_rgb8();
+        assert_eq!(expected[(30, 70)].0, [0, 0, 255]);
+        for open in [None, Some(false), Some(true)] {
+            let (mut doc, page) = document(Some(b"q 100 0 0 100 0 0 cm /Scan Do Q"));
+            let appearance = form(&mut doc, b"0 0 1 rg 0 0 1 1 re f", [0, 0, 1, 1]);
+            let stamp = annotation(&mut doc, appearance.into(), [20, 20, 40, 40], "Stamp");
+            let popup = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Popup",
+                "Rect" => vec![40.into(), 40.into(), 90.into(), 90.into()],
+                "Parent" => stamp,
+            });
+            if let Some(indirect) = open {
+                let closed = if indirect {
+                    Object::Reference(doc.add_object(Object::Boolean(false)))
+                } else {
+                    Object::Boolean(false)
+                };
+                doc.get_dictionary_mut(popup).unwrap().set("Open", closed);
+            }
+            doc.get_dictionary_mut(stamp).unwrap().set("Popup", popup);
+            attach(&mut doc, page, &[stamp, popup]);
+            assert_eq!(parsed(doc).render(0).unwrap().into_rgb8(), expected);
+        }
+    }
+
+    #[test]
+    fn open_popup_windows_require_explicit_rendering_support() {
+        for open in [Object::Boolean(true), Object::Integer(1)] {
+            let (mut doc, page) = document(Some(b"q 100 0 0 100 0 0 cm /Scan Do Q"));
+            let popup = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Popup",
+                "Rect" => vec![40.into(), 40.into(), 90.into(), 90.into()],
+                "Open" => open,
+            });
+            attach(&mut doc, page, &[popup]);
+            assert!(matches!(
+                parsed(doc).render(0),
+                Err(FocrError::InputDecode(_))
+            ));
+        }
+    }
+
+    #[test]
     fn annotation_only_page_selects_state_and_maps_rotated_bbox_to_rect() {
         let (mut doc, page) = document(None);
         let appearance = form(
@@ -647,9 +697,17 @@ mod annotations {
             [10, 20, 30, 60],
         );
         let matrix = doc.add_object(Object::Array(
-            [0, 1, -1, 0, 70, -5].into_iter().map(Object::Integer).collect(),
+            [0, 1, -1, 0, 70, -5]
+                .into_iter()
+                .map(Object::Integer)
+                .collect(),
         ));
-        let mut stream = doc.get_object(appearance).unwrap().as_stream().unwrap().clone();
+        let mut stream = doc
+            .get_object(appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .clone();
         stream.dict.set("Matrix", matrix);
         doc.set_object(appearance, Object::Stream(stream));
         let off = form(&mut doc, b"0 g 0 0 1 1 re f", [0, 0, 1, 1]);
@@ -665,9 +723,7 @@ mod annotations {
         let actual = parsed(doc).render(0).unwrap().into_rgb8();
         // Matrix maps BBox to [10,5,50,25]; fitting normalized Rect yields
         // [0,3,-1,0,90,-10]. Green paint must remain clipped to that BBox.
-        let (flat, _) = document(Some(
-            b"1 0 0 rg 30 20 40 30 re f 0 0 1 rg 30 50 40 30 re f",
-        ));
+        let (flat, _) = document(Some(b"1 0 0 rg 30 20 40 30 re f 0 0 1 rg 30 50 40 30 re f"));
         assert_eq!(actual, parsed(flat).render(0).unwrap().into_rgb8());
         assert_eq!(actual[(50, 65)].0, [255, 0, 0]);
         assert_eq!(actual[(50, 35)].0, [0, 0, 255]);
@@ -797,29 +853,46 @@ mod annotations {
     #[test]
     fn malformed_or_unsupported_visible_annotations_refuse_instead_of_disappearing() {
         for case in [
-            "missing_state", "unknown_state", "invalid_normal", "missing_appearance",
-            "invalid_matrix", "no_zoom", "no_rotate", "optional_content",
-            "annotation_blend", "text_icon", "attachment_icon",
+            "missing_state",
+            "unknown_state",
+            "invalid_normal",
+            "missing_appearance",
+            "invalid_matrix",
+            "no_zoom",
+            "no_rotate",
+            "optional_content",
+            "annotation_blend",
+            "text_icon",
+            "attachment_icon",
         ] {
-            let (mut doc, page) =
-                document(Some(b"q 100 0 0 100 0 0 cm /Scan Do Q"));
+            let (mut doc, page) = document(Some(b"q 100 0 0 100 0 0 cm /Scan Do Q"));
             let appearance = form(&mut doc, b"0 g 0 0 1 1 re f", [0, 0, 1, 1]);
             let stamp = annotation(&mut doc, appearance.into(), [20, 20, 40, 40], "Stamp");
             if case == "invalid_matrix" {
-                let mut stream = doc.get_object(appearance).unwrap().as_stream().unwrap().clone();
+                let mut stream = doc
+                    .get_object(appearance)
+                    .unwrap()
+                    .as_stream()
+                    .unwrap()
+                    .clone();
                 stream.dict.set("Matrix", vec![Object::Integer(1)]);
                 doc.set_object(appearance, Object::Stream(stream));
             } else {
                 let dict = doc.get_dictionary_mut(stamp).unwrap();
                 match case {
                     "missing_state" | "unknown_state" => {
-                        dict.set("AP", dictionary! { "N" => dictionary! { "On" => appearance } });
+                        dict.set(
+                            "AP",
+                            dictionary! { "N" => dictionary! { "On" => appearance } },
+                        );
                         if case == "unknown_state" {
                             dict.set("AS", "Missing");
                         }
                     }
                     "invalid_normal" => dict.set("AP", dictionary! { "N" => 42 }),
-                    "missing_appearance" => { dict.remove(b"AP"); }
+                    "missing_appearance" => {
+                        dict.remove(b"AP");
+                    }
                     "no_zoom" => dict.set("F", 8),
                     "no_rotate" => dict.set("F", 16),
                     "optional_content" => dict.set("OC", dictionary! {}),
@@ -841,7 +914,12 @@ mod annotations {
     fn recursive_and_excessive_annotation_appearances_obey_page_limits() {
         let (mut doc, page) = document(Some(b"0 g 0 0 10 10 re f"));
         let appearance = form(&mut doc, b"/Again Do", [0, 0, 10, 10]);
-        let mut stream = doc.get_object(appearance).unwrap().as_stream().unwrap().clone();
+        let mut stream = doc
+            .get_object(appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .clone();
         stream.dict.set(
             "Resources",
             dictionary! { "XObject" => dictionary! { "Again" => appearance } },
@@ -849,12 +927,18 @@ mod annotations {
         doc.set_object(appearance, Object::Stream(stream));
         let stamp = annotation(&mut doc, appearance.into(), [20, 20, 40, 40], "Stamp");
         attach(&mut doc, page, &[stamp]);
-        assert!(matches!(parsed(doc).render(0), Err(FocrError::InputDecode(_))));
+        assert!(matches!(
+            parsed(doc).render(0),
+            Err(FocrError::InputDecode(_))
+        ));
 
         let (mut doc, page) = document(Some(b"0 g 0 0 10 10 re f"));
         let appearance = form(&mut doc, b"0 g 0 0 1 1 re f", [0, 0, 1, 1]);
         let stamp = annotation(&mut doc, appearance.into(), [20, 20, 40, 40], "Stamp");
         attach(&mut doc, page, &[stamp; 257]);
-        assert!(matches!(parsed(doc).render(0), Err(FocrError::InputDecode(_))));
+        assert!(matches!(
+            parsed(doc).render(0),
+            Err(FocrError::InputDecode(_))
+        ));
     }
 }
