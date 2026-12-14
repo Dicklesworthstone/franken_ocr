@@ -169,10 +169,6 @@ impl<'a> PaintImage<'a> {
                 .unwrap_or(false))
         };
         let has_soft_mask = dict.has(b"SMask") && !dict.get_deref(b"SMask", doc)?.is_null();
-        ensure!(
-            !dict.has(b"Mask") || has_soft_mask,
-            "explicit image Mask painting is unsupported"
-        );
         let width = dict.get_deref(b"Width", doc)?.as_i64()?;
         let height = dict.get_deref(b"Height", doc)?.as_i64()?;
         let mut charge = |w: i64, h: i64| -> Result<()> {
@@ -248,13 +244,35 @@ impl<'a> Candidate<'a> {
         if dict.has(b"ImageMask") && dict.get_deref(b"ImageMask", doc)?.as_bool()? {
             return self.stencil(doc);
         }
-        match self.stream.dict.get(b"SMask").ok() {
-            Some(mask) => match doc.dereference(mask)? {
-                (_, Object::Null) => self.samples(doc),
-                (Some(id), Object::Stream(stream)) => self.with_alpha(doc, id, stream),
+        if let Ok(mask) = dict.get(b"SMask") {
+            match doc.dereference(mask)? {
+                (_, Object::Null) => {}
+                (Some(id), Object::Stream(stream)) => return self.with_alpha(doc, id, stream),
                 _ => anyhow::bail!("expected an image stream for SMask"),
-            },
-            None => self.samples(doc),
+            }
+        }
+        // A real SMask overrides Mask. A null SMask is an absent entry and
+        // must not silently turn a colour-key image into an opaque scan.
+        let Some(mask) = dict.get(b"Mask").ok() else {
+            return self.samples(doc);
+        };
+        match doc.dereference(mask)?.1 {
+            Object::Null => self.samples(doc),
+            Object::Array(key) => {
+                ensure!(
+                    self.width > 0
+                        && self.height > 0
+                        && i128::from(self.width) * i128::from(self.height)
+                            <= i128::from(MAX_MOSAIC_PIXELS),
+                    "colour-key image exceeds pixel limit"
+                );
+                let space = self.color_space(doc)?;
+                let image = self.pdf_image(doc, space)?;
+                super::decode_image_xobject(doc, &image, space, Some(key))
+                    .map_err(anyhow::Error::msg)
+            }
+            Object::Stream(_) => anyhow::bail!("explicit image Mask streams are unsupported"),
+            _ => anyhow::bail!("image Mask must be an image stream or colour-key array"),
         }
     }
 
@@ -299,7 +317,7 @@ impl<'a> Candidate<'a> {
         );
         image.bits_per_component = Some(1);
         let decoded =
-            super::decode_image_xobject(doc, &image, Some(&gray)).map_err(anyhow::Error::msg)?;
+            super::decode_image_xobject(doc, &image, Some(&gray), None).map_err(anyhow::Error::msg)?;
         let mask = decoded
             .as_luma8()
             .context("stencil decoder did not return grayscale")?;
@@ -313,7 +331,7 @@ impl<'a> Candidate<'a> {
     fn samples(self, doc: &'a Document) -> Result<DynamicImage> {
         let space = self.color_space(doc)?;
         let image = self.pdf_image(doc, space)?;
-        super::decode_image_xobject(doc, &image, space).map_err(anyhow::Error::msg)
+        super::decode_image_xobject(doc, &image, space, None).map_err(anyhow::Error::msg)
     }
 
     // Keep opacity in source orientation until the destination is known.

@@ -23,6 +23,10 @@
 //! 16 bits. Image Decode arrays map source components before palette lookup or
 //! color conversion. Raw ICCBased images use their PDF device alternate and profile
 //! component ranges. JPEG Decode ranges require matching decoded components.
+//! Color-key Mask arrays compare the original integer components before Decode,
+//! palette lookup or color conversion, including packed and 16-bit samples.
+//! This path supports raw, lossless byte-filter and JBIG2 images. Colour-key
+//! masking of JPEG, JPEG 2000 and CCITT images remains explicitly unsupported.
 //!
 //! ## Honest limits
 //!
@@ -356,7 +360,12 @@ fn solid_raster(image: &DynamicImage) -> bool {
 }
 
 /// Decode one image XObject to RGB/gray, dispatching on its terminal `/Filter`.
-fn decode_image_xobject(doc: &Document, img: &PdfImage, space: Option<&Object>) -> Result<DynamicImage, String> {
+fn decode_image_xobject(
+    doc: &Document,
+    img: &PdfImage,
+    space: Option<&Object>,
+    color_key: Option<&[Object]>,
+) -> Result<DynamicImage, String> {
     let width = u32::try_from(img.width).map_err(|_| "negative image width".to_string())?;
     let height = u32::try_from(img.height).map_err(|_| "negative image height".to_string())?;
     if width == 0 || height == 0 {
@@ -377,6 +386,32 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage, space: Option<&Object>) 
     let color_space = img.color_space.as_deref().unwrap_or("DeviceRGB");
     let filters = img.filters.clone().unwrap_or_default();
     let terminal = filters.last().map(String::as_str).unwrap_or("");
+    // These codecs currently return converted or expanded pixels, rather than
+    // the original component samples against which a colour key is defined.
+    if color_key.is_some() && matches!(terminal, "DCTDecode" | "JPXDecode" | "CCITTFaxDecode") {
+        return Err(format!(
+            "colour-key Mask requires original component samples; {terminal} is unsupported"
+        ));
+    }
+    let color_key = color_key
+        .map(|values| {
+            let components = match color_space {
+                "DeviceGray" | "CalGray" | "Indexed" | "I" => 1,
+                "DeviceRGB" | "CalRGB" => 3,
+                "DeviceCMYK" => 4,
+                "ICCBased" => {
+                    let profile = icc::profile(doc, space)?.ok_or("missing ICCBased profile")?;
+                    icc::components(doc, profile)?
+                }
+                other => {
+                    return Err(format!(
+                        "colour-key Mask unsupported for color space {other}"
+                    ));
+                }
+            };
+            samples::color_key_ranges(doc, values, bpc, components)
+        })
+        .transpose()?;
     // JPEG 2000 provides its own bit depth and ignores the PDF image Decode array.
     if terminal == "JPXDecode" {
         let bytes = codec_payload(doc, img, &filters)?;
@@ -403,7 +438,9 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage, space: Option<&Object>) 
                 _ => false,
             };
             if !single_component {
-                return Err(format!("JBIG2Decode requires a single sample per pixel, got {color_space}"));
+                return Err(format!(
+                    "JBIG2Decode requires a single sample per pixel, got {color_space}"
+                ));
             }
             let bytes = codec_payload(doc, img, &filters)?;
             let params = filter_params(doc, img.origin_dict, filters.len() - 1)?;
@@ -420,23 +457,39 @@ fn decode_image_xobject(doc: &Document, img: &PdfImage, space: Option<&Object>) 
             };
             return samples::map_decoded_image(image, color_space, &ranges);
         }
-        "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "ASCII85Decode" | "A85"
-        | "ASCIIHexDecode" | "AHx" | "RunLengthDecode" | "RL" | "" => {
+        "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "ASCII85Decode" | "A85" | "ASCIIHexDecode"
+        | "AHx" | "RunLengthDecode" | "RL" | "" => {
             let cap = expected_sample_cap(width, height, bpc, color_space);
             let sized = expected_sample_bytes(width, height, bpc, color_space);
             sample_stream(doc, img, &filters, cap, sized)?
         }
         other => return Err(format!("unsupported image filter {other}")),
     };
-    if color_space == "Indexed" || color_space == "I" {
+    // ISO 32000-1, 8.9.6.4: compare stored components before Decode, palette
+    // lookup, ICC alternate mapping, or loss of the low eight bits of a sample.
+    let alpha = color_key
+        .as_deref()
+        .map(|key| samples::color_key_alpha(&samples, width, height, bpc, key))
+        .transpose()?;
+    let image = if color_space == "Indexed" || color_space == "I" {
         let space = space.ok_or("missing Indexed color space")?;
-        return indexed_to_image(doc, space, &samples, width, height, bpc, &ranges);
-    }
-    if color_space == "ICCBased" {
+        indexed_to_image(doc, space, &samples, width, height, bpc, &ranges)?
+    } else if color_space == "ICCBased" {
         let profile = icc::profile(doc, space)?.ok_or("ICCBased image without a profile stream")?;
-        return icc::render(doc, profile, samples, (width, height), bpc, &ranges);
+        icc::render(doc, profile, samples, (width, height), bpc, &ranges)?
+    } else {
+        raw_samples_to_image(samples, width, height, bpc, color_space, &ranges)?
+    };
+    match alpha {
+        None => Ok(image),
+        Some(alpha) => {
+            let mut image = image.into_rgba8();
+            for (pixel, coverage) in image.pixels_mut().zip(alpha) {
+                pixel[3] = coverage;
+            }
+            Ok(DynamicImage::ImageRgba8(image))
+        }
     }
-    raw_samples_to_image(samples, width, height, bpc, color_space, &ranges)
 }
 
 /// A PDF stream applies filters left to right. For a JPEG or fax codec,

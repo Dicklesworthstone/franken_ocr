@@ -3,6 +3,98 @@
 use image::DynamicImage;
 use lopdf::{Dictionary, Document, Object};
 
+/// Colour keys name original, unsigned sample values, with one inclusive pair
+/// per component. Indexed spaces have one component even for an RGB palette.
+pub(super) fn color_key_ranges(
+    doc: &Document,
+    values: &[Object],
+    bits: i64,
+    components: usize,
+) -> Result<Vec<[u16; 2]>, String> {
+    if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+        return Err(format!("unsupported colour-key Mask bit depth {bits}"));
+    }
+    if !matches!(components, 1 | 3 | 4) || values.len() != components * 2 {
+        return Err(format!(
+            "colour-key Mask needs {components} component pairs"
+        ));
+    }
+    let maximum = (1i64 << bits) - 1;
+    let endpoint = |value: &Object| -> Result<u16, String> {
+        let value = doc
+            .dereference(value)
+            .and_then(|(_, value)| value.as_i64())
+            .map_err(|e| format!("colour-key Mask endpoints must be integers: {e}"))?;
+        if !(0..=maximum).contains(&value) {
+            return Err(format!(
+                "colour-key Mask endpoint exceeds {bits}-bit samples"
+            ));
+        }
+        Ok(value as u16)
+    };
+    values
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[low, high]| {
+            let pair = [endpoint(low)?, endpoint(high)?];
+            if pair[0] > pair[1] {
+                return Err("reversed colour-key Mask range".into());
+            }
+            Ok(pair)
+        })
+        .collect()
+}
+
+/// Derive opacity without expanding the source samples. Rows are byte-padded,
+/// components are MSB-first, and sixteen-bit samples retain both source bytes.
+pub(super) fn color_key_alpha(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    bits: i64,
+    key: &[[u16; 2]],
+) -> Result<Vec<u8>, String> {
+    if !matches!(bits, 1 | 2 | 4 | 8 | 16) || !matches!(key.len(), 1 | 3 | 4) {
+        return Err("invalid colour-key Mask sample layout".into());
+    }
+    let bits = bits as usize;
+    let row_bits = (width as usize)
+        .checked_mul(key.len())
+        .and_then(|count| count.checked_mul(bits))
+        .ok_or("colour-key sample row overflow")?;
+    let row_bytes = row_bits.div_ceil(8);
+    let required = row_bytes
+        .checked_mul(height as usize)
+        .ok_or("colour-key sample buffer overflow")?;
+    if row_bytes == 0 || data.len() < required {
+        return Err("truncated colour-key image samples".into());
+    }
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("colour-key opacity size overflow")?;
+    let mut alpha = Vec::new();
+    alpha
+        .try_reserve_exact(count)
+        .map_err(|e| format!("allocate colour-key opacity: {e}"))?;
+    let maximum = ((1u32 << bits) - 1) as u16;
+    for row in data[..required].chunks_exact(row_bytes) {
+        for x in 0..width as usize {
+            let masked = key.iter().enumerate().all(|(channel, &[low, high])| {
+                let bit = (x * key.len() + channel) * bits;
+                let sample = if bits == 16 {
+                    u16::from_be_bytes([row[bit / 8], row[bit / 8 + 1]])
+                } else {
+                    u16::from(row[bit / 8] >> (8 - bits - bit % 8)) & maximum
+                };
+                (low..=high).contains(&sample)
+            });
+            alpha.push(if masked { 0 } else { 255 });
+        }
+    }
+    Ok(alpha)
+}
+
 /// Empty means that the default mapping is in effect.
 pub(super) fn ranges(doc: &Document, dict: &Dictionary) -> Result<Vec<[f64; 2]>, String> {
     if !dict.has(b"Decode") {

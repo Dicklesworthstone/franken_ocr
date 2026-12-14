@@ -942,3 +942,433 @@ mod annotations {
         ));
     }
 }
+
+mod image_masks {
+    use super::*;
+    use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+
+    fn document() -> (Document, ObjectId) {
+        let doc = Document::load_mem(MIXED).unwrap();
+        let page = doc.get_pages()[&1];
+        (doc, page)
+    }
+
+    fn image(
+        doc: &mut Document,
+        space: Object,
+        size: (i64, i64),
+        bits: i64,
+        samples: &[u8],
+    ) -> ObjectId {
+        doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => size.0, "Height" => size.1,
+                "BitsPerComponent" => bits, "ColorSpace" => space,
+            },
+            samples.to_vec(),
+        ))
+    }
+
+    fn image_dict(doc: &mut Document, id: ObjectId) -> &mut Dictionary {
+        &mut doc
+            .get_object_mut(id)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+    }
+
+    fn resources(image: ObjectId) -> Dictionary {
+        dictionary! { "XObject" => dictionary! { "Im" => image } }
+    }
+
+    fn pdf(mut doc: Document, page: ObjectId, resources: Dictionary, content: &[u8]) -> PdfPages {
+        let contents = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set("Contents", contents);
+        page.set("Resources", resources);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        PdfPages::from_bytes(&bytes).unwrap()
+    }
+
+    fn flattened(content: &[u8]) -> PdfPages {
+        let (doc, page) = document();
+        pdf(doc, page, dictionary! {}, content)
+    }
+
+    fn assert_same_page(actual: &PdfPages, expected: &PdfPages) {
+        assert_eq!(
+            actual.render(0).unwrap().into_rgb8(),
+            expected.render(0).unwrap().into_rgb8(),
+        );
+        assert_eq!(
+            actual.render_for_ocr(0).unwrap().into_rgb8(),
+            expected.render_for_ocr(0).unwrap().into_rgb8(),
+        );
+    }
+
+    #[test]
+    fn indexed_colour_keys_use_indices_before_decode_and_palette_lookup() {
+        for reversed in [false, true] {
+            let (mut doc, page) = document();
+            // The first two palette entries are identical. Masking by rendered
+            // RGB would incorrectly discard the second entry as well.
+            let palette = doc.add_object(Object::Array(vec![
+                "Indexed".into(),
+                "DeviceRGB".into(),
+                2.into(),
+                Object::string_literal(vec![255, 0, 0, 255, 0, 0, 0, 255, 0]),
+            ]));
+            let im = image(&mut doc, "CS0".into(), (3, 1), 8, &[0, 1, 2]);
+            let zero = doc.add_object(Object::Integer(0));
+            let key = doc.add_object(Object::Array(vec![zero.into(), zero.into()]));
+            image_dict(&mut doc, im).set("Mask", key);
+            if reversed {
+                image_dict(&mut doc, im).set("Decode", vec![2.into(), (-253).into()]);
+            }
+            let mut res = resources(im);
+            res.set("ColorSpace", dictionary! { "CS0" => palette });
+            let actual = pdf(
+                doc,
+                page,
+                res,
+                b"0 0 1 rg 0 0 100 100 re f q 60 0 0 20 20 40 cm /Im Do Q",
+            );
+            let expected = flattened(if reversed {
+                b"0 0 1 rg 0 0 100 100 re f 1 0 0 rg 40 40 40 20 re f"
+            } else {
+                b"0 0 1 rg 0 0 100 100 re f 1 0 0 rg 40 40 20 20 re f
+                  0 1 0 rg 60 40 20 20 re f"
+            });
+            assert_same_page(&actual, &expected);
+        }
+    }
+
+    #[test]
+    fn packed_colour_keys_keep_row_padding_and_predecode_sample_precision() {
+        let expected = flattened(
+            b"0 0 1 rg 0 0 100 100 re f 1 g
+              20 50 20 20 re 60 50 20 20 re 40 30 20 20 re f",
+        );
+        for (bits, samples) in [
+            (1, vec![0b0101_1111, 0b1011_1111]),
+            (2, vec![0b0001_0011, 0b0100_0111]),
+            (4, vec![0x01, 0x0f, 0x10, 0x1f]),
+            (8, vec![0, 1, 0, 1, 0, 1]),
+            (16, vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+        ] {
+            let (mut doc, page) = document();
+            let im = image(&mut doc, "DeviceGray".into(), (3, 2), bits, &samples);
+            let dict = image_dict(&mut doc, im);
+            dict.set("Mask", vec![1.into(), 1.into()]);
+            dict.set("Decode", vec![1.into(), 0.into()]);
+            dict.set("SMask", Object::Null);
+            let actual = pdf(
+                doc,
+                page,
+                resources(im),
+                b"0 0 1 rg 0 0 100 100 re f q 60 0 0 40 20 30 cm /Im Do Q",
+            );
+            assert_same_page(&actual, &expected);
+            let scan = actual.render_scan(0).unwrap().unwrap().into_rgb8();
+            assert_eq!(scan.dimensions(), (3, 2));
+            assert!(
+                scan.pixels().all(|pixel| pixel.0 == [255; 3]),
+                "bits={bits}"
+            );
+        }
+    }
+
+    #[test]
+    fn colour_keys_use_all_inclusive_components_and_all_sixteen_source_bits() {
+        let (mut doc, page) = document();
+        let im = image(
+            &mut doc,
+            "DeviceRGB".into(),
+            (4, 1),
+            8,
+            &[10, 20, 30, 12, 22, 32, 11, 21, 31, 10, 99, 30],
+        );
+        image_dict(&mut doc, im).set(
+            "Mask",
+            vec![
+                10.into(),
+                12.into(),
+                20.into(),
+                22.into(),
+                30.into(),
+                32.into(),
+            ],
+        );
+        let actual = pdf(
+            doc,
+            page,
+            resources(im),
+            b"0 0 1 rg 0 0 100 100 re f q 80 0 0 20 10 40 cm /Im Do Q",
+        );
+        let rendered = actual.render(0).unwrap().into_rgb8();
+        for x in [20, 40, 60] {
+            assert_eq!(rendered[(x, 50)].0, [0, 0, 255]);
+        }
+        assert_eq!(rendered[(80, 50)].0, [10, 99, 30]);
+        let scan = actual.render_scan(0).unwrap().unwrap().into_rgb8();
+        assert_eq!(
+            scan.pixels().map(|pixel| pixel.0).collect::<Vec<_>>(),
+            [[255; 3], [255; 3], [255; 3], [10, 99, 30]]
+        );
+
+        let (mut doc, page) = document();
+        let im = image(
+            &mut doc,
+            "DeviceRGB".into(),
+            (3, 1),
+            16,
+            &[
+                0x12, 1, 0x34, 1, 0x56, 1, 0x12, 2, 0x34, 1, 0x56, 1, 0x12, 1, 0x34, 2, 0x56, 1,
+            ],
+        );
+        image_dict(&mut doc, im).set(
+            "Mask",
+            vec![
+                0x1201.into(),
+                0x1201.into(),
+                0x3401.into(),
+                0x3401.into(),
+                0x5601.into(),
+                0x5601.into(),
+            ],
+        );
+        let actual = pdf(
+            doc,
+            page,
+            resources(im),
+            b"0 0 1 rg 0 0 100 100 re f q 60 0 0 20 20 40 cm /Im Do Q",
+        );
+        let rendered = actual.render(0).unwrap().into_rgb8();
+        assert_eq!(rendered[(30, 50)].0, [0, 0, 255]);
+        assert_eq!(rendered[(50, 50)].0, [0x12, 0x34, 0x56]);
+        assert_eq!(rendered[(70, 50)].0, [0x12, 0x34, 0x56]);
+    }
+
+    #[test]
+    fn colour_keys_precede_cmyk_and_icc_alternate_conversion() {
+        let (mut doc, page) = document();
+        let im = image(
+            &mut doc,
+            "DeviceCMYK".into(),
+            (2, 1),
+            8,
+            &[0, 255, 255, 0, 0, 255, 255, 1],
+        );
+        image_dict(&mut doc, im).set(
+            "Mask",
+            vec![
+                0.into(),
+                0.into(),
+                255.into(),
+                255.into(),
+                255.into(),
+                255.into(),
+                0.into(),
+                0.into(),
+            ],
+        );
+        let actual = pdf(
+            doc,
+            page,
+            resources(im),
+            b"0 0 1 rg 0 0 100 100 re f q 40 0 0 20 30 40 cm /Im Do Q",
+        );
+        let rendered = actual.render(0).unwrap().into_rgb8();
+        assert_eq!(rendered[(40, 50)].0, [0, 0, 255]);
+        assert_eq!(rendered[(60, 50)].0, [254, 0, 0]);
+
+        let (mut doc, page) = document();
+        let profile = doc.add_object(Stream::new(
+            dictionary! {
+                "N" => 1, "Alternate" => "DeviceGray",
+                "Range" => vec![0.into(), Object::Real(0.25)],
+            },
+            Vec::new(),
+        ));
+        let im = image(
+            &mut doc,
+            Object::Array(vec!["ICCBased".into(), profile.into()]),
+            (2, 1),
+            8,
+            &[0, 1],
+        );
+        image_dict(&mut doc, im).set("Mask", vec![0.into(), 0.into()]);
+        let actual = pdf(
+            doc,
+            page,
+            resources(im),
+            b"0 0 1 rg 0 0 100 100 re f q 40 0 0 20 30 40 cm /Im Do Q",
+        );
+        assert_same_page(
+            &actual,
+            &flattened(b"0 0 1 rg 0 0 100 100 re f 0 g 50 40 20 20 re f"),
+        );
+    }
+
+    #[test]
+    fn colour_keys_follow_lossless_filters_and_predictors_before_decode() {
+        use std::io::Write;
+
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        // Sub then Up reconstruct black/red and red/black source rows.
+        zlib.write_all(&[1, 0, 0, 0, 255, 0, 0, 2, 255, 0, 0, 1, 0, 0])
+            .unwrap();
+        let compressed = zlib.finish().unwrap();
+        let encoded = compressed
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            + ">";
+        let (mut doc, page) = document();
+        let im = image(&mut doc, "DeviceRGB".into(), (2, 2), 8, encoded.as_bytes());
+        let dict = image_dict(&mut doc, im);
+        dict.set(
+            "Filter",
+            vec!["ASCIIHexDecode".into(), "FlateDecode".into()],
+        );
+        dict.set(
+            "DecodeParms",
+            vec![
+                Object::Null,
+                dictionary! {
+                    "Predictor" => 15, "Colors" => 3, "BitsPerComponent" => 8, "Columns" => 2,
+                }
+                .into(),
+            ],
+        );
+        dict.set(
+            "Mask",
+            vec![0.into(), 0.into(), 0.into(), 0.into(), 0.into(), 0.into()],
+        );
+        dict.set(
+            "Decode",
+            vec![1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into()],
+        );
+        let actual = pdf(
+            doc,
+            page,
+            resources(im),
+            b"0 0 1 rg 0 0 100 100 re f q 40 0 0 40 30 30 cm /Im Do Q",
+        );
+        let expected =
+            flattened(b"0 0 1 rg 0 0 100 100 re f 0 1 1 rg 50 50 20 20 re 30 30 20 20 re f");
+        assert_same_page(&actual, &expected);
+    }
+
+    #[test]
+    fn colour_key_interpolation_preserves_backdrop_and_multiplies_graphics_alpha() {
+        let make = |soft: bool| {
+            let (mut doc, page) = document();
+            let im = image(
+                &mut doc,
+                "DeviceRGB".into(),
+                (2, 1),
+                8,
+                &[0, 255, 0, 255, 0, 0],
+            );
+            image_dict(&mut doc, im).set("Interpolate", true);
+            if soft {
+                let mask = image(&mut doc, "DeviceGray".into(), (2, 1), 8, &[0, 255]);
+                image_dict(&mut doc, im).set("SMask", mask);
+            } else {
+                image_dict(&mut doc, im).set(
+                    "Mask",
+                    vec![
+                        0.into(),
+                        0.into(),
+                        255.into(),
+                        255.into(),
+                        0.into(),
+                        0.into(),
+                    ],
+                );
+            }
+            let mut res = resources(im);
+            res.set(
+                "ExtGState",
+                dictionary! { "Half" => dictionary! { "ca" => 0.5 } },
+            );
+            pdf(
+                doc,
+                page,
+                res,
+                b"0 0 1 rg 0 0 100 100 re f q /Half gs 60 0 0 20 20 40 cm /Im Do Q",
+            )
+        };
+        let actual = make(false);
+        assert_same_page(&actual, &make(true));
+        let rendered = actual.render(0).unwrap().into_rgb8();
+        assert_eq!(rendered[(25, 50)].0, [0, 0, 255]);
+        assert_eq!(rendered[(75, 50)].0, [128, 0, 128]);
+    }
+
+    #[test]
+    fn a_real_soft_mask_overrides_even_an_invalid_colour_key() {
+        let (mut doc, page) = document();
+        let im = image(&mut doc, "DeviceGray".into(), (2, 1), 8, &[0, 0]);
+        let mask = image(&mut doc, "DeviceGray".into(), (2, 1), 8, &[0, 255]);
+        let dict = image_dict(&mut doc, im);
+        dict.set("SMask", mask);
+        dict.set("Mask", vec![Object::Name(b"invalid".to_vec())]);
+        let actual = pdf(
+            doc,
+            page,
+            resources(im),
+            b"0 0 1 rg 0 0 100 100 re f q 40 0 0 20 30 40 cm /Im Do Q",
+        );
+        assert_same_page(
+            &actual,
+            &flattened(b"0 0 1 rg 0 0 100 100 re f 0 g 50 40 20 20 re f"),
+        );
+    }
+
+    #[test]
+    fn malformed_or_unsupported_colour_keys_never_become_opaque_scans() {
+        for key in [
+            Object::Array(vec![0.into()]),
+            Object::Array(vec![0.into(), 0.into(), 0.into(), 0.into()]),
+            Object::Array(vec![Object::Real(0.5), 0.into()]),
+            Object::Array(vec![(-1).into(), 0.into()]),
+            Object::Array(vec![0.into(), 256.into()]),
+            Object::Array(vec![9.into(), 8.into()]),
+            Object::Array(vec![Object::Null, 0.into()]),
+            Object::Name(b"None".to_vec()),
+        ] {
+            let (mut doc, page) = document();
+            let im = image(&mut doc, "DeviceGray".into(), (1, 1), 8, &[0]);
+            image_dict(&mut doc, im).set("Mask", key);
+            let actual = pdf(doc, page, resources(im), b"100 0 0 100 0 0 cm /Im Do");
+            assert!(matches!(actual.render(0), Err(FocrError::InputDecode(_))));
+            assert!(matches!(
+                actual.render_scan(0),
+                Err(FocrError::InputDecode(_))
+            ));
+        }
+        for filter in ["DCTDecode", "JPXDecode", "CCITTFaxDecode"] {
+            let (mut doc, page) = document();
+            let im = image(&mut doc, "DeviceGray".into(), (1, 1), 8, &[0]);
+            image_dict(&mut doc, im).set("Mask", vec![0.into(), 0.into()]);
+            image_dict(&mut doc, im).set("Filter", filter);
+            let actual = pdf(doc, page, resources(im), b"100 0 0 100 0 0 cm /Im Do");
+            let error = actual.render_scan(0).unwrap_err().to_string();
+            assert!(
+                error.contains("colour-key Mask") && error.contains(filter),
+                "{error}"
+            );
+        }
+        let (mut doc, page) = document();
+        let im = image(&mut doc, "DeviceGray".into(), ((1 << 26) + 1, 1), 8, &[0]);
+        image_dict(&mut doc, im).set("Mask", vec![0.into(), 0.into()]);
+        let actual = pdf(doc, page, resources(im), b"100 0 0 100 0 0 cm /Im Do");
+        let error = actual.render_scan(0).unwrap_err().to_string();
+        assert!(error.contains("pixel limit"), "{error}");
+    }
+}
