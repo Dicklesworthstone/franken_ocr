@@ -172,12 +172,24 @@ impl PaintPath {
     fn current_point(&self) -> Result<Point, String> {
         self.contours
             .last()
-            .and_then(|contour| contour.points.last())
+            .and_then(|contour| {
+                if contour.closed {
+                    contour.points.first()
+                } else {
+                    contour.points.last()
+                }
+            })
             .copied()
             .ok_or_else(|| "path operation has no current point".to_owned())
     }
 
     fn line_to(&mut self, point: Point) -> Result<(), String> {
+        if self.contours.last().is_some_and(|contour| contour.closed) {
+            // A segment following h starts at the closed subpath's origin.
+            // Keep that closed contour intact and start a fresh open one.
+            let start = self.current_point()?;
+            self.move_to(start)?;
+        }
         self.add_segment()?;
         self.contours
             .last_mut()
@@ -330,6 +342,8 @@ struct GraphicsState {
     clip: Option<Arc<ClipMask>>,
     fill: [u8; 3],
     stroke: [u8; 3],
+    fill_space: DeviceColorSpace,
+    stroke_space: DeviceColorSpace,
     fill_alpha: f64,
     stroke_alpha: f64,
     blend_mode: BlendMode,
@@ -349,6 +363,8 @@ impl Default for GraphicsState {
             clip: None,
             fill: [0; 3],
             stroke: [0; 3],
+            fill_space: DeviceColorSpace::Gray,
+            stroke_space: DeviceColorSpace::Gray,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             blend_mode: BlendMode::Normal,
@@ -361,6 +377,201 @@ impl Default for GraphicsState {
             miter_limit: 10.0,
         }
     }
+}
+
+/// ISO 32000-1, 8.6.4 and Table 74. These are the only selected colour
+/// spaces admitted by this painter; calibrated, indexed and special spaces
+/// need their own converters and must not be treated as device RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceColorSpace {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+impl DeviceColorSpace {
+    fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"DeviceGray" => Some(Self::Gray),
+            b"DeviceRGB" => Some(Self::Rgb),
+            b"DeviceCMYK" => Some(Self::Cmyk),
+            _ => None,
+        }
+    }
+
+    fn from_operator(operator: &str) -> Option<Self> {
+        match operator {
+            "g" | "G" => Some(Self::Gray),
+            "rg" | "RG" => Some(Self::Rgb),
+            "k" | "K" => Some(Self::Cmyk),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Gray => b"DeviceGray",
+            Self::Rgb => b"DeviceRGB",
+            Self::Cmyk => b"DeviceCMYK",
+        }
+    }
+
+    fn color(self, operands: &[Object]) -> Result<[u8; 3], String> {
+        device_color(
+            match self {
+                Self::Gray => "g",
+                Self::Rgb => "rg",
+                Self::Cmyk => "k",
+            },
+            operands,
+        )
+    }
+
+    fn check_resource_default(
+        self,
+        doc: &Document,
+        resources: Option<&Dictionary>,
+    ) -> Result<(), String> {
+        let spaces = resources
+            .and_then(|resources| resources.get(b"ColorSpace").ok())
+            .map(|value| dereference_dict(doc, value, "colour-space resources"))
+            .transpose()?;
+        self.check_default(doc, spaces)
+    }
+
+    fn check_default(self, doc: &Document, spaces: Option<&Dictionary>) -> Result<(), String> {
+        let key: &[u8] = match self {
+            Self::Gray => b"DefaultGray",
+            Self::Rgb => b"DefaultRGB",
+            Self::Cmyk => b"DefaultCMYK",
+        };
+        let Some(value) = spaces.and_then(|spaces| spaces.get(key).ok()) else {
+            return Ok(());
+        };
+        let value = doc
+            .dereference(value)
+            .map_err(|error| format!("invalid default colour space: {error}"))?
+            .1;
+        // Null removes a resource entry. An identity replacement has no
+        // conversion to perform; all other defaults need a real converter.
+        if matches!(value, Object::Null) || device_space_object(doc, value) == Some(self) {
+            Ok(())
+        } else {
+            Err(format!(
+                "unsupported default colour space /{}",
+                String::from_utf8_lossy(key)
+            ))
+        }
+    }
+}
+
+fn device_space_object(doc: &Document, value: &Object) -> Option<DeviceColorSpace> {
+    let value = doc.dereference(value).ok()?.1;
+    let value = match value {
+        Object::Array(items) if items.len() == 1 => doc.dereference(&items[0]).ok()?.1,
+        value => value,
+    };
+    DeviceColorSpace::from_name(value.as_name().ok()?)
+}
+
+/// Resolve a selection while its resource scope is still known. Device names
+/// are reserved; other names may alias a supported device space through the
+/// current ColorSpace dictionary. Indirections are bounded, including aliases.
+fn resolve_device_color_space(
+    doc: &Document,
+    resources: Option<&Dictionary>,
+    name: &[u8],
+) -> Result<DeviceColorSpace, String> {
+    let spaces = resources
+        .and_then(|resources| resources.get(b"ColorSpace").ok())
+        .map(|value| dereference_dict(doc, value, "colour-space resources"))
+        .transpose()?;
+    let mut current = name;
+    for _ in 0..16 {
+        if let Some(space) = DeviceColorSpace::from_name(current) {
+            return Ok(space);
+        }
+        if current == b"Pattern" {
+            return Err("unsupported Pattern colour space".to_owned());
+        }
+        let value = spaces
+            .ok_or_else(|| {
+                format!(
+                    "missing colour-space resource /{}",
+                    String::from_utf8_lossy(current)
+                )
+            })?
+            .get_deref(current, doc)
+            .map_err(|error| {
+                format!(
+                    "invalid colour-space resource /{}: {error}",
+                    String::from_utf8_lossy(current)
+                )
+            })?;
+        if let Some(space) = device_space_object(doc, value) {
+            return Ok(space);
+        }
+        if let Object::Name(next) = value {
+            current = next;
+        } else {
+            return Err(format!(
+                "unsupported colour-space resource /{}",
+                String::from_utf8_lossy(current)
+            ));
+        }
+    }
+    Err("cyclic or deeply nested colour-space resource".to_owned())
+}
+
+/// Default replacements apply in the resource scope where an object paints,
+/// including an initial or inherited device space. Selection alone paints
+/// nothing; unused defaults and invisible/clip-only text need no conversion.
+fn check_paint_color_spaces(
+    doc: &Document,
+    resources: Option<&Dictionary>,
+    operation: &Operation,
+    fill_space: DeviceColorSpace,
+    stroke_space: DeviceColorSpace,
+    text_paint: TextPaint,
+) -> Result<(), String> {
+    let nonempty_string =
+        |value: &Object| matches!(value, Object::String(bytes, _) if !bytes.is_empty());
+    let shows_text = match operation.operator.as_str() {
+        "TJ" => matches!(
+            operation.operands.as_slice(),
+            [Object::Array(items)] if items.iter().any(nonempty_string)
+        ),
+        "Tj" | "'" => matches!(
+            operation.operands.as_slice(),
+            [value] if nonempty_string(value)
+        ),
+        "\"" => matches!(
+            operation.operands.as_slice(),
+            [_, _, value] if nonempty_string(value)
+        ),
+        _ => false,
+    };
+    let (fills, strokes) = match operation.operator.as_str() {
+        "S" | "s" => (false, true),
+        "f" | "F" | "f*" => (true, false),
+        "B" | "B*" | "b" | "b*" => (true, true),
+        _ if shows_text => (text_paint.fills(), text_paint.strokes()),
+        _ => (false, false),
+    };
+    if !fills && !strokes {
+        return Ok(());
+    }
+    let spaces = resources
+        .and_then(|resources| resources.get(b"ColorSpace").ok())
+        .map(|value| dereference_dict(doc, value, "colour-space resources"))
+        .transpose()?;
+    if fills {
+        fill_space.check_default(doc, spaces)?;
+    }
+    if strokes {
+        stroke_space.check_default(doc, spaces)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +753,20 @@ enum TextPaint {
 }
 
 impl TextPaint {
+    fn from_operands(operands: &[Object]) -> Result<Self, String> {
+        match operands {
+            [Object::Integer(0)] => Ok(Self::Fill),
+            [Object::Integer(1)] => Ok(Self::Stroke),
+            [Object::Integer(2)] => Ok(Self::FillStroke),
+            [Object::Integer(3)] => Ok(Self::Invisible),
+            [Object::Integer(4)] => Ok(Self::FillClip),
+            [Object::Integer(5)] => Ok(Self::StrokeClip),
+            [Object::Integer(6)] => Ok(Self::FillStrokeClip),
+            [Object::Integer(7)] => Ok(Self::Clip),
+            _ => Err("Tr expects one integer rendering mode in 0..=7".to_owned()),
+        }
+    }
+
     fn fills(self) -> bool {
         matches!(
             self,
@@ -1996,12 +2221,28 @@ pub(super) fn render_page(
         .unwrap_or(&content.operations);
     let blending = content_uses_blending(doc, page_id, operations, &expanded.states)?
         || !expanded.groups.is_empty();
-    // Keep monochrome documents at one byte per supersample. Neutral CMYK
-    // inks (C=M=Y) and neutral RGB also render identically in one channel.
+    // Expansion validates painting in each Form's current resource scope,
+    // including inherited colours. Do not apply the page's defaults again.
+    let color_resources = if expanded.operations.is_none() {
+        page_resources(doc, page_id)?
+    } else {
+        None
+    };
+    // Keep monochrome documents at one byte per supersample. Only device
+    // spaces are admitted, so component count suffices for this allocation
+    // preflight. Actual interpretation below still checks the selected space.
     let color = !expanded.images.is_empty()
         || operations.iter().any(|op| {
-            matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K")
-                && device_color(&op.operator, &op.operands).is_ok_and(|[r, g, b]| r != g || g != b)
+            let operator = match op.operator.as_str() {
+                "sc" | "SC" | "scn" | "SCN" => match op.operands.len() {
+                    3 => "rg",
+                    4 => "k",
+                    _ => return false,
+                },
+                "rg" | "RG" | "k" | "K" => op.operator.as_str(),
+                _ => return false,
+            };
+            device_color(operator, &op.operands).is_ok_and(|[r, g, b]| r != g || g != b)
         });
     let mut raster = if blending {
         SupersampledRaster::new_with_blending(bounds, color, resolution, true)?
@@ -2068,6 +2309,16 @@ pub(super) fn render_page(
         let prior_segments = path.segment_count;
         let prior_contours = path.contours.len();
         let result = (|| -> Result<(), String> {
+            if expanded.operations.is_none() {
+                check_paint_color_spaces(
+                    doc,
+                    color_resources,
+                    operation,
+                    graphics.fill_space,
+                    graphics.stroke_space,
+                    graphics.text_paint,
+                )?;
+            }
             match operation.operator.as_str() {
                 "q" => {
                     require_no_operands(&operation.operands, "q")?;
@@ -2140,6 +2391,28 @@ pub(super) fn render_page(
                         graphics.ctm.point(points[1]),
                         graphics.ctm.point(points[2]),
                     )
+                }
+                "v" | "y" => {
+                    if operation.operands.len() != 4 {
+                        return Err(format!(
+                            "{} expects four numeric operands",
+                            operation.operator
+                        ));
+                    }
+                    let first = graphics.ctm.point(point_operands(
+                        &operation.operands[..2],
+                        &operation.operator,
+                    )?);
+                    let end = graphics.ctm.point(point_operands(
+                        &operation.operands[2..],
+                        &operation.operator,
+                    )?);
+                    let (c1, c2) = if operation.operator == "v" {
+                        (path.current_point()?, first)
+                    } else {
+                        (first, end)
+                    };
+                    path.cubic_to(c1, c2, end)
                 }
                 "re" => append_rectangle(&mut path, graphics.ctm, &operation.operands),
                 "h" => {
@@ -2336,19 +2609,7 @@ pub(super) fn render_page(
                     Ok(())
                 }
                 "Tr" => {
-                    let paint = match operation.operands.as_slice() {
-                        [Object::Integer(0)] => TextPaint::Fill,
-                        [Object::Integer(1)] => TextPaint::Stroke,
-                        [Object::Integer(2)] => TextPaint::FillStroke,
-                        [Object::Integer(3)] => TextPaint::Invisible,
-                        [Object::Integer(4)] => TextPaint::FillClip,
-                        [Object::Integer(5)] => TextPaint::StrokeClip,
-                        [Object::Integer(6)] => TextPaint::FillStrokeClip,
-                        [Object::Integer(7)] => TextPaint::Clip,
-                        _ => {
-                            return Err("Tr expects one integer rendering mode in 0..=7".to_owned());
-                        }
-                    };
+                    let paint = TextPaint::from_operands(&operation.operands)?;
                     if in_text {
                         if text_clip.active && !paint.clips() {
                             return Err(
@@ -2416,6 +2677,18 @@ pub(super) fn render_page(
                         .images
                         .get(*index as usize)
                         .ok_or("invalid image binding")?;
+                    if source
+                        .stream
+                        .dict
+                        .get_deref(b"ImageMask", doc)
+                        .and_then(Object::as_bool)
+                        .ok()
+                        == Some(true)
+                    {
+                        graphics
+                            .fill_space
+                            .check_resource_default(doc, source.resources)?;
+                    }
                     image_budget.paint(&mut raster, &graphics, doc, *source)
                 }
                 "gs" => {
@@ -2428,12 +2701,47 @@ pub(super) fn render_page(
                     };
                     apply_ext_gstate(doc, state, name, &mut graphics)
                 }
-                "g" | "rg" | "k" => {
-                    graphics.fill = device_color(&operation.operator, &operation.operands)?;
+                "cs" | "CS" => {
+                    let [Object::Name(name)] = operation.operands.as_slice() else {
+                        return Err(format!(
+                            "{} expects one colour-space name",
+                            operation.operator
+                        ));
+                    };
+                    let space = match expanded.color_spaces.get(name) {
+                        Some(&space) => space,
+                        None => resolve_device_color_space(doc, color_resources, name)?,
+                    };
+                    // DeviceGray/RGB begin at zero; DeviceCMYK begins at
+                    // [0, 0, 0, 1]. All three initial colours are black.
+                    if operation.operator == "cs" {
+                        graphics.fill_space = space;
+                        graphics.fill = [0; 3];
+                    } else {
+                        graphics.stroke_space = space;
+                        graphics.stroke = [0; 3];
+                    }
                     Ok(())
                 }
-                "G" | "RG" | "K" => {
-                    graphics.stroke = device_color(&operation.operator, &operation.operands)?;
+                "sc" | "scn" => {
+                    graphics.fill = graphics.fill_space.color(&operation.operands)?;
+                    Ok(())
+                }
+                "SC" | "SCN" => {
+                    graphics.stroke = graphics.stroke_space.color(&operation.operands)?;
+                    Ok(())
+                }
+                "g" | "rg" | "k" | "G" | "RG" | "K" => {
+                    let space = DeviceColorSpace::from_operator(&operation.operator)
+                        .ok_or("invalid device colour operator")?;
+                    let color = space.color(&operation.operands)?;
+                    if matches!(operation.operator.as_str(), "g" | "rg" | "k") {
+                        graphics.fill_space = space;
+                        graphics.fill = color;
+                    } else {
+                        graphics.stroke_space = space;
+                        graphics.stroke = color;
+                    }
                     Ok(())
                 }
                 other => Err(format!(
@@ -2523,7 +2831,10 @@ fn validate_operator_context(operator: &str, in_text: bool) -> Result<(), String
     if text_body_operator && !in_text {
         return Err(format!("text operator {operator} appears outside BT/ET"));
     }
-    let color = matches!(operator, "g" | "G" | "rg" | "RG" | "k" | "K");
+    let color = matches!(
+        operator,
+        "g" | "G" | "rg" | "RG" | "k" | "K" | "cs" | "CS" | "sc" | "SC" | "scn" | "SCN"
+    );
     let text_parameter = matches!(operator, "Tf" | "TL" | "Tc" | "Tw" | "Tz" | "Ts" | "Tr");
     let graphics_parameter = matches!(operator, "w" | "J" | "j" | "M" | "d" | "gs");
     if in_text
@@ -3919,7 +4230,14 @@ fn find_ext_gstate<'a>(
 /// Device color values use the PDF unit interval. CMYK uses the same
 /// uncalibrated subtractive approximation as the raw-image path.
 pub(super) fn device_color(operator: &str, operands: &[Object]) -> Result<[u8; 3], String> {
-    let component = |value: &Object| number(value).map(|n| n.clamp(0.0, 1.0));
+    let component = |value: &Object| {
+        let value = number(value)?;
+        if value.is_finite() {
+            Ok(value.clamp(0.0, 1.0))
+        } else {
+            Err("colour component is not finite".to_owned())
+        }
+    };
     let rgb = match (operator, operands) {
         ("g" | "G", [gray]) => [component(gray)?; 3],
         ("rg" | "RG", [r, g, b]) => [component(r)?, component(g)?, component(b)?],
@@ -5214,6 +5532,576 @@ mod tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn cubic_shorthand_matches_explicit_curves_with_changed_ctm_and_closed_subpaths() {
+        for (short, explicit) in [
+            (
+                "10 10 m 2 0 0 2 0 0 cm 10 5 20 15 v 20 20 30 5 y h f",
+                "10 10 m 2 0 0 2 0 0 cm 5 5 10 5 20 15 c 20 20 30 5 30 5 c h f",
+            ),
+            (
+                "2 w 10 10 m 10 30 l 30 30 l h 40 10 50 20 v S",
+                "2 w 10 10 m 10 30 l 30 30 l h 10 10 m 10 10 40 10 50 20 c S",
+            ),
+        ] {
+            let render = |program: &str| {
+                let content = Content::decode_strict(program.as_bytes()).unwrap();
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 64., 64.])
+                    .unwrap()
+                    .into_luma8()
+            };
+            let actual = render(short);
+            assert_eq!(actual, render(explicit), "{short}");
+            assert!(actual.pixels().filter(|pixel| pixel.0[0] < 128).count() > 50);
+        }
+        for program in ["1 2 3 4 v", "1 2 3 4 y", "0 0 m 1 2 v", "0 0 m 1 2 3 4 5 y"] {
+            let content = Content::decode_strict(program.as_bytes()).unwrap();
+            assert!(
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 10., 10.])
+                    .is_err(),
+                "{program}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_device_colours_match_direct_operators_and_restore_independently() {
+        let selected = Content::decode_strict(
+            b"/DeviceRGB cs 1 0 0 scn 0 0 30 100 re f
+              /DeviceCMYK CS 1 0 0 0 SC 4 w 40 10 40 80 re S
+              q /DeviceGray cs 0.5 sc 35 35 15 15 re f Q
+              0 1 0 sc 60 35 15 15 re f
+              /DeviceCMYK cs 10 60 10 10 re f
+              0 0 1 rg 1 1 0 scn 10 20 10 10 re f
+              1 0 0 0 k 0 1 0 0 scn 10 40 10 10 re f
+              1 G 0.25 SC 4 w 85 10 m 85 90 l S
+              /DeviceRGB CS 4 w 90 10 m 90 90 l S",
+        )
+        .unwrap();
+        let explicit = Content::decode_strict(
+            b"1 0 0 rg 0 0 30 100 re f
+              1 0 0 0 K 4 w 40 10 40 80 re S
+              q 0.5 g 35 35 15 15 re f Q
+              0 1 0 rg 60 35 15 15 re f
+              0 0 0 1 k 10 60 10 10 re f
+              1 1 0 rg 10 20 10 10 re f
+              0 1 0 0 k 10 40 10 10 re f
+              0.25 G 4 w 85 10 m 85 90 l S
+              0 0 0 RG 4 w 90 10 m 90 90 l S",
+        )
+        .unwrap();
+        let render = |content: &Content<Vec<Operation>>| {
+            render_mtdt_vector_page(&Document::new(), (1, 0), content, [0., 0., 100., 100.])
+                .unwrap()
+        };
+        let actual = render(&selected);
+        assert_eq!(actual, render(&explicit));
+        let image = actual.into_rgb8();
+        for (x, y, expected) in [
+            (5, 50, [255, 0, 0]),
+            (40, 80, [0, 255, 255]),
+            (40, 60, [128, 128, 128]),
+            (65, 60, [0, 255, 0]),
+            (15, 35, [0, 0, 0]),
+            (15, 75, [255, 255, 0]),
+            (15, 55, [255, 0, 255]),
+            (85, 50, [64, 64, 64]),
+            (90, 50, [0, 0, 0]),
+        ] {
+            assert_eq!(image.get_pixel(x, y).0, expected, "pixel ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn selected_colours_keep_gray_pages_gray_and_reset_each_device_space() {
+        let gray = Content::decode_strict(
+            b"0.5 sc 0 0 10 10 re f
+              /DeviceRGB cs 0.25 0.25 0.25 scn 10 0 10 10 re f
+              /DeviceCMYK cs 0.25 0.25 0.25 0.25 scn 20 0 10 10 re f",
+        )
+        .unwrap();
+        let image =
+            render_mtdt_vector_page(&Document::new(), (1, 0), &gray, [0., 0., 30., 10.])
+                .unwrap();
+        assert!(matches!(&image, DynamicImage::ImageLuma8(_)));
+        let gray = image.into_luma8();
+        assert_eq!(gray.get_pixel(5, 5).0, [128]);
+        assert_eq!(gray.get_pixel(15, 5).0, [64]);
+        assert_eq!(gray.get_pixel(25, 5).0, [128]);
+        for name in ["DeviceGray", "DeviceRGB", "DeviceCMYK"] {
+            let content = Content::decode_strict(
+                format!("1 0 0 rg /{name} cs 0 0 10 10 re f").as_bytes(),
+            )
+            .unwrap();
+            let image =
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 10., 10.])
+                    .unwrap()
+                    .into_rgb8();
+            assert_eq!(image.get_pixel(5, 5).0, [0; 3], "{name}");
+        }
+    }
+
+    #[test]
+    fn named_colour_spaces_are_bound_in_the_selecting_form_scope() {
+        let base = type1c_pdf(false);
+        let mut doc = Document::load_mem(&base).unwrap();
+        let gray_name = doc.add_object(Object::Name(b"DeviceGray".to_vec()));
+        let gray_space = doc.add_object(Object::Array(vec![gray_name.into()]));
+        let child = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! { "Ink" => gray_space },
+                },
+            },
+            b"/Ink cs 0.5 scn 0 0 10 10 re f".to_vec(),
+        ));
+        let outer = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 40.into(), 40.into()],
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! { "Ink" => "DeviceCMYK" },
+                    "XObject" => dictionary! { "Child" => child },
+                },
+            },
+            b"/Ink cs 1 0 0 0 scn 0 0 40 40 re f
+              q 1 0 0 1 10 10 cm /Child Do Q
+              0 1 0 0 scn 20 0 20 10 re f".to_vec(),
+        ));
+        let alias = doc.add_object(Object::Name(b"Ink".to_vec()));
+        let page = doc.get_pages()[&1];
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("ColorSpace", dictionary! {
+            "Ink" => "DeviceRGB", "Alias" => alias,
+            "DeviceRGB" => "DeviceGray",
+            "DefaultCMYK" => vec![Object::Name(b"ICCBased".to_vec()), Dictionary::new().into()],
+        });
+        resources.set("XObject", dictionary! { "Outer" => outer });
+        doc.get_dictionary_mut(page).unwrap().set("Resources", resources);
+        let mut scoped_pdf = Vec::new();
+        doc.save_to(&mut scoped_pdf).unwrap();
+        let selected = pdf_with_states(
+            Document::load_mem(&scoped_pdf).unwrap(),
+            Dictionary::new(),
+            b"/Alias cs 1 0 0 scn 0 0 100 100 re f
+              q 1 0 0 1 20 20 cm /Outer Do Q
+              0 0 1 scn 70 10 20 20 re f",
+        );
+        let explicit = pdf_with_states(
+            Document::load_mem(&base).unwrap(),
+            Dictionary::new(),
+            b"1 0 0 rg 0 0 100 100 re f
+              0 1 1 rg 20 20 40 40 re f
+              0.5 g 30 30 10 10 re f
+              1 0 1 rg 40 20 20 10 re f
+              0 0 1 rg 70 10 20 20 re f",
+        );
+        let selected = PdfPages::from_bytes(&selected).unwrap();
+        let explicit = PdfPages::from_bytes(&explicit).unwrap();
+        assert_eq!(selected.render(0).unwrap(), explicit.render(0).unwrap());
+        assert_eq!(
+            selected.render_for_ocr(0).unwrap(),
+            explicit.render_for_ocr(0).unwrap()
+        );
+        for selection in ["/Alias", "/DeviceRGB"] {
+            let bytes = pdf_with_states(
+                Document::load_mem(&scoped_pdf).unwrap(),
+                Dictionary::new(),
+                format!("{selection} cs 0 0 1 scn 0 0 100 100 re f").as_bytes(),
+            );
+            let image = PdfPages::from_bytes(&bytes).unwrap().render(0).unwrap().into_rgb8();
+            assert_eq!(image.get_pixel(50, 50).0, [0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn selected_colour_operators_apply_inside_text_objects() {
+        let base = type1c_pdf(false);
+        let selected = pdf_with_states(
+            Document::load_mem(&base).unwrap(),
+            Dictionary::new(),
+            b"BT /F1 20 Tf /DeviceRGB cs 1 0 0 scn
+              /DeviceCMYK CS 1 0 0 0 SCN 2 Tr 2 w 20 60 Td <00> Tj ET",
+        );
+        let explicit = pdf_with_states(
+            Document::load_mem(&base).unwrap(),
+            Dictionary::new(),
+            b"BT /F1 20 Tf 1 0 0 rg 1 0 0 0 K 2 Tr 2 w 20 60 Td <00> Tj ET",
+        );
+        let actual = PdfPages::from_bytes(&selected).unwrap().render(0).unwrap();
+        let expected = PdfPages::from_bytes(&explicit).unwrap().render(0).unwrap();
+        assert_eq!(actual, expected);
+        let actual = actual.into_rgb8();
+        assert!(actual.pixels().any(|p| p.0 == [255, 0, 0]));
+        assert!(actual.pixels().any(|p| p.0 == [0, 255, 255]));
+    }
+
+    #[test]
+    fn colour_selections_refuse_bad_components_aliases_and_unsupported_conversions() {
+        for program in [
+            "1 0 0 sc",
+            "/DeviceRGB cs 1 scn",
+            "/DeviceCMYK CS 1 0 0 SC",
+            "/DeviceGray cs /P scn",
+            "/Pattern cs",
+            "/Missing cs",
+            "7 cs",
+            "/DeviceRGB /DeviceGray CS",
+        ] {
+            let content = Content::decode_strict(program.as_bytes()).unwrap();
+            assert!(
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 10., 10.])
+                    .is_err(),
+                "{program}"
+            );
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let content = Content {
+                operations: vec![operation("sc", vec![Object::Real(value)])],
+            };
+            let error =
+                render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0., 0., 10., 10.])
+                    .unwrap_err();
+            assert!(error.contains("not finite"), "{error}");
+        }
+        let mut doc = Document::new();
+        let profile = doc.add_object(Stream::new(dictionary! { "N" => 3 }, vec![]));
+        for spaces in [
+            dictionary! { "Ink" => "Again", "Again" => "Ink" },
+            dictionary! { "Ink" => vec![Object::Name(b"ICCBased".to_vec()), profile.into()] },
+            dictionary! {
+                "Ink" => vec![Object::Name(b"Separation".to_vec()), Object::Name(b"Spot".to_vec()),
+                    Object::Name(b"DeviceRGB".to_vec()), Dictionary::new().into()],
+            },
+        ] {
+            let resources = dictionary! { "ColorSpace" => spaces };
+            assert!(resolve_device_color_space(&doc, Some(&resources), b"Ink").is_err());
+        }
+        let resources = dictionary! { "ColorSpace" => dictionary! {
+            "DefaultRGB" => Object::Null,
+            "DefaultGray" => vec![Object::Name(b"DeviceGray".to_vec())],
+        }};
+        assert_eq!(
+            resolve_device_color_space(&doc, Some(&resources), b"DeviceRGB").unwrap(),
+            DeviceColorSpace::Rgb
+        );
+        assert_eq!(
+            resolve_device_color_space(&doc, Some(&resources), b"DeviceGray").unwrap(),
+            DeviceColorSpace::Gray
+        );
+    }
+
+    #[test]
+    fn device_defaults_are_checked_when_initial_or_selected_colours_paint() {
+        let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+        let page = doc.get_pages()[&1];
+        let empty = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            vec![],
+        ));
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("XObject", dictionary! { "Empty" => empty });
+        resources.set("ColorSpace", dictionary! {
+            "DefaultGray" => vec![
+                Object::Name(b"CalGray".to_vec()),
+                dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+            ],
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+
+        // An empty Form forces expansion, covering the same page operations
+        // on both paths (including the path used when appearances are added).
+        for suffix in ["", " /Empty Do"] {
+            for program in [
+                "0.5 sc 10 10 20 20 re f",
+                "0.5 SC 10 10 m 30 30 l S",
+                "10 10 20 20 re f",
+                "10 10 m 30 30 l S",
+                "BT /F1 20 Tf <00> Tj ET",
+                "1 Tr BT /F1 20 Tf <00> Tj ET",
+                "q 1 0 0 rg Q 10 10 20 20 re f",
+                "1 0 0 rg 10 10 20 20 re B",
+                "1 0 0 RG 10 10 20 20 re B",
+            ] {
+                let program = format!("{program}{suffix}");
+                let content = Content::decode_strict(program.as_bytes()).unwrap();
+                let error =
+                    render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+                        .unwrap_err();
+                assert!(error.contains("DefaultGray"), "{program}: {error}");
+            }
+            for program in [
+                "1 0 0 rg 10 10 20 20 re f",
+                "1 0 0 RG 10 10 m 30 30 l S",
+                "/DeviceGray cs 0.5 sc 1 0 0 rg 10 10 20 20 re f",
+                "q 1 0 0 rg 10 10 20 20 re f Q",
+                "10 10 20 20 re W n",
+                "3 Tr BT /F1 20 Tf <00> Tj ET",
+                "7 Tr BT /F1 20 Tf <00> Tj ET",
+                "BT /F1 20 Tf <> Tj [100 -50] TJ 0 0 <> \" ET",
+            ] {
+                let program = format!("{program}{suffix}");
+                let content = Content::decode_strict(program.as_bytes()).unwrap();
+                render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+                    .unwrap_or_else(|error| panic!("{program}: {error}"));
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_form_colours_use_local_defaults_and_restore_caller_state() {
+        let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+        let page = doc.get_pages()[&1];
+        let calibrated_rgb = Object::Array(vec![
+            Object::Name(b"CalRGB".to_vec()),
+            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+        ]);
+        let calibrated_gray = Object::Array(vec![
+            Object::Name(b"CalGray".to_vec()),
+            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+        ]);
+        let child = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! { "DefaultRGB" => calibrated_rgb.clone() },
+                },
+            },
+            b"10 10 20 20 re f".to_vec(),
+        ));
+        let outer = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Child" => child },
+                },
+            },
+            b"/Child Do".to_vec(),
+        ));
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("XObject", dictionary! { "Outer" => outer });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources.clone());
+
+        // Neither Form selects a space: both inherit it through the Do calls.
+        for (prefix, body) in [
+            ("1 0 0 rg", "10 10 20 20 re f"),
+            ("1 0 0 rg", "0.2 0.3 0.4 scn 10 10 20 20 re f"),
+            ("1 0 0 RG", "0.2 0.3 0.4 SC 10 10 m 30 30 l S"),
+        ] {
+            doc.get_object_mut(child)
+                .unwrap()
+                .as_stream_mut()
+                .unwrap()
+                .set_plain_content(body.as_bytes().to_vec());
+            let content =
+                Content::decode_strict(format!("{prefix} /Outer Do").as_bytes()).unwrap();
+            let error =
+                render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+                    .unwrap_err();
+            assert!(error.contains("DefaultRGB"), "{prefix}: {error}");
+        }
+
+        // The page's unused replacement must not leak into a Form with its
+        // own resources, even when the page selected RGB before the call.
+        resources.set("ColorSpace", dictionary! { "DefaultRGB" => calibrated_rgb });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources.clone());
+        let stream = doc.get_object_mut(child).unwrap().as_stream_mut().unwrap();
+        stream.dict.set("Resources", Dictionary::new());
+        stream.set_plain_content(b"10 10 20 20 re f".to_vec());
+        let content = Content::decode_strict(b"1 0 0 rg /Outer Do").unwrap();
+        let image = render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(image.get_pixel(20, 80).0, [255, 0, 0]);
+
+        // q/Q restores RGB inside the child, and changing the child's state
+        // afterwards cannot change the caller's RGB fill.
+        resources.set("ColorSpace", dictionary! {
+            "DefaultGray" => calibrated_gray.clone(),
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let stream = doc.get_object_mut(child).unwrap().as_stream_mut().unwrap();
+        stream.dict.set("Resources", dictionary! {
+            "ColorSpace" => dictionary! { "DefaultGray" => calibrated_gray },
+        });
+        stream.set_plain_content(b"q 0 g Q 10 10 20 20 re f 0 g".to_vec());
+        let content =
+            Content::decode_strict(b"1 0 0 rg /Outer Do 50 10 20 20 re f").unwrap();
+        let image = render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(image.get_pixel(20, 80).0, [255, 0, 0]);
+        assert_eq!(image.get_pixel(60, 80).0, [255, 0, 0]);
+    }
+
+    #[test]
+    fn form_default_checks_follow_inherited_and_saved_text_rendering_modes() {
+        let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+        let page = doc.get_pages()[&1];
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        let mut local = resources.clone();
+        let calibrated_rgb = Object::Array(vec![
+            Object::Name(b"CalRGB".to_vec()),
+            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+        ]);
+        local.set("ColorSpace", dictionary! { "DefaultRGB" => calibrated_rgb });
+        let child = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => local,
+            },
+            b"BT /F1 20 Tf 10 10 Td <00> Tj ET".to_vec(),
+        ));
+        let outer = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Child" => child },
+                },
+            },
+            // The saved mode must survive a change in the outer Form.
+            b"q 2 Tr Q /Child Do".to_vec(),
+        ));
+        resources.set("XObject", dictionary! { "Outer" => outer });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources.clone());
+
+        for mode in 0..=7 {
+            let program = format!("0 0 1 RG {mode} Tr /Outer Do");
+            let content = Content::decode_strict(program.as_bytes()).unwrap();
+            let result =
+                render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.]);
+            if matches!(mode, 1 | 2 | 5 | 6) {
+                let error = result.unwrap_err();
+                assert!(error.contains("DefaultRGB"), "mode {mode}: {error}");
+            } else {
+                result.unwrap_or_else(|error| panic!("mode {mode}: {error}"));
+            }
+        }
+
+        // A child may paint with its own mode, but the caller's mode survives
+        // the call and BT/ET. Its unused Gray replacement remains harmless.
+        let calibrated_gray = Object::Array(vec![
+            Object::Name(b"CalGray".to_vec()),
+            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+        ]);
+        resources.set("ColorSpace", dictionary! { "DefaultGray" => calibrated_gray });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources.clone());
+        resources.set("ColorSpace", Dictionary::new());
+        resources.set("XObject", Dictionary::new());
+        let stream = doc.get_object_mut(child).unwrap().as_stream_mut().unwrap();
+        stream.dict.set("Resources", resources);
+        stream.set_plain_content(b"0 Tr BT /F1 20 Tf 10 10 Td <00> Tj ET".to_vec());
+        let content = Content::decode_strict(
+            b"0 0 1 RG 1 Tr /Outer Do BT /F1 20 Tf 50 10 Td <00> Tj ET",
+        )
+        .unwrap();
+        let image = render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+            .unwrap()
+            .into_rgb8();
+        assert!(image.pixels().any(|pixel| pixel.0[2] > pixel.0[0]));
+    }
+
+    #[test]
+    fn stencil_paint_checks_inherited_fill_defaults_in_its_resource_scope() {
+        let mut doc = Document::load_mem(&type1c_pdf(false)).unwrap();
+        let page = doc.get_pages()[&1];
+        let yes = doc.add_object(Object::Boolean(true));
+        let mask = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Image", "ImageMask" => yes,
+                "Width" => 1, "Height" => 1, "BitsPerComponent" => 1,
+            },
+            vec![0],
+        ));
+        let sample = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Image", "ColorSpace" => "DeviceGray",
+                "Width" => 1, "Height" => 1, "BitsPerComponent" => 8,
+            },
+            vec![128],
+        ));
+        let calibrated_rgb = Object::Array(vec![
+            Object::Name(b"CalRGB".to_vec()),
+            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+        ]);
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! { "DefaultRGB" => calibrated_rgb.clone() },
+                    "XObject" => dictionary! { "Mask" => mask },
+                },
+            },
+            b"20 0 0 20 10 10 cm /Mask Do".to_vec(),
+        ));
+        let mut resources = page_resources(&doc, page).unwrap().unwrap().clone();
+        resources.set("XObject", dictionary! {
+            "Mask" => mask, "Sample" => sample, "Form" => form,
+        });
+        resources.set("ColorSpace", dictionary! {
+            "DefaultGray" => vec![
+                Object::Name(b"CalGray".to_vec()),
+                dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+            ],
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources.clone());
+        for (program, expected) in [
+            ("20 0 0 20 10 10 cm /Mask Do", "DefaultGray"),
+            ("/DeviceRGB cs 1 0 0 scn /Form Do", "DefaultRGB"),
+        ] {
+            let content = Content::decode_strict(program.as_bytes()).unwrap();
+            let error =
+                render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+                    .unwrap_err();
+            assert!(error.contains(expected), "{program}: {error}");
+        }
+        let content = Content::decode_strict(
+            b"/DeviceRGB cs 1 0 0 scn 20 0 0 20 10 10 cm /Mask Do",
+        )
+        .unwrap();
+        let image = render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(image.get_pixel(20, 80).0, [255, 0, 0]);
+
+        // Sampled images do not use the current fill. An unsupported RGB
+        // replacement is unused when this image supplies its own Gray space.
+        resources.set("ColorSpace", dictionary! { "DefaultRGB" => calibrated_rgb });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", resources);
+        let content = Content::decode_strict(
+            b"/DeviceRGB cs 1 0 0 scn 20 0 0 20 10 10 cm /Sample Do",
+        )
+        .unwrap();
+        let image = render_mtdt_vector_page(&doc, page, &content, [0., 0., 100., 100.])
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(image.get_pixel(20, 80).0, [128; 3]);
     }
 
     #[test]

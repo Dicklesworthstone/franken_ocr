@@ -24,6 +24,7 @@ pub(super) struct Expanded<'a> {
     pub operations: Option<Vec<Operation>>,
     pub fonts: BTreeMap<Vec<u8>, &'a Dictionary>,
     pub states: BTreeMap<Vec<u8>, &'a Dictionary>,
+    pub color_spaces: BTreeMap<Vec<u8>, super::DeviceColorSpace>,
     pub images: Vec<PaintImage<'a>>,
     // Boundaries are attached to expanded instruction offsets, never encoded
     // as synthetic PDF operators that an input stream could impersonate.
@@ -51,10 +52,29 @@ pub(super) fn expand<'a>(
         .transpose()
         .map_err(|error| format!("read page resources: {error}"))?;
     expander
-        .walk(page, resources)
+        .walk(page, resources, ColorState::default())
         .map_err(|error| format!("vector Form content: {error:#}"))?;
     expander.bindings.operations = Some(expander.ops);
     Ok(expander.bindings)
+}
+
+/// Track only the graphics parameters needed to validate colour conversion.
+/// A Form receives its caller's values by copy; its changes cannot escape.
+#[derive(Clone, Copy)]
+struct ColorState {
+    fill: super::DeviceColorSpace,
+    stroke: super::DeviceColorSpace,
+    text_paint: super::TextPaint,
+}
+
+impl Default for ColorState {
+    fn default() -> Self {
+        Self {
+            fill: super::DeviceColorSpace::Gray,
+            stroke: super::DeviceColorSpace::Gray,
+            text_paint: super::TextPaint::Fill,
+        }
+    }
 }
 
 struct Expander<'a> {
@@ -71,20 +91,63 @@ impl<'a> Expander<'a> {
         &mut self,
         instructions: &[Operation],
         resources: Option<&'a Dictionary>,
+        mut colors: ColorState,
     ) -> Result<()> {
-        let mut saves = 0usize;
+        let mut saves = Vec::new();
         let mut in_text = false;
         let mut in_path = false;
         for op in instructions {
+            super::check_paint_color_spaces(
+                self.doc,
+                resources,
+                op,
+                colors.fill,
+                colors.stroke,
+                colors.text_paint,
+            )
+            .map_err(anyhow::Error::msg)?;
             match op.operator.as_str() {
                 "Do" => {
                     ensure!(!in_text && !in_path, "Do inside a text or path object");
                     let [Object::Name(name)] = op.operands.as_slice() else {
                         anyhow::bail!("Do expects one XObject name");
                     };
-                    self.xobject(name, resources)
+                    self.xobject(name, resources, colors)
                         .with_context(|| format!("XObject /{}", String::from_utf8_lossy(name)))?;
                     continue;
+                }
+                "cs" | "CS" => {
+                    let [Object::Name(name)] = op.operands.as_slice() else {
+                        anyhow::bail!("{} expects one colour-space name", op.operator);
+                    };
+                    let space = super::resolve_device_color_space(self.doc, resources, name)
+                        .map_err(anyhow::Error::msg)?;
+                    if op.operator == "cs" {
+                        colors.fill = space;
+                    } else {
+                        colors.stroke = space;
+                    }
+                    // Only three device spaces can be bound, so this map is
+                    // constant-sized even if every Form uses different aliases.
+                    let name = space.name().to_vec();
+                    self.bindings.color_spaces.insert(name.clone(), space);
+                    let mut bound = op.clone();
+                    bound.operands[0] = Object::Name(name);
+                    self.ops.push(bound);
+                    continue;
+                }
+                "g" | "G" | "rg" | "RG" | "k" | "K" => {
+                    let space = super::DeviceColorSpace::from_operator(&op.operator)
+                        .context("invalid device colour operator")?;
+                    if matches!(op.operator.as_str(), "g" | "rg" | "k") {
+                        colors.fill = space;
+                    } else {
+                        colors.stroke = space;
+                    }
+                }
+                "Tr" => {
+                    colors.text_paint = super::TextPaint::from_operands(&op.operands)
+                        .map_err(anyhow::Error::msg)?;
                 }
                 "Tf" | "gs" => {
                     let Some(Object::Name(name)) = op.operands.first() else {
@@ -121,11 +184,12 @@ impl<'a> Expander<'a> {
                     self.ops.push(bound);
                     continue;
                 }
-                "q" => saves += 1,
+                "q" => {
+                    ensure!(saves.len() < 64, "graphics-state stack exceeds 64 entries");
+                    saves.push(colors);
+                }
                 "Q" => {
-                    saves = saves
-                        .checked_sub(1)
-                        .context("unmatched Q in content stream")?
+                    colors = saves.pop().context("unmatched Q in content stream")?;
                 }
                 "BT" => in_text = true,
                 "ET" => in_text = false,
@@ -137,7 +201,7 @@ impl<'a> Expander<'a> {
         }
         // A malformed child may not restore a caller's stack frame or leave
         // a path/text object for the caller to finish.
-        ensure!(saves == 0, "unbalanced graphics state in content stream");
+        ensure!(saves.is_empty(), "unbalanced graphics state in content stream");
         ensure!(!in_text, "unterminated text object in content stream");
         if !self.stack.is_empty() {
             ensure!(!in_path, "unterminated path in Form");
@@ -145,7 +209,12 @@ impl<'a> Expander<'a> {
         Ok(())
     }
 
-    fn xobject(&mut self, name: &[u8], resources: Option<&'a Dictionary>) -> Result<()> {
+    fn xobject(
+        &mut self,
+        name: &[u8],
+        resources: Option<&'a Dictionary>,
+        colors: ColorState,
+    ) -> Result<()> {
         let objects = resources
             .context("missing XObject resources")?
             .get_deref(b"XObject", self.doc)?
@@ -155,6 +224,17 @@ impl<'a> Expander<'a> {
         let stream = object.as_stream()?;
         let dict = &stream.dict;
         if dict.get_deref(b"Subtype", self.doc)?.as_name()? == b"Image" {
+            if dict
+                .get_deref(b"ImageMask", self.doc)
+                .and_then(Object::as_bool)
+                .ok()
+                == Some(true)
+            {
+                colors
+                    .fill
+                    .check_resource_default(self.doc, resources)
+                    .map_err(anyhow::Error::msg)?;
+            }
             let index = self.bindings.images.len();
             ensure!(
                 index < MAX_FORM_INVOCATIONS,
@@ -246,7 +326,7 @@ impl<'a> Expander<'a> {
                 .push((self.ops.len(), GroupBoundary::Begin));
         }
         self.stack.push(id);
-        self.walk(&content.operations, local)?;
+        self.walk(&content.operations, local, colors)?;
         self.stack.pop();
         if isolated {
             self.bindings
