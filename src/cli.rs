@@ -2424,6 +2424,16 @@ fn run_ocr_inner(
     } else {
         None
     };
+    // Hold the same writer lease as ocr-batch through final output and
+    // sidecar cleanup, not just while the engine reads or writes a window.
+    // A preflight checks the input without reserving an interrupted run.
+    let (run_files, _run_lock) = match run_files {
+        Some(files) if !args.check => {
+            let (files, lock) = open_document_resume(files)?;
+            (Some(files), Some(lock))
+        }
+        files => (files, None),
+    };
     // A document's pages, opened once here so a bad `--pages` spec or a
     // directory without page images fails before the model loads. Files a
     // directory leaves out are reported now, and again on `run_complete`,
@@ -2462,12 +2472,16 @@ fn run_ocr_inner(
         let checkpoint_temp = run_files
             .as_ref()
             .map(|files| native_engine::checkpoint::temp_sibling(&files.checkpoint));
+        let run_lock = run_files.as_ref().map(document_run_lock_path);
         if let Some(files) = &run_files {
             protected.extend([files.journal.as_path(), files.checkpoint.as_path()]);
         }
         // Checkpoint publication truncates this sibling, then renames it. A
         // live page-results writer there would otherwise corrupt the checkpoint.
         protected.extend(checkpoint_temp.as_deref());
+        // The persistent lock inode must not become a recovery stream, even
+        // during --check, which deliberately does not acquire the run lease.
+        protected.extend(run_lock.as_deref());
         Some(crate::page_results::PageResults::open(
             path,
             &args.request.image,
@@ -3725,13 +3739,35 @@ fn batch_run_files(
     )
 }
 
-/// Keep one writer for the journal through publication of the final output.
-/// The lock inode stays in the cache, so contenders always lock the same file.
-fn open_batch_resume(
+/// One persistent lock name for both document entry points. Keep the keyed
+/// run's existing name so a batch and an ordinary document cannot reserve the
+/// same journal through different lock files.
+fn document_run_lock_path(files: &native_engine::checkpoint::RunFiles) -> PathBuf {
+    use native_engine::checkpoint::{KEYED_CHECKPOINT, KEYED_JOURNAL};
+
+    if files.journal.file_name() == Some(KEYED_JOURNAL.as_ref())
+        && files.checkpoint.file_name() == Some(KEYED_CHECKPOINT.as_ref())
+    {
+        files.journal.with_file_name(".batch.lock")
+    } else {
+        let mut name = files.journal.as_os_str().to_owned();
+        name.push(".lock");
+        PathBuf::from(name)
+    }
+}
+
+/// Keep one writer for the journal through publication of the final output
+/// and removal of the finished run's sidecars. The lock inode is deliberately
+/// retained: unlinking it would let contenders lock a different inode while
+/// the current writer still holds the old one.
+fn open_document_resume(
     files: native_engine::checkpoint::RunFiles,
 ) -> FocrResult<(native_engine::checkpoint::RunFiles, std::fs::File)> {
-    let dir = files.journal.parent().expect("keyed directory");
-    let path = dir.join(".batch.lock");
+    let path = document_run_lock_path(&files);
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)
         .map_err(|e| FocrError::Other(anyhow::anyhow!("create {}: {e}", dir.display())))?;
     let lock = std::fs::OpenOptions::new()
@@ -3743,8 +3779,9 @@ fn open_batch_resume(
         .map_err(|e| FocrError::Other(anyhow::anyhow!("open {}: {e}", path.display())))?;
     crate::dist::try_lock_settled(&lock).map_err(|e| match e {
         std::fs::TryLockError::WouldBlock => FocrError::Usage(format!(
-            "another batch is using the checkpoint in {}",
-            dir.display()
+            "another document run is using checkpoint {} (lock {})",
+            files.checkpoint.display(),
+            path.display()
         )),
         std::fs::TryLockError::Error(e) => {
             FocrError::Other(anyhow::anyhow!("lock {}: {e}", path.display()))
@@ -4655,11 +4692,7 @@ fn prepare_batch_outputs(args: &OcrBatchArgs, images: &[PathBuf]) -> FocrResult<
             files.journal.clone(),
             files.checkpoint.clone(),
             native_engine::checkpoint::temp_sibling(&files.checkpoint),
-            files
-                .journal
-                .parent()
-                .expect("keyed directory")
-                .join(".batch.lock"),
+            document_run_lock_path(&files),
         ]);
         Some(files)
     } else {
@@ -4937,7 +4970,7 @@ fn run_batch_images(
             let files = resume_files.ok_or_else(|| {
                 FocrError::Usage("--resume has no planned document journal".into())
             })?;
-            let (files, lock) = open_batch_resume(files.clone())?;
+            let (files, lock) = open_document_resume(files.clone())?;
             options = options.run(files.clone()).resume(match mode {
                 ResumeMode::Matching => native_engine::ResumePolicy::IfMatching,
                 ResumeMode::Recompute => native_engine::ResumePolicy::Recompute,
@@ -6778,14 +6811,118 @@ mod tests {
         assert_ne!(selected, key(&list, Some("1,3")));
         let root = dir.join("runs");
         let files = batch_run_files(&root, &list, None).unwrap();
-        let (first, guard) = open_batch_resume(files.clone()).unwrap();
+        let (first, guard) = open_document_resume(files.clone()).unwrap();
         assert!(matches!(
-            open_batch_resume(files.clone()),
+            open_document_resume(files.clone()),
             Err(FocrError::Usage(_))
         ));
         drop(guard);
-        assert_eq!(first, open_batch_resume(files).unwrap().0);
+        assert_eq!(first, open_document_resume(files).unwrap().0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn document_resume_lock_preserves_state_through_output_and_cleanup() {
+        use native_engine::checkpoint::{ResumeKey, RunFiles};
+
+        let dir = batch_files_test_dir("document-resume-lock");
+        let output = dir.join("book.md");
+        // Reconstruct the paths as a second invocation does, rather than
+        // cloning an in-process guard or sharing an open descriptor.
+        let files_for_run = || RunFiles::beside(&output, ResumeKey::new());
+        let lock_path = document_run_lock_path(&files_for_run());
+        assert_eq!(lock_path, dir.join("book.md.partial.lock"));
+        let lock_bytes = b"the persistent lock inode is never truncated";
+        std::fs::write(&lock_path, lock_bytes).unwrap();
+        let (files, guard) = open_document_resume(files_for_run()).unwrap();
+        assert!(!files.journal.exists());
+        assert!(!files.checkpoint.exists());
+        assert_eq!(std::fs::read(&lock_path).unwrap(), lock_bytes);
+
+        let journal = b"completed page bodies must survive a contender";
+        let checkpoint = b"the retained window belongs to the same writer";
+        std::fs::write(&files.journal, journal).unwrap();
+        std::fs::write(&files.checkpoint, checkpoint).unwrap();
+        let error = open_document_resume(files_for_run()).unwrap_err();
+        assert!(matches!(error, FocrError::Usage(_)), "{error}");
+        assert!(error.to_string().contains("another document run"), "{error}");
+        assert_eq!(std::fs::read(&files.journal).unwrap(), journal);
+        assert_eq!(std::fs::read(&files.checkpoint).unwrap(), checkpoint);
+        assert_eq!(std::fs::read(&lock_path).unwrap(), lock_bytes);
+
+        // The lease outlives the engine: publishing output and removing its
+        // sidecars must not open a gap in which another run takes ownership.
+        std::fs::write(&output, b"complete document").unwrap();
+        files.remove(false).unwrap();
+        assert!(!files.journal.exists());
+        assert!(!files.checkpoint.exists());
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!(std::fs::read(&output).unwrap(), b"complete document");
+        drop(contender);
+        drop(guard);
+        let (next, _guard) = open_document_resume(files_for_run()).unwrap();
+        assert_eq!(next, files);
+        assert_eq!(std::fs::read(&lock_path).unwrap(), lock_bytes);
+    }
+
+    #[test]
+    fn keyed_document_resume_uses_the_existing_batch_lock() {
+        use native_engine::checkpoint::{ResumeKey, RunFiles};
+
+        let dir = batch_files_test_dir("shared-document-lock");
+        let key = ResumeKey::new().with("input_sha256", "same-input");
+        let files_for_run = || RunFiles::keyed(&dir, key.clone());
+        let files = files_for_run();
+        let path = files.journal.with_file_name(".batch.lock");
+        assert_eq!(document_run_lock_path(&files), path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Hold the lock exactly as an older batch caller does. The ordinary
+        // document path must refuse it before touching either state file.
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        guard.try_lock().unwrap();
+        assert!(matches!(
+            open_document_resume(files_for_run()),
+            Err(FocrError::Usage(_))
+        ));
+        assert!(!files.journal.exists());
+        assert!(!files.checkpoint.exists());
+        drop(guard);
+        let (_, _guard) = open_document_resume(files_for_run()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_resume_lock_follows_output_directory_aliases() {
+        use native_engine::checkpoint::{ResumeKey, RunFiles};
+        use std::os::unix::fs::symlink;
+
+        let dir = batch_files_test_dir("document-lock-alias");
+        let actual = dir.join("actual");
+        let alias = dir.join("alias");
+        std::fs::create_dir(&actual).unwrap();
+        symlink(&actual, &alias).unwrap();
+        let first = RunFiles::beside(&actual.join("book.md"), ResumeKey::new());
+        let second = RunFiles::beside(&alias.join("book.md"), ResumeKey::new());
+        let (_, _guard) = open_document_resume(first).unwrap();
+        assert!(matches!(
+            open_document_resume(second),
+            Err(FocrError::Usage(_))
+        ));
     }
 
     fn batch_files_test_dir(label: &str) -> PathBuf {
