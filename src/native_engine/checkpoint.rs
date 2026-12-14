@@ -88,6 +88,69 @@ impl ResumeKey {
         fields.sort();
         fields
     }
+
+    /// Bind both window checkpoints and independent-page replay to the same
+    /// executable and native execution settings. Caller fields cannot replace
+    /// this identity. Only digests of executable bytes and environment values
+    /// are persisted, never their paths or contents.
+    pub(crate) fn with_execution_identity(mut self) -> FocrResult<Self> {
+        let executable = std::env::current_exe().map_err(|error| {
+            FocrError::Other(anyhow::anyhow!(
+                "identifying executable for resume: {error}"
+            ))
+        })?;
+        self.0
+            .extend(execution_identity(&executable, std::env::vars_os())?.0);
+        Ok(self)
+    }
+}
+
+/// Hash runtime levers conservatively: new knobs under these prefixes cannot
+/// silently escape the resume identity. Sorting and length framing preserve
+/// unset versus empty values, non-UTF-8 bytes and field boundaries.
+fn execution_environment_sha256(
+    environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> String {
+    let environment: BTreeMap<_, _> = environment
+        .into_iter()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            ["FOCR_", "FT_", "RAYON_", "MATRIXMULTIPLY_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .collect();
+    let mut hash = Sha256::new();
+    for (name, value) in environment {
+        for field in [name.as_encoded_bytes(), value.as_encoded_bytes()] {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field);
+        }
+    }
+    hex(&hash.finalize())
+}
+
+fn execution_identity(
+    executable: &Path,
+    environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> FocrResult<ResumeKey> {
+    Ok(ResumeKey::new()
+        .with("execution_identity_version", 1)
+        .with(
+            "executable_sha256",
+            crate::page_source::input_sha256(executable)?,
+        )
+        .with("binary_version", env!("CARGO_PKG_VERSION"))
+        .with("target_arch", std::env::consts::ARCH)
+        .with("target_os", std::env::consts::OS)
+        .with("simd_tier", crate::simd::tier_string())
+        .with("dense_i8_route", crate::simd::effective_dense_route().tag())
+        .with("thread_budget", crate::thread_budget())
+        .with("kernel_pool_width", crate::kernel_pool_width())
+        .with(
+            "runtime_environment_sha256",
+            execution_environment_sha256(environment),
+        ))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -163,8 +226,7 @@ impl Checkpoint {
         let prefix = Self::prefix(&self.key, &self.state, self.blobs.len());
         let size = prefix.len() + DIGEST + self.blobs.iter().map(|b| 8 + b.len()).sum::<usize>();
         let mut bytes = Vec::with_capacity(size);
-        Self::write_framed(&prefix, &self.blobs, &mut bytes)
-            .expect("writing to a Vec");
+        Self::write_framed(&prefix, &self.blobs, &mut bytes).expect("writing to a Vec");
         bytes
     }
 
@@ -797,7 +859,8 @@ fn replay(lines: &[serde_json::Value]) -> FocrResult<Replay> {
                     })
                 {
                     return Err(FocrError::Other(anyhow::anyhow!(
-                        "document journal: misplaced or unrelated key on line {}", n + 1
+                        "document journal: misplaced or unrelated key on line {}",
+                        n + 1
                     )));
                 }
                 replay.key = Some(key);
@@ -813,9 +876,10 @@ fn replay(lines: &[serde_json::Value]) -> FocrResult<Replay> {
                     || open.is_empty()
                     || record.stats.index != index
                     || record.stats.pages != (lo..lo + open.len())
-                    || open.iter().enumerate().any(|(i, p)| {
-                        p.window != index || p.run_index != lo + i + 1
-                    })
+                    || open
+                        .iter()
+                        .enumerate()
+                        .any(|(i, p)| p.window != index || p.run_index != lo + i + 1)
                 {
                     return Err(FocrError::Other(anyhow::anyhow!(
                         "document journal: window {index} has inconsistent page records on line {}",
@@ -964,10 +1028,8 @@ impl<'model> DocumentRun<'model> {
         }
         let state: RunState = serde::Deserialize::deserialize(&saved.state)
             .map_err(|e| self.refusal(&format!("document checkpoint: {e}")))?;
-        let (journal, (pages, from)) = Journal::reopen_validated(
-            &self.journal_path,
-            state.journal_lines,
-            |lines, digest| {
+        let (journal, (pages, from)) =
+            Journal::reopen_validated(&self.journal_path, state.journal_lines, |lines, digest| {
                 if let Some(want) = &state.journal_sha256
                     && *want != hex(&digest.clone().finalize())
                 {
@@ -994,9 +1056,8 @@ impl<'model> DocumentRun<'model> {
                 }
                 let from = WindowResume::restore(&state.boundary, saved.blobs, doc)?;
                 Ok((pages, from))
-            },
-        )
-        .map_err(|e| self.refusal(&e.to_string()))?;
+            })
+            .map_err(|e| self.refusal(&e.to_string()))?;
         self.journal = Some(journal);
         Ok(Some(Resumed {
             pages,
@@ -1185,6 +1246,83 @@ mod tests {
             .with("artifact_sha256", "54b8a1ec");
         assert_eq!(base.digest(), reordered.digest());
         assert_eq!(base.digest().len(), 64);
+    }
+
+    fn environment(values: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        values
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect()
+    }
+
+    #[test]
+    fn execution_identity_binds_executable_bytes_not_its_location_or_package_version() {
+        let dir = scratch("execution-identity");
+        let first = dir.join("focr");
+        let moved = dir.join("renamed-focr");
+        std::fs::write(&first, b"compiled executable A").unwrap();
+        std::fs::write(&moved, b"compiled executable A").unwrap();
+        let key = execution_identity(&first, environment(&[])).unwrap();
+        assert_eq!(key, execution_identity(&moved, environment(&[])).unwrap());
+
+        std::fs::write(&moved, b"compiled executable B").unwrap();
+        let rebuilt = execution_identity(&moved, environment(&[])).unwrap();
+        assert_eq!(key.get("binary_version"), rebuilt.get("binary_version"));
+        assert_eq!(key.differences(&rebuilt), ["executable_sha256"]);
+        assert_eq!(key.get("simd_tier"), Some(crate::simd::tier_string()));
+        assert_eq!(
+            key.get("dense_i8_route"),
+            Some(crate::simd::effective_dense_route().tag())
+        );
+        assert!(execution_identity(&dir.join("missing"), environment(&[])).is_err());
+    }
+
+    #[test]
+    fn execution_environment_covers_kernel_levers_without_exposing_values() {
+        let base = environment(&[
+            ("FOCR_INT8_DECODE", "0"),
+            ("FT_PAR_MIN_FLOPS", "1000"),
+            ("RAYON_NUM_THREADS", "2"),
+            ("MATRIXMULTIPLY_NUM_THREADS", "2"),
+        ]);
+        let digest = execution_environment_sha256(base.clone());
+        let mut reversed = base.clone();
+        reversed.reverse();
+        assert_eq!(digest, execution_environment_sha256(reversed));
+        for index in 0..base.len() {
+            let mut changed = base.clone();
+            changed[index].1 = "sensitive changed value".into();
+            let changed = execution_environment_sha256(changed);
+            assert_ne!(digest, changed, "{}", base[index].0.to_string_lossy());
+            assert!(!changed.contains("sensitive changed value"));
+        }
+        let mut unrelated = base;
+        unrelated.push(("PWD".into(), "/another/directory".into()));
+        assert_eq!(digest, execution_environment_sha256(unrelated));
+        assert_ne!(
+            execution_environment_sha256(environment(&[])),
+            execution_environment_sha256(environment(&[("FOCR_INT8_DECODE", "")]))
+        );
+        // The byte concatenation alone would be identical without framing.
+        assert_ne!(
+            execution_environment_sha256(environment(&[("FOCR_AB", "C")])),
+            execution_environment_sha256(environment(&[("FOCR_A", "BC")]))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execution_environment_preserves_non_utf8_name_and_value_bytes() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let digest = |name: &[u8], value: &[u8]| {
+            execution_environment_sha256([(
+                OsString::from_vec(name.to_vec()),
+                OsString::from_vec(value.to_vec()),
+            )])
+        };
+        assert_ne!(digest(b"FOCR_\xff", b"x"), digest(b"FOCR_\xfe", b"x"));
+        assert_ne!(digest(b"FOCR_X", b"\xff"), digest(b"FOCR_X", b"\xfe"));
     }
 
     #[test]
@@ -1401,9 +1539,12 @@ mod tests {
 
         /// A run that finished `windows` one-page windows, then stopped.
         fn interrupted(dir: &Path, windows: usize) -> RunFiles {
+            interrupted_with_key(dir, windows, key(1))
+        }
+
+        fn interrupted_with_key(dir: &Path, windows: usize, key: ResumeKey) -> RunFiles {
             let files = files(dir);
-            let (mut run, resumed) =
-                DocumentRun::open(&files, key(1), ResumePolicy::Never).unwrap();
+            let (mut run, resumed) = DocumentRun::open(&files, key, ResumePolicy::Never).unwrap();
             assert!(resumed.is_none());
             for lo in 0..windows {
                 let carried = Mat::from_vec(2, 2, vec![0.5, -0.0, f32::MIN_POSITIVE, 3.0]);
@@ -1423,6 +1564,91 @@ mod tests {
             match result {
                 Err(FocrError::Usage(why)) => why,
                 other => panic!("not refused: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn legacy_execution_identity_is_refused_without_modifying_recovery_files() {
+            let dir = scratch("legacy-execution");
+            let files = interrupted(&dir, 2);
+            let executable = dir.join("focr");
+            std::fs::write(&executable, b"compiled executable").unwrap();
+            let mut current = key(1);
+            current
+                .0
+                .extend(execution_identity(&executable, environment(&[])).unwrap().0);
+            let journal = std::fs::read(&files.journal).unwrap();
+            let checkpoint = std::fs::read(&files.checkpoint).unwrap();
+
+            let why = refusal(DocumentRun::open(
+                &files,
+                current.clone(),
+                ResumePolicy::IfMatching,
+            ));
+            assert!(why.contains("executable_sha256"), "{why}");
+            assert!(why.contains("runtime_environment_sha256"), "{why}");
+            assert!(why.contains("--resume=recompute"), "{why}");
+            assert_eq!(std::fs::read(&files.journal).unwrap(), journal);
+            assert_eq!(std::fs::read(&files.checkpoint).unwrap(), checkpoint);
+
+            let (_, resumed) =
+                DocumentRun::open(&files, current.clone(), ResumePolicy::Recompute).unwrap();
+            let resumed = resumed.expect("completed pages are still recoverable");
+            assert!(resumed.recomputed);
+            assert_eq!(resumed.pages, [page(0, 0), page(1, 1)]);
+            assert_eq!(resumed.carried, None);
+            assert_eq!(
+                replay(&whole_lines(&files.journal).unwrap()).unwrap().key,
+                Some(current)
+            );
+        }
+
+        #[test]
+        fn changed_execution_refuses_before_truncating_the_uncommitted_journal_suffix() {
+            let dir = scratch("changed-execution");
+            let executable = dir.join("focr");
+            std::fs::write(&executable, b"compiled executable A").unwrap();
+            let with_execution = |env| {
+                let mut key = key(1);
+                key.0
+                    .extend(execution_identity(&executable, env).unwrap().0);
+                key
+            };
+            let base_env = environment(&[("FOCR_INT8_DECODE", "0")]);
+            let original = with_execution(base_env.clone());
+            let files = interrupted_with_key(&dir, 2, original.clone());
+            let (mut journal, _) = Journal::reopen(&files.journal, 5).unwrap();
+            journal
+                .append(&[JournalLine::Page(Box::new(page(2, 2))).to_value()])
+                .unwrap();
+            drop(journal);
+            let journal = std::fs::read(&files.journal).unwrap();
+            let checkpoint = std::fs::read(&files.checkpoint).unwrap();
+
+            let mut variants = vec![(
+                "runtime_environment_sha256",
+                with_execution(environment(&[("FOCR_INT8_DECODE", "1")])),
+            )];
+            std::fs::write(&executable, b"compiled executable B").unwrap();
+            variants.push(("executable_sha256", with_execution(base_env)));
+            for field in [
+                "simd_tier",
+                "dense_i8_route",
+                "thread_budget",
+                "kernel_pool_width",
+            ] {
+                variants.push((field, original.clone().with(field, "changed")));
+            }
+            for (field, current) in variants {
+                assert_eq!(original.differences(&current), [field]);
+                let why = refusal(DocumentRun::open(&files, current, ResumePolicy::IfMatching));
+                assert!(why.contains(field), "{why}");
+                assert_eq!(std::fs::read(&files.journal).unwrap(), journal, "{field}");
+                assert_eq!(
+                    std::fs::read(&files.checkpoint).unwrap(),
+                    checkpoint,
+                    "{field}"
+                );
             }
         }
 

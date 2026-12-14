@@ -6097,11 +6097,11 @@ impl OcrModel {
 
     /// The resume key of a document in windows of `window` own pages on this
     /// model (U2-D4, plan D14): the caller's fields, then everything that
-    /// shapes the decode. Thread width is no part of it: the decode does not
-    /// depend on it.
+    /// shapes the decode, including the executable and native execution
+    /// identity shared with independent-page replay.
     ///
     /// # Errors
-    /// An invalid decoder-precision setting.
+    /// An invalid decoder-precision setting or an unreadable executable.
     fn resume_key<'model>(
         &'model self,
         window: usize,
@@ -6110,8 +6110,7 @@ impl OcrModel {
         let params = self.document_params(window + 1);
         let settings = caller
             .clone()
-            .with("binary_version", env!("CARGO_PKG_VERSION"))
-            .with("target_arch", std::env::consts::ARCH)
+            .with_execution_identity()?
             .with("model_id", self.arch().id())
             .with(
                 "quant_recipe",
@@ -10622,9 +10621,24 @@ mod tests {
                 Weights::from_bytes(bytes).unwrap(),
                 None,
             );
-            let make_key = model.resume_key(10, &checkpoint::ResumeKey::new()).unwrap();
+            let caller = checkpoint::ResumeKey::new()
+                .with("executable_sha256", "caller cannot override the executable")
+                .with(
+                    "runtime_environment_sha256",
+                    "caller cannot override the environment",
+                );
+            let make_key = model.resume_key(10, &caller).unwrap();
             let key = make_key();
             assert_eq!(key.get("artifact_sha256"), Some(expected.as_str()));
+            assert_eq!(key.get("executable_sha256").map(str::len), Some(64));
+            assert_eq!(
+                key.get("runtime_environment_sha256").map(str::len),
+                Some(64)
+            );
+            assert_eq!(
+                key.get("dense_i8_route"),
+                Some(crate::simd::effective_dense_route().tag())
+            );
             key
         };
         let first = key_for(1);

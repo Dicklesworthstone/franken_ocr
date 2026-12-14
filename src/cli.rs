@@ -4118,35 +4118,20 @@ fn independent_resume_key(
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    field(b"focr-independent-pages-v1");
+    field(b"focr-independent-pages-v2");
     field(crate::page_source::input_sha256(&request.image)?.as_bytes());
-    let binary = std::env::current_exe().map_err(|e| {
-        FocrError::Other(anyhow::anyhow!(
-            "identifying executable for page resume: {e}"
-        ))
-    })?;
-    field(crate::page_source::input_sha256(&binary)?.as_bytes());
+    field(
+        native_engine::checkpoint::ResumeKey::new()
+            .with_execution_identity()?
+            .digest()
+            .as_bytes(),
+    );
     field(model.arch().id().as_bytes());
     field(model.artifact_sha256().as_bytes());
-    field(simd::tier_string().as_bytes());
-    field(&crate::thread_budget().to_le_bytes());
     let mut settings = request.clone();
     settings.image.clear();
     settings.model = None;
     field(format!("{settings:?}").as_bytes());
-    let env: std::collections::BTreeMap<_, _> = std::env::vars_os()
-        .filter(|(k, _)| {
-            let key = k.to_string_lossy();
-            key.starts_with("FOCR_")
-                || key.starts_with("RAYON_")
-                || key.starts_with("FT_")
-                || key.starts_with("MATRIXMULTIPLY_")
-        })
-        .collect();
-    for (name, value) in env {
-        field(name.as_encoded_bytes());
-        field(value.as_encoded_bytes());
-    }
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -6845,7 +6830,10 @@ mod tests {
         std::fs::write(&files.checkpoint, checkpoint).unwrap();
         let error = open_document_resume(files_for_run()).unwrap_err();
         assert!(matches!(error, FocrError::Usage(_)), "{error}");
-        assert!(error.to_string().contains("another document run"), "{error}");
+        assert!(
+            error.to_string().contains("another document run"),
+            "{error}"
+        );
         assert_eq!(std::fs::read(&files.journal).unwrap(), journal);
         assert_eq!(std::fs::read(&files.checkpoint).unwrap(), checkpoint);
         assert_eq!(std::fs::read(&lock_path).unwrap(), lock_bytes);
