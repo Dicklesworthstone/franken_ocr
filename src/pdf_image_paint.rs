@@ -4,7 +4,7 @@
 use image::RgbaImage;
 use lopdf::Document;
 
-use super::super::scan::PaintImage;
+use super::super::scan::{DecodedImage, PaintImage};
 use super::{GraphicsState, Point, SupersampledRaster};
 
 pub(super) struct ImageBudget {
@@ -93,7 +93,7 @@ impl ImageBudget {
                 if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
                     continue;
                 }
-                let (image, interpolate) = match decoded {
+                let image = match decoded {
                     Some(ref image) => image,
                     None => decoded.insert(
                         source
@@ -101,8 +101,9 @@ impl ImageBudget {
                             .map_err(|e| format!("image XObject: {e:#}"))?,
                     ),
                 };
+                let pixel = sample_source(image, u, 1.0 - v);
                 if !raster.blended.is_empty() {
-                    let [r, g, b, a] = sample_precise(image, u, 1.0 - v, *interpolate);
+                    let [r, g, b, a] = pixel;
                     // Keep interpolated premultiplied color and alpha at the
                     // same precision. Rounding them separately to bytes can
                     // create a nonzero color with zero alpha at faint edges.
@@ -119,7 +120,7 @@ impl ImageBudget {
                     );
                     continue;
                 }
-                let [r, g, b, a] = sample(image, u, 1.0 - v, *interpolate);
+                let [r, g, b, a] = pixel.map(|component| component.round() as u32);
                 let start = index * raster.channels;
                 for (dst, src) in raster.ink[start..start + raster.channels]
                     .iter_mut()
@@ -145,8 +146,20 @@ impl ImageBudget {
     }
 }
 
+fn sample_source(image: &DecodedImage, u: f64, v: f64) -> [f64; 4] {
+    let pixel = sample_precise(&image.pixels, u, v, image.interpolate);
+    match &image.mask {
+        Some(mask) => {
+            let coverage = mask.sample(u, v) / 255.0;
+            pixel.map(|value| value * coverage)
+        }
+        None => pixel,
+    }
+}
+
 // Interpolate the color times opacity to avoid bleeding the invisible colors
 // of neighboring transparent pixels into the paint.
+#[cfg(test)]
 fn sample(image: &RgbaImage, u: f64, v: f64, interpolate: bool) -> [u32; 4] {
     sample_precise(image, u, v, interpolate).map(|component| component.round() as u32)
 }

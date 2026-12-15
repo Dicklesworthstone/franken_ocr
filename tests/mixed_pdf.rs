@@ -979,6 +979,16 @@ mod image_masks {
             .dict
     }
 
+    fn stencil(doc: &mut Document, size: (i64, i64), samples: &[u8]) -> ObjectId {
+        doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "ImageMask" => true,
+                "Width" => size.0, "Height" => size.1, "BitsPerComponent" => 1,
+            },
+            samples.to_vec(),
+        ))
+    }
+
     fn resources(image: ObjectId) -> Dictionary {
         dictionary! { "XObject" => dictionary! { "Im" => image } }
     }
@@ -999,14 +1009,29 @@ mod image_masks {
     }
 
     fn assert_same_page(actual: &PdfPages, expected: &PdfPages) {
-        assert_eq!(
-            actual.render(0).unwrap().into_rgb8(),
-            expected.render(0).unwrap().into_rgb8(),
-        );
-        assert_eq!(
-            actual.render_for_ocr(0).unwrap().into_rgb8(),
-            expected.render_for_ocr(0).unwrap().into_rgb8(),
-        );
+        for (name, actual, expected) in [
+            (
+                "preview",
+                actual.render(0).unwrap(),
+                expected.render(0).unwrap(),
+            ),
+            (
+                "OCR",
+                actual.render_for_ocr(0).unwrap(),
+                expected.render_for_ocr(0).unwrap(),
+            ),
+        ] {
+            let (actual, expected) = (actual.into_rgb8(), expected.into_rgb8());
+            assert_eq!(actual.dimensions(), expected.dimensions(), "{name}");
+            let difference = actual
+                .enumerate_pixels()
+                .zip(expected.pixels())
+                .find(|((_, _, a), b)| a != b);
+            assert!(
+                difference.is_none(),
+                "{name}: first differing pixel {difference:?}"
+            );
+        }
     }
 
     #[test]
@@ -1370,5 +1395,341 @@ mod image_masks {
         let actual = pdf(doc, page, resources(im), b"100 0 0 100 0 0 cm /Im Do");
         let error = actual.render_scan(0).unwrap_err().to_string();
         assert!(error.contains("pixel limit"), "{error}");
+    }
+
+    #[test]
+    fn explicit_masks_keep_fine_detail_over_a_one_pixel_base_image() {
+        for background in ["", "0 0 1 rg 0 0 100 100 re f"] {
+            let (mut doc, page) = document();
+            let im = image(&mut doc, "DeviceRGB".into(), (1, 1), 8, &[255, 0, 0]);
+            let mask = stencil(&mut doc, (6, 2), &[0b0101_0111, 0b1010_1011]);
+            image_dict(&mut doc, im).set("Mask", mask);
+            image_dict(&mut doc, im).set("SMask", Object::Null);
+            let actual = pdf(
+                doc,
+                page,
+                resources(im),
+                format!("{background} q 60 0 0 40 20 30 cm /Im Do Q").as_bytes(),
+            );
+            let expected = flattened(
+                format!(
+                    "{background} 1 0 0 rg
+                 20 50 10 20 re 40 50 10 20 re 60 50 10 20 re
+                 30 30 10 20 re 50 30 10 20 re 70 30 10 20 re f"
+                )
+                .as_bytes(),
+            );
+            assert_same_page(&actual, &expected);
+            // A standalone masked image still needs page painting: its sole
+            // native colour pixel cannot represent the detailed stencil.
+            let mut recognized = false;
+            assert_eq!(
+                actual
+                    .extract_text_or_ocr(0, |raster| {
+                        recognized = true;
+                        assert_eq!(
+                            raster.into_rgb8(),
+                            expected.render_for_ocr(0).unwrap().into_rgb8()
+                        );
+                        Ok("mask detail".to_owned())
+                    })
+                    .unwrap(),
+                "mask detail"
+            );
+            assert!(recognized);
+            let scan = actual.render_scan(0).unwrap().unwrap().into_rgb8();
+            assert_eq!(scan.dimensions(), (1, 1));
+            assert_eq!(scan[(0, 0)].0, [255, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn explicit_mask_polarity_and_absent_bit_depth_preserve_native_scan_pixels() {
+        for reverse in [false, true] {
+            let (mut doc, page) = document();
+            let im = image(
+                &mut doc,
+                "DeviceRGB".into(),
+                (2, 1),
+                8,
+                &[255, 0, 0, 0, 255, 0],
+            );
+            let mask = stencil(&mut doc, (4, 1), &[0b0101_1111]);
+            let dict = image_dict(&mut doc, mask);
+            dict.remove(b"BitsPerComponent");
+            if reverse {
+                dict.set("Decode", vec![1.into(), 0.into()]);
+            }
+            image_dict(&mut doc, im).set("Mask", mask);
+            let actual = pdf(
+                doc,
+                page,
+                resources(im),
+                b"0 0 1 rg 0 0 100 100 re f q 60 0 0 20 20 40 cm /Im Do Q",
+            );
+            let expected = flattened(if reverse {
+                b"0 0 1 rg 0 0 100 100 re f 1 0 0 rg 35 40 15 20 re f
+                  0 1 0 rg 65 40 15 20 re f"
+            } else {
+                b"0 0 1 rg 0 0 100 100 re f 1 0 0 rg 20 40 15 20 re f
+                  0 1 0 rg 50 40 15 20 re f"
+            });
+            assert_same_page(&actual, &expected);
+            let scan = actual.render_scan(0).unwrap().unwrap().into_rgb8();
+            assert_eq!(scan.dimensions(), (2, 1));
+            let pixels = scan.pixels().map(|p| p.0).collect::<Vec<_>>();
+            assert_eq!(
+                pixels,
+                if reverse {
+                    [[255, 0, 0], [0, 255, 0]]
+                } else {
+                    [[255; 3]; 2]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_mask_interpolation_matches_a_stencil_through_alpha_and_blend_modes() {
+        for blend in ["Normal", "Multiply", "Screen"] {
+            let make = |explicit: bool| {
+                let (mut doc, page) = document();
+                let mask = stencil(&mut doc, (2, 1), &[0b0100_0000]);
+                image_dict(&mut doc, mask).set("Interpolate", true);
+                let im = if explicit {
+                    let im = image(&mut doc, "DeviceRGB".into(), (1, 1), 8, &[255, 0, 0]);
+                    image_dict(&mut doc, im).set("Mask", mask);
+                    image_dict(&mut doc, im).set("Interpolate", false);
+                    im
+                } else {
+                    mask
+                };
+                let mut res = resources(im);
+                res.set(
+                    "ExtGState",
+                    dictionary! {
+                        "Half" => dictionary! { "ca" => 0.5, "BM" => blend },
+                    },
+                );
+                pdf(
+                    doc,
+                    page,
+                    res,
+                    b"0 0 1 rg 0 0 100 100 re f q /Half gs 1 0 0 rg
+                      60 0 0 20 20 40 cm /Im Do Q",
+                )
+            };
+            let actual = make(true);
+            assert_same_page(&actual, &make(false));
+            if blend == "Normal" {
+                let raster = actual.render(0).unwrap().into_rgb8();
+                assert_eq!(raster[(25, 50)].0, [128, 0, 128]);
+                assert_eq!(raster[(75, 50)].0, [0, 0, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_masks_follow_form_scope_crop_reflection_rotation_and_shear() {
+        for placement in [
+            "60 0 0 40 20 30",
+            "-60 0 0 40 80 30",
+            "0 60 -40 0 70 20",
+            "60 10 10 40 15 20",
+        ] {
+            let make = |masked: bool| {
+                let (mut doc, page) = document();
+                let (res, content) = if masked {
+                    let mask = stencil(&mut doc, (4, 1), &[0b0101_0000]);
+                    let im = image(&mut doc, "SourceColor".into(), (1, 1), 8, &[255, 0, 0]);
+                    image_dict(&mut doc, im).set("Mask", mask);
+                    let mut res = resources(im);
+                    res.set("ColorSpace", dictionary! { "SourceColor" => "DeviceRGB" });
+                    (res, b"/Im Do".to_vec())
+                } else {
+                    (
+                        dictionary! {},
+                        b"1 0 0 rg 0 0 0.25 1 re 0.5 0 0.25 1 re f".to_vec(),
+                    )
+                };
+                let form = doc.add_object(Stream::new(dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form",
+                    "BBox" => vec![Object::Real(0.125), 0.into(), Object::Real(0.875), 1.into()],
+                    "Resources" => res,
+                }, content));
+                let page_dict = doc.get_dictionary_mut(page).unwrap();
+                page_dict.set("CropBox", vec![10.into(), 10.into(), 90.into(), 90.into()]);
+                page_dict.set("Rotate", 90);
+                pdf(
+                    doc,
+                    page,
+                    dictionary! { "XObject" => dictionary! { "Fm" => form } },
+                    format!("0 0 1 rg 0 0 100 100 re f q {placement} cm /Fm Do Q").as_bytes(),
+                )
+            };
+            assert_same_page(&make(true), &make(false));
+        }
+    }
+
+    #[test]
+    fn explicit_masks_reuse_lossless_and_ccitt_stencil_codecs_on_jpeg_images() {
+        use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+
+        let rgb = RgbImage::from_pixel(1, 1, Rgb([240, 30, 20]));
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 100)
+            .encode_image(&rgb)
+            .unwrap();
+        let masks = Document::load_mem(include_bytes!("fixtures/image_stencils.pdf")).unwrap();
+        for id in [(6, 0), (7, 0), (14, 0), (15, 0)] {
+            let make = |masked: bool| {
+                let (mut doc, page) = document();
+                let im = image(&mut doc, "DeviceRGB".into(), (1, 1), 8, &jpeg);
+                image_dict(&mut doc, im).set("Filter", "DCTDecode");
+                let res = resources(im);
+                let content = if masked {
+                    let mask = doc.add_object(masks.get_object(id).unwrap().clone());
+                    image_dict(&mut doc, im).set("Mask", mask);
+                    b"0 0 1 rg 0 0 100 100 re f q 60 0 0 40 20 30 cm /Im Do Q".as_slice()
+                } else {
+                    // An ordinary JPEG painted through equivalent path clips.
+                    if id == (7, 0) {
+                        b"0 0 1 rg 0 0 100 100 re f q
+                          40 50 20 20 re 20 30 20 20 re 60 30 20 20 re W n
+                          60 0 0 40 20 30 cm /Im Do Q"
+                            .as_slice()
+                    } else {
+                        b"0 0 1 rg 0 0 100 100 re f q
+                          20 50 20 20 re 60 50 20 20 re 40 30 20 20 re W n
+                          60 0 0 40 20 30 cm /Im Do Q"
+                            .as_slice()
+                    }
+                };
+                pdf(doc, page, res, content)
+            };
+            assert_same_page(&make(true), &make(false));
+        }
+    }
+
+    #[test]
+    fn soft_masks_override_invalid_explicit_streams_without_decoding_them() {
+        let (mut doc, page) = document();
+        let im = image(
+            &mut doc,
+            "DeviceRGB".into(),
+            (2, 1),
+            8,
+            &[255, 0, 0, 255, 0, 0],
+        );
+        let soft = image(&mut doc, "DeviceGray".into(), (2, 1), 8, &[0, 255]);
+        let invalid = stencil(&mut doc, (i64::MAX, i64::MAX), &[]);
+        image_dict(&mut doc, invalid).set("Mask", invalid);
+        image_dict(&mut doc, im).set("Mask", invalid);
+        image_dict(&mut doc, im).set("SMask", soft);
+        let actual = pdf(
+            doc,
+            page,
+            resources(im),
+            b"0 0 1 rg 0 0 100 100 re f q 40 0 0 20 30 40 cm /Im Do Q",
+        );
+        assert_same_page(
+            &actual,
+            &flattened(b"0 0 1 rg 0 0 100 100 re f 1 0 0 rg 50 40 20 20 re f"),
+        );
+        let scan = actual.render_scan(0).unwrap().unwrap().into_rgb8();
+        assert_eq!(
+            scan.pixels().map(|p| p.0).collect::<Vec<_>>(),
+            [[255; 3], [255, 0, 0]]
+        );
+    }
+
+    #[test]
+    fn malformed_recursive_and_oversized_explicit_masks_refuse_before_rendering() {
+        for fault in [
+            "flag",
+            "kind",
+            "color",
+            "bits",
+            "decode",
+            "mask",
+            "soft",
+            "embedded",
+            "matte",
+            "optional",
+            "alternate",
+            "opi",
+            "interpolate",
+            "empty",
+            "budget",
+            "truncated",
+            "missing",
+            "base_stencil",
+        ] {
+            let (mut doc, page) = document();
+            let im = image(&mut doc, "DeviceRGB".into(), (1, 1), 8, &[255, 0, 0]);
+            let mask = stencil(&mut doc, (3, 1), &[0]);
+            let dict = image_dict(&mut doc, mask);
+            match fault {
+                "flag" => dict.set("ImageMask", false),
+                "kind" => dict.set("Subtype", "Form"),
+                "color" => dict.set("ColorSpace", "DeviceGray"),
+                "bits" => dict.set("BitsPerComponent", 8),
+                "decode" => dict.set("Decode", vec![0.into(), 2.into()]),
+                "mask" => dict.set("Mask", mask),
+                "soft" => dict.set("SMask", mask),
+                "embedded" => dict.set("SMaskInData", 0),
+                "matte" => dict.set("Matte", vec![0.into()]),
+                "optional" => dict.set("OC", dictionary! {}),
+                "alternate" => dict.set("Alternates", Vec::<Object>::new()),
+                "opi" => dict.set("OPI", dictionary! {}),
+                "interpolate" => dict.set("Interpolate", "true"),
+                "empty" => dict.set("Width", 0),
+                "budget" => dict.set("Width", 1 << 26),
+                "truncated" => dict.set("Width", 9),
+                "missing" | "base_stencil" => {}
+                _ => unreachable!(),
+            }
+            let target = if fault == "missing" {
+                doc.new_object_id()
+            } else {
+                mask
+            };
+            image_dict(&mut doc, im).set("Mask", target);
+            if fault == "base_stencil" {
+                image_dict(&mut doc, im).set("ImageMask", true);
+            }
+            let actual = pdf(doc, page, resources(im), b"100 0 0 100 0 0 cm /Im Do");
+            assert!(
+                matches!(actual.render(0), Err(FocrError::InputDecode(_))),
+                "{fault}"
+            );
+            assert!(
+                matches!(actual.render_scan(0), Err(FocrError::InputDecode(_))),
+                "{fault}"
+            );
+        }
+        for null_soft_mask in [false, true] {
+            let (mut doc, page) = document();
+            let im = image(&mut doc, "DeviceRGB".into(), (1, 1), 8, &[]);
+            let mask = stencil(&mut doc, (1, 1), &[0]);
+            let dict = image_dict(&mut doc, im);
+            dict.set("Mask", mask);
+            dict.set("Filter", "JPXDecode");
+            if null_soft_mask {
+                dict.set("SMask", Object::Null);
+            }
+            let actual = pdf(doc, page, resources(im), b"100 0 0 100 0 0 cm /Im Do");
+            for error in [
+                actual.render(0).unwrap_err(),
+                actual.render_scan(0).unwrap_err(),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("explicit JPX image masking is unsupported"),
+                    "{error}"
+                );
+            }
+        }
     }
 }

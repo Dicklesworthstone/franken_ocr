@@ -148,13 +148,32 @@ pub(super) struct PaintImage<'a> {
     pub resources: Option<&'a Dictionary>,
 }
 
+/// Keep an explicit mask on its own grid: PDF permits a detailed mask on a
+/// much coarser colour image, with both covering the same transformed square.
+pub(super) struct DecodedImage {
+    pub pixels: image::RgbaImage,
+    pub interpolate: bool,
+    pub mask: Option<OpacityMask>,
+}
+
+pub(super) struct OpacityMask {
+    pixels: image::GrayImage,
+    interpolate: bool,
+}
+
+impl OpacityMask {
+    pub(super) fn sample(&self, u: f64, v: f64) -> f64 {
+        sample_mask(&self.pixels, u, v, self.interpolate)
+    }
+}
+
 impl<'a> PaintImage<'a> {
     pub(super) fn decode(
         self,
         doc: &'a Document,
         pixels_left: &mut u64,
         fill: [u8; 3],
-    ) -> Result<(image::RgbaImage, bool)> {
+    ) -> Result<DecodedImage> {
         let dict = &self.stream.dict;
         ensure!(
             !dict.has(b"OC") && !dict.has(b"Alternates") && !dict.has(b"OPI"),
@@ -190,6 +209,25 @@ impl<'a> PaintImage<'a> {
                 mask.get_deref(b"Height", doc)?.as_i64()?,
             )?;
         }
+        let explicit = if has_soft_mask {
+            None
+        } else {
+            match dict
+                .get(b"Mask")
+                .ok()
+                .map(|mask| doc.dereference(mask))
+                .transpose()?
+            {
+                Some((Some(id), Object::Stream(stream))) => {
+                    charge(
+                        stream.dict.get_deref(b"Width", doc)?.as_i64()?,
+                        stream.dict.get_deref(b"Height", doc)?.as_i64()?,
+                    )?;
+                    Some((id, stream))
+                }
+                _ => None,
+            }
+        };
         let candidate = Candidate {
             id: self.id,
             stream: self.stream,
@@ -200,12 +238,23 @@ impl<'a> PaintImage<'a> {
             ctm: Matrix::IDENTITY,
             stencil_color: Some(fill),
         };
-        let image = candidate.source(doc)?;
+        let mask = explicit
+            .map(|(id, stream)| candidate.explicit_mask(doc, id, stream))
+            .transpose()?;
+        let image = if mask.is_some() {
+            candidate.samples(doc)?
+        } else {
+            candidate.source(doc)?
+        };
         ensure!(
             image.dimensions() == (width as u32, height as u32),
             "decoded image dimensions disagree with the PDF"
         );
-        Ok((image.into_rgba8(), boolean(b"Interpolate")?))
+        Ok(DecodedImage {
+            pixels: image.into_rgba8(),
+            interpolate: boolean(b"Interpolate")?,
+            mask,
+        })
     }
 }
 
@@ -256,9 +305,9 @@ impl<'a> Candidate<'a> {
         let Some(mask) = dict.get(b"Mask").ok() else {
             return self.samples(doc);
         };
-        match doc.dereference(mask)?.1 {
-            Object::Null => self.samples(doc),
-            Object::Array(key) => {
+        match doc.dereference(mask)? {
+            (_, Object::Null) => self.samples(doc),
+            (_, Object::Array(key)) => {
                 ensure!(
                     self.width > 0
                         && self.height > 0
@@ -271,12 +320,39 @@ impl<'a> Candidate<'a> {
                 super::decode_image_xobject(doc, &image, space, Some(key))
                     .map_err(anyhow::Error::msg)
             }
-            Object::Stream(_) => anyhow::bail!("explicit image Mask streams are unsupported"),
+            (Some(id), Object::Stream(stream)) => {
+                let mask = self.explicit_mask(doc, id, stream)?;
+                let mut image = self.samples(doc)?.into_rgba8();
+                ensure!(
+                    image.dimensions() == (self.width as u32, self.height as u32),
+                    "decoded masked scan disagrees with its PDF dimensions"
+                );
+                let (w, h) = image.dimensions();
+                for (x, y, pixel) in image.enumerate_pixels_mut() {
+                    let coverage = mask.sample(
+                        (f64::from(x) + 0.5) / f64::from(w),
+                        (f64::from(y) + 0.5) / f64::from(h),
+                    );
+                    pixel[3] = (f64::from(pixel[3]) * coverage / 255.0).round() as u8;
+                }
+                Ok(DynamicImage::ImageRgba8(image))
+            }
             _ => anyhow::bail!("image Mask must be an image stream or colour-key array"),
         }
     }
 
     fn stencil(self, doc: &'a Document) -> Result<DynamicImage> {
+        let [r, g, b] = self
+            .stencil_color
+            .context("unsupported nonstroking color for image stencil")?;
+        let mask = self.stencil_alpha(doc)?;
+        let rgba = image::RgbaImage::from_fn(mask.width(), mask.height(), |x, y| {
+            image::Rgba([r, g, b, mask.get_pixel(x, y)[0]])
+        });
+        Ok(DynamicImage::ImageRgba8(rgba))
+    }
+
+    fn stencil_alpha(self, doc: &'a Document) -> Result<image::GrayImage> {
         let dict = &self.stream.dict;
         ensure!(
             !dict.has(b"ColorSpace")
@@ -292,9 +368,6 @@ impl<'a> Candidate<'a> {
                     <= i128::from(MAX_MOSAIC_PIXELS),
             "stencil image exceeds pixel limit"
         );
-        let fill = self
-            .stencil_color
-            .context("unsupported nonstroking color for image stencil")?;
         let ranges = super::samples::ranges(doc, dict).map_err(anyhow::Error::msg)?;
         ensure!(
             (!dict.has(b"Decode") && ranges.is_empty())
@@ -316,16 +389,94 @@ impl<'a> Candidate<'a> {
             "unsupported continuous-tone codec for image stencil"
         );
         image.bits_per_component = Some(1);
-        let decoded =
-            super::decode_image_xobject(doc, &image, Some(&gray), None).map_err(anyhow::Error::msg)?;
-        let mask = decoded
-            .as_luma8()
-            .context("stencil decoder did not return grayscale")?;
-        let [r, g, b] = fill;
-        let rgba = image::RgbaImage::from_fn(mask.width(), mask.height(), |x, y| {
-            image::Rgba([r, g, b, 255 - mask.get_pixel(x, y)[0]])
-        });
-        Ok(DynamicImage::ImageRgba8(rgba))
+        let decoded = super::decode_image_xobject(doc, &image, Some(&gray), None)
+            .map_err(anyhow::Error::msg)?;
+        let DynamicImage::ImageLuma8(mut mask) = decoded else {
+            anyhow::bail!("stencil decoder did not return grayscale");
+        };
+        for pixel in mask.pixels_mut() {
+            pixel[0] = 255 - pixel[0];
+        }
+        Ok(mask)
+    }
+
+    fn explicit_mask(
+        self,
+        doc: &'a Document,
+        id: ObjectId,
+        stream: &'a Stream,
+    ) -> Result<OpacityMask> {
+        ensure!(
+            !self
+                .stream
+                .dict
+                .get(b"ImageMask")
+                .ok()
+                .map(|v| doc.dereference(v)?.1.as_bool())
+                .transpose()?
+                .unwrap_or(false),
+            "stencil images cannot declare another mask"
+        );
+        // Embedded JPX opacity needs its own precedence rules. Keep that
+        // unsupported combination explicit even when SMask is present as null.
+        ensure!(
+            !self.stream.dict.has(b"Filter")
+                || !self.stream.filters()?.contains(&b"JPXDecode".as_slice()),
+            "explicit JPX image masking is unsupported"
+        );
+        let dict = &stream.dict;
+        if let Ok(kind) = dict.get(b"Type") {
+            ensure!(
+                doc.dereference(kind)?.1.as_name()? == b"XObject",
+                "Mask must be an XObject"
+            );
+        }
+        ensure!(
+            dict.get_deref(b"Subtype", doc)?.as_name()? == b"Image"
+                && dict.get_deref(b"ImageMask", doc)?.as_bool()?,
+            "explicit Mask must be an image stencil"
+        );
+        ensure!(
+            !dict.has(b"OC")
+                && !dict.has(b"Alternates")
+                && !dict.has(b"OPI")
+                && !dict.has(b"Matte"),
+            "unsupported conditional, alternate or preblended explicit Mask"
+        );
+        let width = dict.get_deref(b"Width", doc)?.as_i64()?;
+        let height = dict.get_deref(b"Height", doc)?.as_i64()?;
+        ensure!(
+            self.width > 0
+                && self.height > 0
+                && width > 0
+                && height > 0
+                && i128::from(self.width) * i128::from(self.height)
+                    + i128::from(width) * i128::from(height)
+                    <= i128::from(MAX_MOSAIC_PIXELS),
+            "explicitly masked image exceeds pixel limit"
+        );
+        let interpolate = dict
+            .get(b"Interpolate")
+            .ok()
+            .map(|v| doc.dereference(v)?.1.as_bool())
+            .transpose()?
+            .unwrap_or(false);
+        let mask = Self {
+            id,
+            stream,
+            width,
+            height,
+            ..self
+        };
+        let pixels = mask.stencil_alpha(doc)?;
+        ensure!(
+            pixels.dimensions() == (width as u32, height as u32),
+            "decoded explicit Mask disagrees with its PDF dimensions"
+        );
+        Ok(OpacityMask {
+            pixels,
+            interpolate,
+        })
     }
 
     fn samples(self, doc: &'a Document) -> Result<DynamicImage> {
@@ -529,14 +680,33 @@ fn mask_sample(
     y: u32,
     interpolate: bool,
 ) -> u8 {
-    let coordinate = |i: u32, src: u32, mask: u32| {
-        ((f64::from(i) + 0.5) * f64::from(mask) / f64::from(src) - 0.5)
-            .clamp(0.0, f64::from(mask - 1))
+    // Retain the established SMask arithmetic order at nearest-neighbour ties.
+    let coordinate = |i: u32, source: u32, mask: u32| {
+        (f64::from(i) + 0.5) * f64::from(mask) / f64::from(source) - 0.5
     };
-    let u = coordinate(x, w, alpha.width());
-    let v = coordinate(y, h, alpha.height());
+    sample_mask_coordinates(
+        alpha,
+        coordinate(x, w, alpha.width()),
+        coordinate(y, h, alpha.height()),
+        interpolate,
+    )
+    .round() as u8
+}
+
+fn sample_mask(alpha: &image::GrayImage, u: f64, v: f64, interpolate: bool) -> f64 {
+    sample_mask_coordinates(
+        alpha,
+        u * f64::from(alpha.width()) - 0.5,
+        v * f64::from(alpha.height()) - 0.5,
+        interpolate,
+    )
+}
+
+fn sample_mask_coordinates(alpha: &image::GrayImage, u: f64, v: f64, interpolate: bool) -> f64 {
+    let u = u.clamp(0.0, f64::from(alpha.width() - 1));
+    let v = v.clamp(0.0, f64::from(alpha.height() - 1));
     if !interpolate {
-        return alpha.get_pixel(u.round() as u32, v.round() as u32)[0];
+        return f64::from(alpha.get_pixel(u.round() as u32, v.round() as u32)[0]);
     }
     let x0 = u.floor() as u32;
     let y0 = v.floor() as u32;
@@ -547,7 +717,7 @@ fn mask_sample(
         left + u.fract() * (f64::from(alpha.get_pixel(x1, j)[0]) - left)
     };
     let top = row(y0);
-    (top + v.fract() * (row(y1) - top)).round() as u8
+    top + v.fract() * (row(y1) - top)
 }
 
 /// Intersect the inherited crop and media boxes. A mosaic must cover the
@@ -821,7 +991,9 @@ impl<'a> Finder<'a> {
                 .transpose()?
                 .unwrap_or(false)
                 && self.composite_stencils)
-            || (stream.dict.has(b"Mask") && !stream.dict.has(b"SMask"))
+            || (stream.dict.has(b"Mask")
+                && (!stream.dict.has(b"SMask")
+                    || stream.dict.get_deref(b"SMask", self.doc)?.is_null()))
         {
             self.needs_page_paint = true;
         }

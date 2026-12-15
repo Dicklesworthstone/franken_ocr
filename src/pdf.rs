@@ -27,6 +27,10 @@
 //! palette lookup or color conversion, including packed and 16-bit samples.
 //! This path supports raw, lossless byte-filter and JBIG2 images. Colour-key
 //! masking of JPEG, JPEG 2000 and CCITT images remains explicitly unsupported.
+//! Explicit one-bit Mask streams retain their own resolution and interpolation
+//! during page painting, including masks finer than their base image. Native
+//! scan extraction samples their coverage on the base image's pixel grid.
+//! Explicit masks on JPEG 2000 images remain unsupported.
 //!
 //! ## Honest limits
 //!
