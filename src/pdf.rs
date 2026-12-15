@@ -42,6 +42,9 @@
 //! for paths and embedded Type1C or Identity-H TrueType glyphs. Device Gray,
 //! RGB and CMYK selections, scoped color-space names, and cubic path shortcuts
 //! use the same painter for page content and nested Forms.
+//! Direct axial shadings (`sh`) support device colours, exponential and
+//! stitching functions, transformed bounds, clipping and transparency. Pattern
+//! paints, radial/mesh shadings and sampled/calculator functions remain unsupported.
 //!
 //! Visible annotations with normal appearance streams are composited after the
 //! page, including scan pages and pages with no Contents. Appearance state,

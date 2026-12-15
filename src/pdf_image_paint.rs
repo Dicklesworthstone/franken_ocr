@@ -22,6 +22,15 @@ impl Default for ImageBudget {
 }
 
 impl ImageBudget {
+    /// Images and function shadings share one cumulative device-work budget.
+    pub(super) fn charge_samples(&mut self, samples: u64) -> Result<(), String> {
+        self.device_samples = self
+            .device_samples
+            .checked_sub(samples)
+            .ok_or("composited paint sampling budget exceeded")?;
+        Ok(())
+    }
+
     pub(super) fn paint<'a>(
         &mut self,
         raster: &mut SupersampledRaster,
@@ -69,10 +78,7 @@ impl ImageBudget {
         if right <= left || bottom <= top {
             return Ok(());
         }
-        self.device_samples = self
-            .device_samples
-            .checked_sub(u64::from(right - left) * u64::from(bottom - top))
-            .ok_or("composited image sampling budget exceeded")?;
+        self.charge_samples(u64::from(right - left) * u64::from(bottom - top))?;
         // A completely clipped resource needs neither a decoder nor a buffer.
         let mut decoded = None;
         let scale = raster.samples_per_point;

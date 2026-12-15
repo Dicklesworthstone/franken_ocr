@@ -9,6 +9,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use super::super::digital::{ContentBudget, MAX_FORMS_DEEP};
 use super::super::scan::PaintImage;
+use super::shading::PaintShading;
 
 const MAX_FORM_INVOCATIONS: usize = 4096;
 const MAX_RESOURCE_BINDINGS: usize = 1024;
@@ -26,6 +27,7 @@ pub(super) struct Expanded<'a> {
     pub states: BTreeMap<Vec<u8>, &'a Dictionary>,
     pub color_spaces: BTreeMap<Vec<u8>, super::DeviceColorSpace>,
     pub images: Vec<PaintImage<'a>>,
+    pub shadings: Vec<PaintShading<'a>>,
     // Boundaries are attached to expanded instruction offsets, never encoded
     // as synthetic PDF operators that an input stream could impersonate.
     pub groups: Vec<(usize, GroupBoundary)>,
@@ -43,7 +45,11 @@ pub(super) fn expand<'a>(
         .transpose()
         .map_err(|error| format!("page annotations: {error:#}"))?
         .unwrap_or_default();
-    if appearances.is_empty() && !page.iter().any(|op| op.operator == "Do") {
+    if appearances.is_empty()
+        && !page
+            .iter()
+            .any(|op| matches!(op.operator.as_str(), "Do" | "sh"))
+    {
         return Ok(Expanded::default());
     }
     let mut expander = Expander {
@@ -149,6 +155,45 @@ impl<'a> Expander<'a> {
                     };
                     self.xobject(name, resources, colors)
                         .with_context(|| format!("XObject /{}", String::from_utf8_lossy(name)))?;
+                    continue;
+                }
+                "sh" => {
+                    ensure!(!in_text && !in_path, "sh inside a text or path object");
+                    let [Object::Name(name)] = op.operands.as_slice() else {
+                        anyhow::bail!("sh expects one shading resource name");
+                    };
+                    let dictionary = resources
+                        .context("missing shading resources")?
+                        .get_deref(b"Shading", self.doc)?
+                        .as_dict()?
+                        .get_deref(name, self.doc)?
+                        .as_dict()?;
+                    // A shared shading can select a different colour alias in
+                    // two Forms. Bind both the dictionary and its resource scope.
+                    let index = self.bindings.shadings.iter().position(|known| {
+                        std::ptr::eq(known.dictionary, dictionary)
+                            && match (known.resources, resources) {
+                                (None, None) => true,
+                                (Some(a), Some(b)) => std::ptr::eq(a, b),
+                                _ => false,
+                            }
+                    });
+                    let index = if let Some(index) = index {
+                        index
+                    } else {
+                        ensure!(
+                            self.bindings.shadings.len() < MAX_RESOURCE_BINDINGS,
+                            "shading resource binding limit exceeded"
+                        );
+                        let index = self.bindings.shadings.len();
+                        self.bindings.shadings.push(PaintShading {
+                            dictionary,
+                            resources,
+                        });
+                        index
+                    };
+                    self.ops
+                        .push(Operation::new("sh", vec![Object::Integer(index as i64)]));
                     continue;
                 }
                 "cs" | "CS" => {

@@ -1733,3 +1733,437 @@ mod image_masks {
         }
     }
 }
+
+mod shadings {
+    use super::*;
+    use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+
+    fn document() -> (Document, ObjectId) {
+        let doc = Document::load_mem(MIXED).unwrap();
+        let page = doc.get_pages()[&1];
+        (doc, page)
+    }
+
+    fn values(values: &[f32]) -> Vec<Object> {
+        values.iter().copied().map(Object::Real).collect()
+    }
+
+    fn exponential(start: &[f32], end: &[f32]) -> Object {
+        dictionary! {
+            "FunctionType" => 2, "Domain" => values(&[0.0, 1.0]),
+            "C0" => values(start), "C1" => values(end), "N" => 1,
+        }
+        .into()
+    }
+
+    fn axial(space: &str, coords: [f32; 4], function: Object) -> Dictionary {
+        dictionary! {
+            "ShadingType" => 2, "ColorSpace" => Object::Name(space.as_bytes().to_vec()),
+            "Coords" => values(&coords), "Function" => function,
+            "Extend" => vec![true.into(), true.into()],
+        }
+    }
+
+    fn ramp(doc: &mut Document, samples: &[u8]) -> ObjectId {
+        doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 1,
+                "BitsPerComponent" => 8, "ColorSpace" => "DeviceRGB", "Interpolate" => true,
+            },
+            samples.to_vec(),
+        ))
+    }
+
+    fn pdf(mut doc: Document, page: ObjectId, resources: Dictionary, content: &[u8]) -> PdfPages {
+        let contents = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set("Contents", contents);
+        page.set("Resources", resources);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        PdfPages::from_bytes(&bytes).unwrap()
+    }
+
+    fn flat(content: &[u8]) -> PdfPages {
+        let (doc, page) = document();
+        pdf(doc, page, dictionary! {}, content)
+    }
+
+    fn same_page(actual: &PdfPages, expected: &PdfPages, tolerance: u8) {
+        for (name, actual, expected) in [
+            (
+                "preview",
+                actual.render(0).unwrap(),
+                expected.render(0).unwrap(),
+            ),
+            (
+                "OCR",
+                actual.render_for_ocr(0).unwrap(),
+                expected.render_for_ocr(0).unwrap(),
+            ),
+        ] {
+            let (actual, expected) = (actual.into_rgb8(), expected.into_rgb8());
+            assert_eq!(actual.dimensions(), expected.dimensions(), "{name}");
+            let difference = actual
+                .enumerate_pixels()
+                .zip(expected.pixels())
+                .find(|((_, _, a), b)| a.0.iter().zip(b.0).any(|(a, b)| a.abs_diff(b) > tolerance));
+            assert!(
+                difference.is_none(),
+                "{name}: first differing pixel {difference:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn axial_rgb_ramps_match_interpolated_images_with_clip_alpha_and_blending() {
+        for mode in ["Normal", "Multiply", "Screen"] {
+            let build = |gradient| {
+                let (mut doc, page) = document();
+                let image = ramp(&mut doc, &[255, 0, 0, 0, 0, 255]);
+                // A two-pixel image places its sample centres at x=25 and 75.
+                let shading = axial(
+                    "DeviceRGB",
+                    [25.0, 0.0, 75.0, 0.0],
+                    exponential(&[1.0, 0.0, 0.0], &[0.0, 0.0, 1.0]),
+                );
+                let resource = dictionary! {
+                    "Shading" => dictionary! { "Shade" => shading },
+                    "XObject" => dictionary! { "Ramp" => image },
+                    "ExtGState" => dictionary! { "Half" => dictionary! {
+                        "ca" => 0.5, "BM" => Object::Name(mode.as_bytes().to_vec()),
+                    } },
+                };
+                let paint = if gradient {
+                    "/Shade sh"
+                } else {
+                    "100 0 0 100 0 0 cm /Ramp Do"
+                };
+                pdf(
+                    doc,
+                    page,
+                    resource,
+                    format!(
+                        "0 1 0 rg 0 0 100 100 re f q 5 10 90 80 re W n /Half gs {paint} Q \
+                     0 g 10 12 2 15 re 18 12 2 15 re 12 18 6 2 re f"
+                    )
+                    .as_bytes(),
+                )
+            };
+            // Images quantize their interpolated source before composition;
+            // the shading evaluates continuous colours. Allow that one LSB.
+            same_page(&build(true), &build(false), 1);
+        }
+    }
+
+    #[test]
+    fn axial_domain_extend_and_bbox_preserve_unpainted_background_and_current_colour() {
+        let build = |bbox| {
+            let (doc, page) = document();
+            let mut shading = axial(
+                "DeviceGray",
+                [20.0, 0.0, 80.0, 0.0],
+                exponential(&[0.0], &[1.0]),
+            );
+            shading.set("Domain", values(&[1.0, 0.0]));
+            shading.set("Extend", vec![true.into(), false.into()]);
+            shading.set("Background", values(&[0.0]));
+            shading.set("AntiAlias", true);
+            if bbox {
+                shading.set("BBox", values(&[10.0, 20.0, 90.0, 80.0]));
+            }
+            let clip = if bbox { "" } else { "10 20 80 60 re W n" };
+            pdf(
+                doc,
+                page,
+                dictionary! { "Shading" => dictionary! { "Shade" => shading } },
+                format!("0 1 0 rg 0 0 100 100 re f 1 0 1 rg q {clip} /Shade sh Q 0 0 5 5 re f")
+                    .as_bytes(),
+            )
+        };
+        let actual = build(true);
+        same_page(&actual, &build(false), 0);
+        let raster = actual.render(0).unwrap().into_rgb8();
+        assert_eq!(raster[(15, 50)].0, [255, 255, 255]);
+        assert_eq!(raster[(35, 50)].0, [189, 189, 189]);
+        for point in [(5, 50), (85, 50), (50, 10)] {
+            assert_eq!(raster[point].0, [0, 255, 0], "{point:?}");
+        }
+        assert_eq!(raster[(2, 97)].0, [255, 0, 255]);
+    }
+
+    #[test]
+    fn device_function_arrays_and_stitched_stops_match_flat_vector_colours() {
+        for (space, components, content) in [
+            ("DeviceGray", vec![0.25], ".25 g 0 0 100 100 re f"),
+            (
+                "DeviceRGB",
+                vec![1.0, 0.25, 0.0],
+                "1 .25 0 rg 0 0 100 100 re f",
+            ),
+            (
+                "DeviceCMYK",
+                vec![1.0, 0.0, 0.25, 0.0],
+                "1 0 .25 0 k 0 0 100 100 re f",
+            ),
+        ] {
+            let functions = components
+                .iter()
+                .map(|&value| exponential(&[value], &[value]))
+                .collect();
+            let (doc, page) = document();
+            let shade = axial("CS0", [0.0, 0.0, 100.0, 0.0], Object::Array(functions));
+            let actual = pdf(
+                doc,
+                page,
+                dictionary! {
+                    "ColorSpace" => dictionary! { "CS0" => Object::Name(space.as_bytes().to_vec()) },
+                    "Shading" => dictionary! { "Shade" => shade },
+                },
+                b"/Shade sh",
+            );
+            same_page(&actual, &flat(content.as_bytes()), 0);
+        }
+        let stitched = dictionary! {
+            "FunctionType" => 3, "Domain" => values(&[0.0, 1.0]),
+            "Functions" => vec![exponential(&[1.0, 0.0, 0.0], &[1.0, 0.0, 0.0]),
+                               exponential(&[0.0, 0.0, 1.0], &[0.0, 0.0, 1.0])],
+            "Bounds" => values(&[0.5]), "Encode" => values(&[1.0, 0.0, 0.0, 1.0]),
+        };
+        let (doc, page) = document();
+        let actual = pdf(
+            doc,
+            page,
+            dictionary! { "Shading" => dictionary! {
+                "Shade" => axial("DeviceRGB", [0.0, 0.0, 100.0, 0.0], stitched.into()),
+            } },
+            b"/Shade sh",
+        );
+        same_page(
+            &actual,
+            &flat(b"1 0 0 rg 0 0 50 100 re f 0 0 1 rg 50 0 50 100 re f"),
+            0,
+        );
+    }
+
+    #[test]
+    fn independent_component_functions_apply_exponents_ranges_and_domains() {
+        let mut red = exponential(&[0.0], &[1.0]);
+        red.as_dict_mut().unwrap().set("N", 2);
+        red.as_dict_mut()
+            .unwrap()
+            .set("Range", values(&[0.25, 0.75]));
+        let (doc, page) = document();
+        let shade = axial(
+            "DeviceRGB",
+            [0.0, 0.0, 100.0, 0.0],
+            Object::Array(vec![
+                red,
+                exponential(&[1.0], &[0.0]),
+                exponential(&[0.5], &[0.5]),
+            ]),
+        );
+        let actual = pdf(
+            doc,
+            page,
+            dictionary! { "Shading" => dictionary! { "Shade" => shade } },
+            b"/Shade sh",
+        );
+        let raster = actual.render(0).unwrap().into_rgb8();
+        assert_eq!(raster[(50, 50)].0, [65, 126, 128]);
+        assert_eq!(raster[(95, 50)].0, [191, 11, 128]);
+        assert_eq!(raster[(0, 50)].0, [64, 254, 128]);
+    }
+
+    fn shaded_form(doc: &mut Document, gradient: bool, start: [u8; 3], end: [u8; 3]) -> ObjectId {
+        let image = ramp(doc, &[start[0], start[1], start[2], end[0], end[1], end[2]]);
+        let shade = axial(
+            "CS0",
+            [0.25, 0.0, 0.75, 0.0],
+            exponential(
+                &start.map(|x| f32::from(x) / 255.0),
+                &end.map(|x| f32::from(x) / 255.0),
+            ),
+        );
+        doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => values(&[0.0, 0.0, 1.0, 1.0]),
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! { "CS0" => "DeviceRGB" },
+                    "Shading" => dictionary! { "Shade" => shade },
+                    "XObject" => dictionary! { "Ramp" => image },
+                },
+            },
+            if gradient {
+                b"/Shade sh".to_vec()
+            } else {
+                b"/Ramp Do".to_vec()
+            },
+        ))
+    }
+
+    #[test]
+    fn shading_resources_stay_local_to_nested_forms_groups_and_annotation_appearances() {
+        let build = |gradient| {
+            let (mut doc, page) = document();
+            let inner = shaded_form(&mut doc, gradient, [255, 0, 0], [255, 255, 255]);
+            let outer = doc.add_object(Stream::new(
+                dictionary! {
+                    "Subtype" => "Form", "BBox" => values(&[0.0, 0.0, 1.0, 1.0]),
+                    "Group" => dictionary! { "S" => "Transparency", "I" => true },
+                    "Resources" => dictionary! { "XObject" => dictionary! { "Nested" => inner } },
+                },
+                b"/Nested Do".to_vec(),
+            ));
+            let second = shaded_form(&mut doc, gradient, [0, 0, 255], [255, 255, 255]);
+            let appearance = shaded_form(&mut doc, gradient, [0, 255, 0], [255, 255, 255]);
+            doc.get_object_mut(appearance)
+                .unwrap()
+                .as_stream_mut()
+                .unwrap()
+                .dict
+                .set("Matrix", values(&[0.0, 1.0, -1.0, 0.0, 1.0, 0.0]));
+            let annotation = doc.add_object(dictionary! {
+                "Subtype" => "Stamp", "Rect" => values(&[65.0, 65.0, 90.0, 85.0]),
+                "AP" => dictionary! { "N" => appearance },
+            });
+            let page_dict = doc.get_dictionary_mut(page).unwrap();
+            page_dict.set("Annots", vec![annotation.into()]);
+            page_dict.set("CropBox", values(&[5.0, 5.0, 95.0, 95.0]));
+            page_dict.set("Rotate", 90);
+            let resources = dictionary! {
+                "ColorSpace" => dictionary! { "CS0" => "DeviceGray" },
+                "Shading" => dictionary! { "Shade" => axial("CS0", [0.0, 0.0, 100.0, 0.0], exponential(&[0.8], &[0.8])) },
+                "XObject" => dictionary! { "One" => outer, "Two" => second },
+                "ExtGState" => dictionary! { "Faded" => dictionary! { "ca" => 0.75 } },
+            };
+            let background = if gradient {
+                "/Shade sh"
+            } else {
+                ".8 g 0 0 100 100 re f"
+            };
+            pdf(
+                doc,
+                page,
+                resources,
+                format!(
+                    "{background} q 5 5 m 95 10 l 90 90 l 10 95 l h W n \
+                 q /Faded gs 35 8 -5 30 10.13 10.29 cm /One Do Q \
+                 q -30 -6 5 32 85.13 30.29 cm /Two Do Q Q"
+                )
+                .as_bytes(),
+            )
+        };
+        same_page(&build(true), &build(false), 1);
+    }
+
+    #[test]
+    fn gradients_join_scans_and_outlined_text_in_the_complete_ocr_page() {
+        let (mut doc, page) = document();
+        let image = ramp(&mut doc, &[0, 0, 0, 255, 255, 255]);
+        let actual = pdf(doc, page, dictionary! {
+            "Shading" => dictionary! { "Shade" => axial("DeviceGray", [0.0, 0.0, 100.0, 0.0], exponential(&[0.2], &[0.8])) },
+            "XObject" => dictionary! { "Photo" => image },
+        }, b"/Shade sh q 20 0 0 20 60 40 cm /Photo Do Q 0 g 10 10 2 12 re 18 10 2 12 re 12 15 6 2 re f");
+        assert!(actual.extract_text(0).unwrap().trim().is_empty());
+        let expected = actual.render_for_ocr(0).unwrap().into_rgb8();
+        let text = actual
+            .extract_text_or_ocr(0, |raster| {
+                let raster = raster.into_rgb8();
+                assert_eq!(raster.dimensions(), (417, 417));
+                assert_eq!(raster, expected);
+                assert!(raster[(45, 350)][0] < 10, "outlined letter is missing");
+                assert!(raster[(255, 220)][0] < 10, "scan is missing");
+                assert!(
+                    raster[(20, 20)][0] < raster[(390, 20)][0],
+                    "gradient is missing"
+                );
+                Ok("gradient, scan and H".into())
+            })
+            .unwrap();
+        assert_eq!(text, "gradient, scan and H");
+        let scan = actual.render_scan(0).unwrap().unwrap();
+        assert_eq!((scan.width(), scan.height()), (2, 1));
+    }
+
+    #[test]
+    fn malformed_and_unsupported_shadings_refuse_without_silently_dropping_paint() {
+        for fault in [
+            "mesh",
+            "coords",
+            "axis",
+            "extend",
+            "space",
+            "domain",
+            "functions",
+            "calculator",
+            "defaults",
+        ] {
+            let (doc, page) = document();
+            let mut shade = axial(
+                "DeviceGray",
+                [0.0, 0.0, 100.0, 0.0],
+                exponential(&[0.0], &[1.0]),
+            );
+            match fault {
+                "mesh" => shade.set("ShadingType", 4),
+                "coords" => shade.set("Coords", values(&[0.0, 1.0])),
+                "axis" => shade.set("Coords", values(&[0.0, 0.0, 0.0, 0.0])),
+                "extend" => shade.set("Extend", vec![true.into(), 1.into()]),
+                "space" => shade.set("ColorSpace", "Pattern"),
+                "domain" => shade.set("Domain", values(&[-1.0, 1.0])),
+                "functions" => shade.set(
+                    "Function",
+                    vec![exponential(&[0.0], &[1.0]), exponential(&[0.0], &[1.0])],
+                ),
+                "calculator" => shade.set(
+                    "Function",
+                    dictionary! { "FunctionType" => 4, "Domain" => values(&[0.0, 1.0]) },
+                ),
+                "defaults" => {}
+                _ => unreachable!(),
+            }
+            let mut resources = dictionary! { "Shading" => dictionary! { "Shade" => shade } };
+            if fault == "defaults" {
+                resources.set("ColorSpace", dictionary! { "DefaultGray" => "DeviceRGB" });
+            }
+            let actual = pdf(doc, page, resources, b"/Shade sh");
+            assert!(
+                matches!(actual.render(0), Err(FocrError::InputDecode(_))),
+                "{fault}"
+            );
+            assert!(
+                matches!(actual.render_for_ocr(0), Err(FocrError::InputDecode(_))),
+                "{fault}"
+            );
+        }
+        for content in [
+            b"0 sh".as_slice(),
+            b"/Missing sh",
+            b"BT /Shade sh ET",
+            b"0 0 m /Shade sh",
+        ] {
+            let (doc, page) = document();
+            let actual = pdf(
+                doc,
+                page,
+                dictionary! { "Shading" => dictionary! {
+                    "Shade" => axial("DeviceGray", [0.0, 0.0, 100.0, 0.0], exponential(&[0.0], &[1.0])),
+                } },
+                content,
+            );
+            assert!(actual.render(0).is_err(), "{content:?}");
+        }
+        // Resource dictionaries may contain unused unsupported shading kinds.
+        let (doc, page) = document();
+        let unused = pdf(
+            doc,
+            page,
+            dictionary! { "Shading" => dictionary! {
+                "NeverUsed" => dictionary! { "ShadingType" => 7 },
+            } },
+            b"0 g 10 10 20 20 re f",
+        );
+        same_page(&unused, &flat(b"0 g 10 10 20 20 re f"), 0);
+    }
+}

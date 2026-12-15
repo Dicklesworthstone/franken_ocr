@@ -22,6 +22,8 @@ mod blend;
 mod forms;
 #[path = "pdf_image_paint.rs"]
 mod image_paint;
+#[path = "pdf_shading.rs"]
+mod shading;
 
 use image::{DynamicImage, GrayImage, RgbImage};
 use lopdf::content::{Content, Operation};
@@ -2197,6 +2199,17 @@ pub(super) fn render_page(
         .unwrap_or(&content.operations);
     let blending = content_uses_blending(doc, page_id, operations, &expanded.states)?
         || !expanded.groups.is_empty();
+    let mut function_nodes = 0;
+    let shadings = expanded
+        .shadings
+        .iter()
+        .enumerate()
+        .map(|(index, source)| {
+            source
+                .load(doc, &mut function_nodes)
+                .map_err(|error| format!("shading resource {index}: {error:#}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     // Expansion validates painting in each Form's current resource scope,
     // including inherited colours. Do not apply the page's defaults again.
     let color_resources = if expanded.operations.is_none() {
@@ -2208,6 +2221,7 @@ pub(super) fn render_page(
     // spaces are admitted, so component count suffices for this allocation
     // preflight. Actual interpretation below still checks the selected space.
     let color = !expanded.images.is_empty()
+        || shadings.iter().any(shading::Shading::is_color)
         || operations.iter().any(|op| {
             let operator = match op.operator.as_str() {
                 "sc" | "SC" | "scn" | "SCN" => match op.operands.len() {
@@ -2674,6 +2688,15 @@ pub(super) fn render_page(
                             .check_resource_default(doc, source.resources)?;
                     }
                     image_budget.paint(&mut raster, &graphics, doc, *source)
+                }
+                "sh" => {
+                    let [Object::Integer(index)] = operation.operands.as_slice() else {
+                        return Err("unresolved shading resource".to_owned());
+                    };
+                    shadings
+                        .get(*index as usize)
+                        .ok_or("invalid shading binding")?
+                        .paint(&mut raster, &graphics, &mut image_budget)
                 }
                 "gs" => {
                     let [Object::Name(name)] = operation.operands.as_slice() else {
@@ -4761,12 +4784,12 @@ mod tests {
     #[test]
     fn unknown_operator_refuses_with_exact_operation_context() {
         let content = Content {
-            operations: vec![operation("sh", vec![])],
+            operations: vec![operation("UnsupportedPaint", vec![])],
         };
         let error =
             render_mtdt_vector_page(&Document::new(), (1, 0), &content, [0.0, 0.0, 10.0, 10.0])
                 .expect_err("unknown paint must refuse");
-        assert!(error.contains("operation 0 (sh)"), "{error}");
+        assert!(error.contains("operation 0 (UnsupportedPaint)"), "{error}");
         assert!(error.contains("outside the admitted MTDT"), "{error}");
     }
 
