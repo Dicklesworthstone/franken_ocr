@@ -103,8 +103,9 @@ fn parse(
                 request_shutdown();
             }
         }
+        Ok(())
     };
-    let document = model.recognize_document(&mut source, options, &mut |_| {}, Some(&mut sink));
+    let document = model.recognize_document(&mut source, options, &mut |_| Ok(()), Some(&mut sink));
     reset_shutdown();
     let document = document?;
     let report = model.take_last_decode().expect("a decode report");

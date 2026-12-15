@@ -373,21 +373,21 @@ impl Progress {
     /// or its timeout cleanup.
     pub fn document_sink(&self) -> crate::DocumentSink {
         let Some(inner) = &self.inner else {
-            return Box::new(|_: &crate::DocumentEvent<'_>| {});
+            return Box::new(|_: &crate::DocumentEvent<'_>| Ok(()));
         };
         let Some(renderer) = self.renderer.as_ref().cloned() else {
-            return Box::new(|_: &crate::DocumentEvent<'_>| {});
+            return Box::new(|_: &crate::DocumentEvent<'_>| Ok(()));
         };
         let inner = Arc::clone(inner);
         let mut tally = WindowTally::default();
         Box::new(move |event: &crate::DocumentEvent<'_>| {
             if inner.finished.load(Ordering::Acquire) || PROGRESS_SUPPRESSED.load(Ordering::Acquire)
             {
-                return;
+                return Ok(());
             }
             let mut g = lock(&inner.state);
             if inner.finished.load(Ordering::Acquire) {
-                return;
+                return Ok(());
             }
             match event {
                 crate::DocumentEvent::Page(streamed) => {
@@ -404,6 +404,7 @@ impl Progress {
             }
             drop(g);
             let _ = renderer.send(RenderCommand::Draw);
+            Ok(())
         })
     }
 
@@ -801,7 +802,7 @@ mod tests {
         bar.suspend();
         bar.retire();
         let mut sink = bar.document_sink();
-        sink(&streamed(3));
+        sink(&streamed(3)).unwrap();
     }
 
     #[test]
@@ -828,7 +829,7 @@ mod tests {
         bar.set_total(2);
         assert_eq!(lock(&shared.state).done, 2, "done never exceeds total");
         let mut sink = bar.document_sink();
-        sink(&streamed(1));
+        sink(&streamed(1)).unwrap();
         assert_eq!(lock(&shared.state).current, "page 1/2");
         bar.finish();
         bar.set_total(9);
@@ -992,7 +993,7 @@ mod tests {
         let output_guard = output_lock();
         let (tx, rx) = mpsc::channel();
         let callback = std::thread::spawn(move || {
-            sink(&streamed(1));
+            sink(&streamed(1)).unwrap();
             let _ = tx.send(());
         });
 
@@ -1052,13 +1053,14 @@ mod tests {
         let _serial = TEST_GLOBAL_LOCK.lock().unwrap();
         let (bar, shared, renderer) = test_bar(25);
         let mut sink = bar.document_sink();
-        sink(&streamed(10));
+        sink(&streamed(10)).unwrap();
         sink(&crate::DocumentEvent::Window(&window_stats(
             0,
             0..10,
             5_000,
             500_000,
-        )));
+        )))
+        .unwrap();
         {
             let g = lock(&shared.state);
             assert_eq!(g.current, "page 10/25, window 1/3, 10.0 tok/s");
@@ -1070,13 +1072,14 @@ mod tests {
             "page 10/25, window 1/3, 10.0 tok/s",
             "the line keeps reporting the windows"
         );
-        sink(&streamed(25));
+        sink(&streamed(25)).unwrap();
         sink(&crate::DocumentEvent::Window(&window_stats(
             2,
             20..25,
             1_000,
             100_000,
-        )));
+        )))
+        .unwrap();
         assert_eq!(
             lock(&shared.state).current,
             "page 25/25, window 3/3, 10.0 tok/s",

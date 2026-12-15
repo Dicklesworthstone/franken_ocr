@@ -526,8 +526,89 @@ where
 
 /// Boxed streaming sink for document decodes (bd-2z0y, U2-D5): called with
 /// each [`DocumentEvent`] as the decode reaches it. `Send` because the pass
-/// runs on the engine's blocking pool.
-pub type DocumentSink = Box<dyn FnMut(&DocumentEvent<'_>) + Send>;
+/// runs on the engine's blocking pool. Returning an error stops delivery and
+/// decoding; the original error is returned to the caller. Callbacks must
+/// return and must not start another OCR forward.
+pub type DocumentSink = Box<dyn FnMut(&DocumentEvent<'_>) -> FocrResult<()> + Send>;
+
+/// Observes a document's next rasterized item before preprocessing it. An
+/// error stops the source walk immediately, including for a skipped raster.
+pub type DocumentItemSink = Box<dyn FnMut(&page_source::PageItem) -> FocrResult<()> + Send>;
+
+/// Both document callbacks share one lifetime: finishing the public call
+/// joins any callback in progress and retires both before returning. A worker
+/// stuck outside a callback can later unwind, but cannot call the consumer.
+#[cfg(feature = "native")]
+struct DocumentDelivery {
+    callbacks: Mutex<Option<DocumentCallbacks>>,
+}
+
+#[cfg(feature = "native")]
+struct DocumentCallbacks {
+    on_item: DocumentItemSink,
+    on_event: Option<DocumentSink>,
+    failure: Option<FocrError>,
+}
+
+#[cfg(feature = "native")]
+impl DocumentDelivery {
+    fn new(on_item: DocumentItemSink, on_event: Option<DocumentSink>) -> Self {
+        Self {
+            callbacks: Mutex::new(Some(DocumentCallbacks {
+                on_item,
+                on_event,
+                failure: None,
+            })),
+        }
+    }
+
+    fn deliver(
+        &self,
+        call: impl FnOnce(&mut DocumentCallbacks) -> FocrResult<()>,
+    ) -> FocrResult<()> {
+        let mut slot = self
+            .callbacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let callbacks = slot.as_mut().ok_or(FocrError::Cancelled)?;
+        if callbacks.failure.is_some() {
+            return Err(FocrError::Cancelled);
+        }
+        if let Err(error) = call(callbacks) {
+            // Keep the exact error for the public caller, even if the stage
+            // timeout has already won its race with this active callback.
+            // Cancelled is only the worker's unwind signal here.
+            callbacks.failure = Some(error);
+            return Err(FocrError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn item(&self, item: &page_source::PageItem) -> FocrResult<()> {
+        self.deliver(|callbacks| (callbacks.on_item)(item))
+    }
+
+    fn event(&self, event: &DocumentEvent<'_>) -> FocrResult<()> {
+        self.deliver(|callbacks| match &mut callbacks.on_event {
+            Some(sink) => sink(event),
+            None => Ok(()),
+        })
+    }
+
+    fn finish<T>(&self, outcome: FocrResult<T>) -> FocrResult<T> {
+        // Taking the callbacks under their delivery lock both waits for an
+        // active callback and seals the gate. Drop their captures afterwards.
+        let callbacks = self
+            .callbacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match callbacks.and_then(|mut callbacks| callbacks.failure.take()) {
+            Some(error) => Err(error),
+            None => outcome,
+        }
+    }
+}
 
 /// Receives an independent batch input's completed result and its own metadata.
 /// Called synchronously on the engine's blocking worker before another group
@@ -1102,11 +1183,12 @@ impl OcrEngine {
     ///     &OcrEngine::model_path(),
     ///     source,
     ///     &DocumentOptions::default(),
-    ///     Box::new(|_| {}),
+    ///     Box::new(|_| Ok(())),
     ///     Some(Box::new(|event| {
     ///         if let DocumentEvent::Page(page) = event {
     ///             eprintln!("page {} done", page.index);
     ///         }
+    ///         Ok(())
     ///     })),
     /// )?;
     /// println!("{}", document.markdown);
@@ -1116,24 +1198,33 @@ impl OcrEngine {
     ///
     /// # Errors
     /// As [`crate::native_engine::OcrModel::recognize_document`], plus the
-    /// model's load errors.
+    /// model's load errors. Either callback's first error ends the run and is
+    /// returned unchanged. Before returning, including after a stage timeout,
+    /// this method waits for any active callback and retires both callbacks.
+    /// A callback must return and must not reenter OCR on this engine.
     pub fn recognize_document(
         &self,
         model_path: &Path,
         mut source: page_source::PageSource,
         options: &DocumentOptions,
-        mut on_item: Box<dyn FnMut(&page_source::PageItem) + Send>,
+        on_item: DocumentItemSink,
         on_event: Option<DocumentSink>,
     ) -> FocrResult<DocumentResult> {
         let model = self.model_at(model_path)?;
         let budget = Self::forward_budget(&model, source.len());
         let options = options.clone();
-        self.run_blocking_stage_with_budget("forward-multi-page", budget, move || match on_event {
-            Some(mut sink) => {
-                model.recognize_document(&mut source, &options, &mut *on_item, Some(&mut *sink))
-            }
-            None => model.recognize_document(&mut source, &options, &mut *on_item, None),
-        })
+        let has_events = on_event.is_some();
+        let delivery = Arc::new(DocumentDelivery::new(on_item, on_event));
+        let worker_delivery = Arc::clone(&delivery);
+        let outcome =
+            self.run_blocking_stage_with_budget("forward-multi-page", budget, move || {
+                let mut item = |item: &page_source::PageItem| worker_delivery.item(item);
+                let mut event = |event: &DocumentEvent<'_>| worker_delivery.event(event);
+                let on_event = has_events
+                    .then_some(&mut event as &mut dyn FnMut(&DocumentEvent<'_>) -> FocrResult<()>);
+                model.recognize_document(&mut source, &options, &mut item, on_event)
+            });
+        delivery.finish(outcome)
     }
 
     /// Read `source` one page at a time with the model at `model_path`, each
@@ -1245,6 +1336,141 @@ impl OcrEngine {
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
+
+    fn delivery_test_item() -> page_source::PageItem {
+        page_source::PageItem {
+            index: 0,
+            source_page: 1,
+            half: None,
+            raster: Err(FocrError::InputDecode("test raster".into())),
+            walk: page_source::WalkCursor {
+                next: 1,
+                held: false,
+            },
+        }
+    }
+
+    fn delivery_test_event() -> DocumentEvent<'static> {
+        DocumentEvent::Page(StreamedPage {
+            index: 1,
+            body: "page one",
+            page: None,
+        })
+    }
+
+    #[test]
+    fn document_delivery_keeps_the_first_error_and_retires_both_sinks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for fail_in_item in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let items = Arc::clone(&calls);
+            let events = Arc::clone(&calls);
+            let delivery = DocumentDelivery::new(
+                Box::new(move |_| {
+                    items.fetch_add(1, Ordering::SeqCst);
+                    Err(FocrError::Usage("item output failed".into()))
+                }),
+                Some(Box::new(move |_| {
+                    events.fetch_add(1, Ordering::SeqCst);
+                    Err(FocrError::Usage("page output failed".into()))
+                })),
+            );
+            let first = if fail_in_item {
+                delivery.item(&delivery_test_item())
+            } else {
+                delivery.event(&delivery_test_event())
+            };
+            assert!(matches!(first, Err(FocrError::Cancelled)));
+            assert!(matches!(
+                delivery.item(&delivery_test_item()),
+                Err(FocrError::Cancelled)
+            ));
+            assert!(matches!(
+                delivery.event(&delivery_test_event()),
+                Err(FocrError::Cancelled)
+            ));
+            let error = delivery
+                .finish::<()>(Err(FocrError::Timeout("stage timeout".into())))
+                .expect_err("the sink failure wins a concurrent stage timeout");
+            let FocrError::Usage(message) = error else {
+                panic!("the original callback error must survive: {error:?}");
+            };
+            assert_eq!(
+                message,
+                if fail_in_item {
+                    "item output failed"
+                } else {
+                    "page output failed"
+                }
+            );
+            assert!(delivery.item(&delivery_test_item()).is_err());
+            assert!(delivery.event(&delivery_test_event()).is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn document_delivery_retirement_joins_an_active_callback() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let delivery = Arc::new(DocumentDelivery::new(
+            Box::new(|_| Ok(())),
+            Some(Box::new(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })),
+        ));
+        let worker_delivery = Arc::clone(&delivery);
+        let worker = std::thread::spawn(move || worker_delivery.event(&delivery_test_event()));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let retiring = Arc::clone(&delivery);
+        let (starting_tx, starting_rx) = std::sync::mpsc::channel();
+        let (retired_tx, retired_rx) = std::sync::mpsc::channel();
+        let retire = std::thread::spawn(move || {
+            starting_tx.send(()).unwrap();
+            retiring.finish(Ok(())).unwrap();
+            retired_tx.send(()).unwrap();
+        });
+        starting_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            retired_rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        retired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        retire.join().unwrap();
+        assert!(delivery.item(&delivery_test_item()).is_err());
+        assert!(delivery.event(&delivery_test_event()).is_err());
+    }
+
+    #[test]
+    fn document_delivery_rejects_a_worker_released_after_timeout() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let delivery = Arc::new(DocumentDelivery::new(
+            Box::new(|_| panic!("late item callback")),
+            Some(Box::new(|_| panic!("late event callback"))),
+        ));
+        let worker_delivery = Arc::clone(&delivery);
+        let worker = std::thread::spawn(move || {
+            release_rx.recv().unwrap();
+            assert!(matches!(
+                worker_delivery.item(&delivery_test_item()),
+                Err(FocrError::Cancelled)
+            ));
+            assert!(matches!(
+                worker_delivery.event(&delivery_test_event()),
+                Err(FocrError::Cancelled)
+            ));
+        });
+        assert!(matches!(
+            delivery.finish::<()>(Err(FocrError::Timeout("stage timeout".into()))),
+            Err(FocrError::Timeout(_))
+        ));
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+    }
 
     fn log_line(test: &str, phase: &str, outcome: &str, extra: &str) {
         eprintln!(

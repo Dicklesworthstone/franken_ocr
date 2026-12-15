@@ -357,7 +357,7 @@ A document parse, using the pages of a PDF:
 use std::path::Path;
 
 use franken_ocr::page_source::PageSource;
-use franken_ocr::{DocumentOptions, FocrResult, OcrEngine};
+use franken_ocr::{DocumentEvent, DocumentOptions, FocrResult, OcrEngine};
 
 fn main() -> FocrResult<()> {
     let engine = OcrEngine::new()?;
@@ -366,14 +366,26 @@ fn main() -> FocrResult<()> {
         &OcrEngine::model_path(),
         source,
         &DocumentOptions::default(),
-        Box::new(|_| {}),
-        Some(Box::new(|page| eprintln!("page {} done", page.index))),
+        Box::new(|_| Ok(())),
+        Some(Box::new(|event| {
+            if let DocumentEvent::Page(page) = event {
+                eprintln!("page {} done", page.index);
+            }
+            Ok(())
+        })),
     )?;
     println!("{}", document.markdown);
     eprintln!("{} pages, finish: {}", document.pages.len(), document.finish_reason.as_str());
     Ok(())
 }
 ```
+
+Both document callbacks return `FocrResult<()>`. Returning an error stops the
+document before further page preparation or delivery, so a failed output writer
+can stop expensive recognition immediately. Results already delivered remain the
+consumer's. `OcrEngine` finishes any active callback and prevents later callbacks
+before returning, including on timeout. Callbacks must return and must not start
+another OCR forward; a stage timeout cannot interrupt arbitrary callback code.
 
 Model resolution follows the CLI rules: `FOCR_MODEL_PATH` wins, then the default
 cache location is searched. For path-explicit calls, pass the model artifact

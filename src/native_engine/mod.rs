@@ -659,6 +659,10 @@ pub struct DocumentStats {
     pub vision_encodes: usize,
 }
 
+/// A sequential token callback; a failed delivery stops the decode before
+/// another decoder step is admitted.
+type TokenObserver<'a> = &'a mut dyn FnMut(u32) -> FocrResult<()>;
+
 /// One document decode `pass(retire, budget_floor, ids, observer)`, first
 /// with block retirement as `retire`. If retirement's detector fires
 /// ([`srswa::retire_fallback`]), the pass runs again without retirement,
@@ -667,27 +671,36 @@ pub struct DocumentStats {
 /// (U2-B4, U2-B6). Any other error ends the decode.
 fn decode_with_retire_fallback(
     retire: bool,
-    mut observer: Option<&mut dyn FnMut(u32)>,
+    mut observer: Option<TokenObserver<'_>>,
     mut pass: impl FnMut(
         bool,
         usize,
         &mut Vec<u32>,
-        Option<&mut dyn FnMut(u32)>,
+        Option<TokenObserver<'_>>,
     ) -> FocrResult<DocumentDecode>,
 ) -> FocrResult<DocumentDecode> {
     let mut first = Vec::new();
     // The ids the observer saw: a window's forced prefix is in `first` but
     // never observed.
     let mut observed = 0usize;
+    let mut observer_failed = false;
     let outcome = {
         let mut counting = |id: u32| {
             observed += 1;
             if let Some(f) = observer.as_deref_mut() {
-                f(id);
+                let result = f(id);
+                observer_failed |= result.is_err();
+                return result;
             }
+            Ok(())
         };
         pass(retire, 0, &mut first, Some(&mut counting))
     };
+    // A sink may itself return an error carrying a retirement detector's
+    // cause. It is still a delivery failure, never permission to rerun.
+    if observer_failed {
+        return outcome;
+    }
     let error = match outcome {
         Err(error) if srswa::retire_fallback(&error).is_some() => error,
         done => return done,
@@ -702,8 +715,9 @@ fn decode_with_retire_fallback(
         if seen > observed
             && let Some(f) = observer.as_deref_mut()
         {
-            f(id);
+            f(id)?;
         }
+        Ok(())
     };
     let mut ids = Vec::new();
     // The rerun checks the budget only past the ids already observed, so it
@@ -1526,7 +1540,30 @@ pub fn partial_output(
 
 /// Streaming sink for a document decode (bd-2z0y, U2-D5): called with each
 /// [`DocumentEvent`] as the decode reaches it.
-type DocumentSink<'a> = &'a mut dyn FnMut(&DocumentEvent<'_>);
+type DocumentSink<'a> = &'a mut dyn FnMut(&DocumentEvent<'_>) -> FocrResult<()>;
+
+/// Preserve callback-error provenance across the page iterator: window
+/// preparation treats its own cancellation as a partial result, but a sink's
+/// error (even Cancelled) must stop the call with that exact error.
+#[derive(Debug, thiserror::Error)]
+#[error("document item callback failed: {0}")]
+struct DocumentItemFailure(FocrError);
+
+impl DocumentItemFailure {
+    fn capture(error: FocrError) -> FocrError {
+        FocrError::Other(anyhow::Error::new(Self(error)))
+    }
+
+    fn restore(error: FocrError) -> FocrError {
+        match error {
+            FocrError::Other(error) => match error.downcast::<Self>() {
+                Ok(Self(error)) => error,
+                Err(error) => FocrError::Other(error),
+            },
+            error => error,
+        }
+    }
+}
 
 /// A page body an Unlimited-OCR-2 document decode closed (U2-E3), as it
 /// streams: [`StreamedPage`]'s facts before the page's origin is known.
@@ -2742,8 +2779,8 @@ pub struct StreamedPage<'a> {
     pub page: Option<&'a PageResult>,
 }
 
-/// What a document decode streams as it goes, in order. Streaming never
-/// changes the result.
+/// What a document decode streams as it goes, in order. Successful delivery
+/// leaves the result unchanged; a failed sink stops the document immediately.
 #[derive(Debug, Clone, Copy)]
 pub enum DocumentEvent<'a> {
     /// A page ended (bd-2z0y).
@@ -2973,7 +3010,7 @@ struct WindowedStream<'a> {
 }
 
 impl WindowedStream<'_> {
-    fn add_page(&mut self, page: &checkpoint::JournalPage, body: &str) {
+    fn add_page(&mut self, page: &checkpoint::JournalPage, body: &str) -> FocrResult<()> {
         let result = PageResult {
             window: Some(page.window),
             tokens: page.tokens,
@@ -2991,15 +3028,35 @@ impl WindowedStream<'_> {
                 index: page.run_index,
                 body: body.trim(),
                 page: Some(&result),
-            }));
+            }))?;
         }
         self.pages.push(result);
+        Ok(())
     }
 
-    fn window_ended(&mut self, window: &window::WindowStats) {
+    fn window_ended(&mut self, window: &window::WindowStats) -> FocrResult<()> {
         if let Some(sink) = self.on_event.as_deref_mut() {
-            sink(&DocumentEvent::Window(window));
+            sink(&DocumentEvent::Window(window))?;
         }
+        Ok(())
+    }
+
+    /// Deliver every completed body before advancing its checkpoint. The
+    /// window notification follows that commit, as before; its failure keeps
+    /// this completed boundary and prevents admission of the next window.
+    fn complete_window(
+        &mut self,
+        own: Vec<checkpoint::JournalPage>,
+        window: &window::WindowStats,
+        checkpoint: impl FnOnce(Vec<checkpoint::JournalPage>),
+    ) -> FocrResult<()> {
+        for page in &own {
+            if let Some(body) = &page.body {
+                self.add_page(page, body)?;
+            }
+        }
+        checkpoint(own);
+        self.window_ended(window)
     }
 }
 
@@ -5912,7 +5969,8 @@ impl OcrModel {
     /// body as its `<PAGE>` boundary is crossed in the token stream
     /// (bd-2z0y), or as its window ends, with its [`PageResult`] when the
     /// model splits pages exactly, and each window as it ends
-    /// ([`DocumentEvent`]); it never changes the result.
+    /// ([`DocumentEvent`]). Either callback can stop the run by returning an
+    /// error; no later page is admitted and the error is returned unchanged.
     ///
     /// A document that stops early is a result, not an error: its
     /// `finish_reason` says why and its pages are those it completed. The
@@ -5928,11 +5986,13 @@ impl OcrModel {
     /// * The first page's raster error when no page rasterized.
     /// * A prompt with no room to generate, or any preprocess, vision or
     ///   decode error; v1 also stops with [`FocrError::Cancelled`].
+    /// * The first callback error, including a callback's cancellation or
+    ///   timeout. Callback failures never become a partial-success result.
     pub fn recognize_document(
         &self,
         source: &mut crate::page_source::PageSource,
         options: &DocumentOptions,
-        on_item: &mut dyn FnMut(&crate::page_source::PageItem),
+        on_item: &mut dyn FnMut(&crate::page_source::PageItem) -> FocrResult<()>,
         on_event: Option<DocumentSink<'_>>,
     ) -> FocrResult<DocumentResult> {
         multi_page_route(self.arch())?;
@@ -5979,7 +6039,9 @@ impl OcrModel {
         let mut first_error: Option<FocrError> = None;
         let mut pages = std::iter::from_fn(|| {
             for item in source.by_ref() {
-                on_item(&item);
+                if let Err(error) = on_item(&item) {
+                    return Some(Err(DocumentItemFailure::capture(error)));
+                }
                 // A caller can request shutdown from the page observer, or
                 // the rasterizer can stop at its own checkpoint. Neither is
                 // a damaged page to skip, and no later page should be read.
@@ -6021,16 +6083,18 @@ impl OcrModel {
         });
         let mut on_event = on_event;
         let parsed = match plan {
-            DocumentPlan::OnePass => {
-                DocumentParse::OnePass(pages.by_ref().collect::<FocrResult<Vec<_>>>()?)
-            }
+            DocumentPlan::OnePass => pages
+                .by_ref()
+                .collect::<FocrResult<Vec<_>>>()
+                .map(DocumentParse::OnePass),
             DocumentPlan::Windows(window) => {
                 let sink = on_event
                     .as_mut()
                     .map(|sink| &mut **sink as DocumentSink<'_>);
-                self.parse_windowed(&mut pages, window, &read, resumed, run.as_mut(), sink)?
+                self.parse_windowed(&mut pages, window, &read, resumed, run.as_mut(), sink)
             }
-        };
+        }
+        .map_err(DocumentItemFailure::restore)?;
         let (document, windows) = match parsed {
             DocumentParse::OnePass(pres) => {
                 if pres.is_empty() {
@@ -6210,14 +6274,16 @@ impl OcrModel {
             pages: Vec::new(),
             on_event,
         };
-        let from = resumed.map(|resumed| {
+        let from = if let Some(resumed) = resumed {
             for page in &resumed.pages {
                 if let Some(body) = &page.body {
-                    stream.add_page(page, body);
+                    stream.add_page(page, body)?;
                 }
             }
-            resumed.from
-        });
+            Some(resumed.from)
+        } else {
+            None
+        };
         let mut sink = |record: &window::WindowRecord,
                         boundary: Option<&window::WindowBoundary<'_>>| {
             let w = &record.stats;
@@ -6235,15 +6301,11 @@ impl OcrModel {
                     finish: record.finish.get(k).copied(),
                 })
                 .collect();
-            for page in &own {
-                if let Some(body) = &page.body {
-                    stream.add_page(page, body);
+            stream.complete_window(own, w, |own| {
+                if let (Some(run), Some(boundary)) = (run.as_deref_mut(), boundary) {
+                    run.window_end(own, record, boundary, &read[boundary.next_page()]);
                 }
-            }
-            if let (Some(run), Some(boundary)) = (run.as_deref_mut(), boundary) {
-                run.window_end(own, record, boundary, &read[boundary.next_page()]);
-            }
-            stream.window_ended(w);
+            })
         };
         let _admission = forward_admission().acquire();
         let decoded =
@@ -6354,8 +6416,9 @@ impl OcrModel {
                         index: page.index,
                         body: page.body,
                         page: Some(&result),
-                    }));
+                    }))?;
                 }
+                Ok(())
             };
             let decoded = self.decode_document(&pres, Some(&mut closed))?;
             return Ok(DocumentPages::joined(frame.token_pages(&decoded)));
@@ -6444,7 +6507,7 @@ impl OcrModel {
                         index,
                         body,
                         page: None,
-                    }));
+                    }))
                 };
                 let mut observer = |id: u32| {
                     seen += 1;
@@ -6452,8 +6515,9 @@ impl OcrModel {
                     // decode reports it.
                     let _ = decoder.push(tok, id, &mut text);
                     if seen.is_multiple_of(STREAM_CHECK_EVERY) {
-                        stream.feed(&text, &mut on_body);
+                        stream.try_feed(&text, &mut on_body)?;
                     }
+                    Ok(())
                 };
                 let generated = self.generate_with_observer(
                     inputs_embeds,
@@ -6466,8 +6530,8 @@ impl OcrModel {
                 // stripped, exactly as finalize_multi strips it before split).
                 decoder.flush(&mut text);
                 let text = postprocess::strip_eos(&text);
-                stream.feed(&text, &mut on_body);
-                stream.finish(&text, &mut on_body);
+                stream.try_feed(&text, &mut on_body)?;
+                stream.try_finish(&text, &mut on_body)?;
                 generated
             }
         };
@@ -6514,7 +6578,7 @@ impl OcrModel {
     fn decode_document(
         &self,
         pres: &[Preprocessed],
-        mut on_page: Option<&mut dyn FnMut(&ClosedPage<'_>)>,
+        mut on_page: Option<&mut dyn FnMut(&ClosedPage<'_>) -> FocrResult<()>>,
     ) -> FocrResult<DecodedDocument> {
         let Some(paging) = self.arch().decode_contract().pages else {
             return Err(FocrError::Other(anyhow::anyhow!(
@@ -6566,7 +6630,7 @@ impl OcrModel {
             // The decode loop's rule for a page a marker closes.
             let finish = forced_finish(&mirror).unwrap_or(PageFinish::Marker);
             mirror.observe(id);
-            stream.push(id, |index, body, tokens| {
+            stream.try_push(id, |index, body, tokens| {
                 elapsed.push(since);
                 opened = Some(now);
                 if let Some(sink) = on_page.as_deref_mut() {
@@ -6576,9 +6640,10 @@ impl OcrModel {
                         tokens,
                         finish,
                         elapsed: since,
-                    });
+                    })?;
                 }
-            });
+                Ok(())
+            })
         };
         let decode = self.generate_document(
             &inputs_embeds,
@@ -6597,7 +6662,7 @@ impl OcrModel {
             // A document's guard closes pages, never the decode.
             FinishReason::Runaway => PageFinish::Runaway,
         };
-        stream.finish(|index, body, tokens| {
+        stream.try_finish(|index, body, tokens| -> FocrResult<()> {
             elapsed.push(since);
             if let Some(sink) = on_page.as_deref_mut() {
                 sink(&ClosedPage {
@@ -6606,9 +6671,10 @@ impl OcrModel {
                     tokens,
                     finish: last,
                     elapsed: since,
-                });
+                })?;
             }
-        });
+            Ok(())
+        })?;
         let split =
             postprocess::split_pages_by_token(tok, &decode.ids, paging.marker_id, pres.len())?;
         let mut stats = decode.stats;
@@ -6761,7 +6827,7 @@ impl OcrModel {
         prompt_ids: &[u32],
         params: &DecodeParams,
         deadline: Option<Instant>,
-        observer: Option<&mut dyn FnMut(u32)>,
+        observer: Option<TokenObserver<'_>>,
     ) -> FocrResult<DocumentDecode> {
         let precision = DocumentPrecision::from_env()?;
         decode_with_retire_fallback(
@@ -6814,7 +6880,7 @@ impl OcrModel {
         params: &DecodeParams,
         pass: DocumentPass,
         ids: &mut Vec<u32>,
-        observer: Option<&mut dyn FnMut(u32)>,
+        observer: Option<TokenObserver<'_>>,
     ) -> FocrResult<DocumentDecode> {
         let Some(paging) = self.arch().decode_contract().pages else {
             return Err(FocrError::Other(anyhow::anyhow!(
@@ -6922,7 +6988,7 @@ impl OcrModel {
         mut logits: Mat,
         guard: &mut sampler::PageGuard,
         ids: &mut Vec<u32>,
-        mut observer: Option<&mut dyn FnMut(u32)>,
+        mut observer: Option<TokenObserver<'_>>,
     ) -> FocrResult<(FinishReason, DocumentStats)> {
         let DocumentLoop {
             params,
@@ -6992,7 +7058,7 @@ impl OcrModel {
             }
             progress::emit("decode", (ids.len() - forced_prefix) as u64, room as u64);
             if let Some(f) = observer.as_deref_mut() {
-                f(id);
+                f(id)?;
             }
             // MU:1183-1185: the row just emitted sits at prompt_len + len − 1.
             if prompt_len + ids.len() >= params.max_positions {
@@ -8404,7 +8470,7 @@ impl OcrModel {
         inputs_embeds: Mat,
         prompt_ids: &[u32],
         params: &sampler::DecodeParams,
-        observer: Option<&mut dyn FnMut(u32)>,
+        observer: Option<TokenObserver<'_>>,
         guard_default: bool,
     ) -> FocrResult<Vec<u32>> {
         // One controller instance per decode invocation. An unarmed guard is a
@@ -8484,7 +8550,7 @@ impl OcrModel {
         inputs_embeds: Mat,
         prompt_ids: &[u32],
         params: &sampler::DecodeParams,
-        mut observer: Option<&mut dyn FnMut(u32)>,
+        mut observer: Option<TokenObserver<'_>>,
         runaway_guard: &mut sampler::RunawayGuard,
     ) -> FocrResult<Vec<u32>> {
         timing_log(&format!("precision {}", precision.name()));
@@ -8544,7 +8610,7 @@ impl OcrModel {
             // hook is a relaxed atomic load when no sink is installed.
             progress::emit("decode", emitted.len() as u64, params.max_length as u64);
             if let Some(f) = observer.as_deref_mut() {
-                f(step.token_id);
+                f(step.token_id)?;
             }
             // A runaway ends the decode too, keeping its text (bd-gftg).
             if step.is_eos || runaway_guard.stops_after_emit(&emitted, false) {
@@ -8602,7 +8668,7 @@ impl OcrModel {
         inputs_embeds: Mat,
         prompt_ids: &[u32],
         params: &sampler::DecodeParams,
-        mut observer: Option<&mut dyn FnMut(u32)>,
+        mut observer: Option<TokenObserver<'_>>,
         runaway_guard: &mut sampler::RunawayGuard,
     ) -> FocrResult<Vec<u32>> {
         self.require_full_int8_authorization()?;
@@ -8705,7 +8771,7 @@ impl OcrModel {
             // hook is a relaxed atomic load when no sink is installed.
             progress::emit("decode", emitted.len() as u64, params.max_length as u64);
             if let Some(f) = observer.as_deref_mut() {
-                f(step.token_id);
+                f(step.token_id)?;
             }
             // A runaway ends the decode too, keeping its text (bd-gftg).
             if step.is_eos || runaway_guard.stops_after_emit(&emitted, false) {
@@ -8964,7 +9030,7 @@ impl OcrModel {
         mut inputs_embeds: Mat,
         prompt_ids: &[u32],
         params: &sampler::DecodeParams,
-        mut observer: Option<&mut dyn FnMut(u32)>,
+        mut observer: Option<TokenObserver<'_>>,
         runaway_guard: &mut sampler::RunawayGuard,
     ) -> FocrResult<Vec<u32>> {
         let hidden_dim = inputs_embeds.cols;
@@ -9001,7 +9067,7 @@ impl OcrModel {
             // hook is a relaxed atomic load when no sink is installed.
             progress::emit("decode", emitted.len() as u64, params.max_length as u64);
             if let Some(f) = observer.as_deref_mut() {
-                f(step.token_id);
+                f(step.token_id)?;
             }
             // A runaway ends the decode too, keeping its text (bd-gftg).
             if step.is_eos || runaway_guard.stops_after_emit(&emitted, false) {
@@ -12124,6 +12190,218 @@ mod tests {
     }
 
     #[test]
+    fn document_item_failure_stops_before_preprocessing_and_preserves_its_kind() {
+        for model_id in [
+            model_arch::UNLIMITED_OCR_V1_ID,
+            model_arch::UNLIMITED_OCR_V2_ID,
+        ] {
+            let model = OcrModel::assemble(
+                PathBuf::from("<document-item-failure-test>"),
+                SidecarBundle::default(),
+                model_arch::arch_by_id(model_id).unwrap(),
+                Weights::default(),
+                None,
+            );
+            let windows = if model.decodes_windows() {
+                vec![PageWindow::Off, PageWindow::Pages(3)]
+            } else {
+                vec![PageWindow::Off]
+            };
+            for window in windows {
+                for bad_raster in [false, true] {
+                    for error in [
+                        FocrError::Cancelled,
+                        FocrError::Timeout("callback deadline".into()),
+                        FocrError::Usage("output cannot be saved".into()),
+                    ] {
+                        let expected_kind = std::mem::discriminant(&error);
+                        let expected_message = error.to_string();
+                        let mut error = Some(error);
+                        let mut source = if bad_raster {
+                            crate::page_source::PageSource::images(vec![
+                                PathBuf::from(
+                                    "/nonexistent/focr_callback_raster.png"
+                                );
+                                5
+                            ])
+                            .unwrap()
+                        } else {
+                            crate::page_source::PageSource::rasters(vec![
+                                image::DynamicImage::new_rgb8(4, 4);
+                                5
+                            ])
+                            .unwrap()
+                        };
+                        let mut seen = Vec::new();
+                        let actual = model
+                            .recognize_document(
+                                &mut source,
+                                &DocumentOptions::default().page_window(window),
+                                &mut |item| {
+                                    seen.push(item.source_page);
+                                    Err(error.take().expect("called once"))
+                                },
+                                Some(&mut |_| panic!("no page was admitted")),
+                            )
+                            .expect_err("callback failure is never partial success");
+                        assert_eq!(std::mem::discriminant(&actual), expected_kind);
+                        assert_eq!(actual.to_string(), expected_message);
+                        assert_eq!(seen, [1]);
+                        assert_eq!(source.unread(), 4);
+                        assert_eq!(source.page_map().len(), 1);
+                        assert!(model.take_last_decode().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    fn document_delivery_window() -> (Vec<checkpoint::JournalPage>, window::WindowStats) {
+        let pages = (1..=3)
+            .map(|index| checkpoint::JournalPage {
+                run_index: index,
+                window: 0,
+                read: checkpoint::ReadPage {
+                    origin: PageOrigin {
+                        source_page: index,
+                        half: None,
+                    },
+                    size: (4, 4),
+                    walk: crate::page_source::WalkCursor {
+                        next: index,
+                        held: false,
+                    },
+                    skipped: Vec::new(),
+                },
+                body: Some(format!("page {index}")),
+                tokens: Some(1),
+                finish: Some(PageFinish::Marker),
+            })
+            .collect();
+        let window = window::WindowStats {
+            index: 0,
+            pages: 0..3,
+            lookahead: true,
+            reused: false,
+            fallback_reason: None,
+            straddle: false,
+            prefill_tokens: 10,
+            copied_rows: 0,
+            forced_tokens: 0,
+            generated_tokens: 6,
+            finish: FinishReason::Stop,
+            kv_bytes_peak: 0,
+            rss_bytes_peak: None,
+            retire_fallbacks: 0,
+            elapsed_ms: 1,
+        };
+        (pages, window)
+    }
+
+    #[test]
+    fn window_page_sink_failure_prevents_later_pages_and_checkpoint() {
+        let (pages, window) = document_delivery_window();
+        let mut seen = Vec::new();
+        let mut sink = |event: &DocumentEvent<'_>| match event {
+            DocumentEvent::Page(page) => {
+                seen.push(page.index);
+                if page.index == 2 {
+                    Err(FocrError::Usage("page output failed".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            DocumentEvent::Window(_) => panic!("failed window cannot be announced"),
+        };
+        let mut stream = WindowedStream {
+            model_id: model_arch::UNLIMITED_OCR_V2_ID,
+            pages: Vec::new(),
+            on_event: Some(&mut sink),
+        };
+        let mut checkpoints = 0;
+        let error = stream
+            .complete_window(pages, &window, |_| checkpoints += 1)
+            .unwrap_err();
+        assert!(matches!(error, FocrError::Usage(ref why) if why == "page output failed"));
+        assert_eq!(stream.pages.len(), 1, "only accepted bodies are collected");
+        assert_eq!(checkpoints, 0);
+        assert_eq!(seen, [1, 2]);
+    }
+
+    #[test]
+    fn window_sink_failure_preserves_the_completed_checkpoint() {
+        let (pages, window) = document_delivery_window();
+        let checkpointed = std::cell::Cell::new(false);
+        let mut seen = Vec::new();
+        let mut sink = |event: &DocumentEvent<'_>| match event {
+            DocumentEvent::Page(page) => {
+                assert!(!checkpointed.get());
+                seen.push(page.index);
+                Ok(())
+            }
+            DocumentEvent::Window(_) => {
+                assert!(
+                    checkpointed.get(),
+                    "window events follow the durable boundary"
+                );
+                Err(FocrError::Timeout("window sink deadline".into()))
+            }
+        };
+        let mut stream = WindowedStream {
+            model_id: model_arch::UNLIMITED_OCR_V2_ID,
+            pages: Vec::new(),
+            on_event: Some(&mut sink),
+        };
+        let error = stream
+            .complete_window(pages, &window, |_| checkpointed.set(true))
+            .unwrap_err();
+        assert!(matches!(error, FocrError::Timeout(ref why) if why == "window sink deadline"));
+        assert_eq!(stream.pages.len(), 3);
+        assert!(checkpointed.get());
+        assert_eq!(seen, [1, 2, 3]);
+    }
+
+    #[test]
+    fn resumed_page_sink_failure_stops_replay_before_any_new_input() {
+        let model = OcrModel::assemble(
+            PathBuf::from("<document-replay-failure-test>"),
+            SidecarBundle::default(),
+            model_arch::arch_by_id(model_arch::UNLIMITED_OCR_V2_ID).unwrap(),
+            Weights::default(),
+            None,
+        );
+        let (pages, _) = document_delivery_window();
+        let resumed = checkpoint::Resumed {
+            pages,
+            carried: None,
+            from: window::WindowResume::recompute(window::WindowedDocument::empty()),
+            recomputed: true,
+        };
+        let mut source = std::iter::from_fn(|| -> Option<FocrResult<Preprocessed>> {
+            panic!("failed replay must not read a new page")
+        });
+        let mut seen = Vec::new();
+        let error = model
+            .parse_windowed(
+                &mut source,
+                3,
+                &std::cell::RefCell::new(Vec::new()),
+                Some(resumed),
+                None,
+                Some(&mut |event| {
+                    if let DocumentEvent::Page(page) = event {
+                        seen.push(page.index);
+                    }
+                    Err(FocrError::Cancelled)
+                }),
+            )
+            .err()
+            .expect("replayed output failure must escape");
+        assert!(matches!(error, FocrError::Cancelled));
+        assert_eq!(seen, [1]);
+    }
+
+    #[test]
     fn cancelled_document_raster_stops_the_source_and_keeps_expected_pages() {
         let model = OcrModel::assemble(
             PathBuf::from("<cancelled-raster-test>"),
@@ -12138,7 +12416,10 @@ mod tests {
             .recognize_document(
                 &mut source,
                 &DocumentOptions::default().page_window(PageWindow::Pages(3)),
-                &mut |item| observed.push(item.source_page),
+                &mut |item| {
+                    observed.push(item.source_page);
+                    Ok(())
+                },
                 Some(&mut |_| panic!("no window or page decoded")),
             )
             .expect("cancellation is a partial document result");
@@ -12196,7 +12477,10 @@ mod tests {
             let result = model.recognize_document(
                 &mut source,
                 &DocumentOptions::default().page_window(PageWindow::Pages(3)),
-                &mut |_| crate::request_shutdown(),
+                &mut |_| {
+                    crate::request_shutdown();
+                    Ok(())
+                },
                 Some(&mut |_| panic!("no window or page decoded")),
             );
             crate::reset_shutdown();
@@ -12246,7 +12530,7 @@ mod tests {
         }
         let options = DocumentOptions::default();
         let document = |source: &mut crate::page_source::PageSource, options: &DocumentOptions| {
-            model.recognize_document(source, options, &mut |_| {}, None)
+            model.recognize_document(source, options, &mut |_| Ok(()), None)
         };
         let files = |count: usize| {
             crate::page_source::PageSource::images(vec![missing.to_path_buf(); count])
@@ -12276,7 +12560,7 @@ mod tests {
             .recognize_document(
                 &mut source,
                 &options,
-                &mut |_| {},
+                &mut |_| Ok(()),
                 Some(&mut |_: &DocumentEvent<'_>| panic!("no page decodes")),
             )
             .expect_err("no weights");
@@ -12305,7 +12589,7 @@ mod tests {
         ));
         let mut source = files(1);
         assert!(matches!(
-            v1.recognize_document(&mut source, &options, &mut |_| {}, None),
+            v1.recognize_document(&mut source, &options, &mut |_| Ok(()), None),
             Err(FocrError::InputDecode(_))
         ));
     }
@@ -13623,12 +13907,56 @@ mod tests {
         ))
     }
 
-    /// U2-B6: the retirement fallback. A synthetic pass whose detector fires
-    /// on its third id with retirement on runs again without it; the
-    /// observer sees each id once, in order, and the decode counts one
-    /// fallback. A pass without retirement, or one that ends on another
-    /// error, runs once; a rerun that departs from the first pass's ids is an
-    /// error.
+    /// A delivery failure must never be interpreted as a decoder fallback,
+    /// even when the sink's error happens to carry the detector's type.
+    #[test]
+    fn document_token_sink_errors_never_trigger_retirement_replay() {
+        let errors = [
+            FocrError::Cancelled,
+            FocrError::Timeout("token sink deadline".into()),
+            FocrError::Other(anyhow::Error::new(srswa::RetireFallback {
+                q_pos: 700,
+                query_page: 1,
+                open: srswa::OpenRow::NoRemoteAllowed,
+                dead_blocks: 4,
+            })),
+        ];
+        for error in errors {
+            let expected_kind = std::mem::discriminant(&error);
+            let expected_message = error.to_string();
+            let mut error = Some(error);
+            let mut passes = 0;
+            let mut emitted = Vec::new();
+            let mut observer = |_id| Err(error.take().expect("sink invoked once"));
+            let actual = decode_with_retire_fallback(
+                true,
+                Some(&mut observer),
+                |_, _, out, mut observer| {
+                    passes += 1;
+                    for id in [10, 11, 12] {
+                        out.push(id);
+                        emitted.push(id);
+                        if let Some(sink) = observer.as_deref_mut() {
+                            sink(id)?;
+                        }
+                    }
+                    Ok(DocumentDecode {
+                        ids: out.clone(),
+                        finish_reason: FinishReason::Stop,
+                        stats: DocumentStats::default(),
+                    })
+                },
+            )
+            .unwrap_err();
+            assert_eq!(std::mem::discriminant(&actual), expected_kind);
+            assert_eq!(actual.to_string(), expected_message);
+            assert_eq!(passes, 1, "delivery failures cannot replay a pass");
+            assert_eq!(emitted, [10], "no token after the failed delivery");
+        }
+    }
+
+    /// U2-B6: a synthetic detector fires on its third id, then the decode
+    /// reruns without retirement. The observer sees each id once, in order.
     #[test]
     fn retire_fallback_reruns_the_document_unretired_once() {
         use crate::tokenizer::special::PAGE;
@@ -13653,7 +13981,10 @@ mod tests {
         let run = |retire: bool, fire_at: Option<usize>, rerun: &[u32], cancel: bool| {
             let mut calls = Vec::new();
             let mut seen = Vec::new();
-            let mut observer = |id: u32| seen.push(id);
+            let mut observer = |id: u32| {
+                seen.push(id);
+                Ok(())
+            };
             let result = decode_with_retire_fallback(
                 retire,
                 Some(&mut observer),
@@ -13664,7 +13995,7 @@ mod tests {
                     for (k, &id) in emit.iter().enumerate() {
                         out.push(id);
                         if let Some(f) = obs.as_deref_mut() {
-                            f(id);
+                            f(id)?;
                         }
                         if retire && fire_at == Some(k + 1) {
                             return Err(fired());
@@ -13841,11 +14172,13 @@ mod tests {
             let mut events: Vec<(usize, String, usize, PageFinish)> = Vec::new();
             let mut sink = |p: &ClosedPage<'_>| {
                 events.push((p.index, p.body.to_string(), p.tokens, p.finish));
+                Ok(())
             };
             let decoded = model
                 .decode_document(
                     &pres,
-                    stream.then_some(&mut sink as &mut dyn FnMut(&ClosedPage<'_>)),
+                    stream
+                        .then_some(&mut sink as &mut dyn FnMut(&ClosedPage<'_>) -> FocrResult<()>),
                 )
                 .expect("the document decodes");
             let split = &decoded.split;
@@ -14354,7 +14687,8 @@ mod tests {
             model.document_page(img)
         });
         let mut sink = |record: &window::WindowRecord, _: Option<&window::WindowBoundary<'_>>| {
-            bodies.push(record.bodies.clone())
+            bodies.push(record.bodies.clone());
+            Ok(())
         };
         model
             .decode_document_windowed(&mut pages, opts, Some(&mut sink))

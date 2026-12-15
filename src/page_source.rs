@@ -735,16 +735,26 @@ impl PageSource {
         &mut self,
         mut read: impl FnMut(DynamicImage) -> FocrResult<T>,
         observer: &mut dyn FnMut(PageEvent<'_>),
-        decide: impl FnMut(PageStep, &T) -> PageDecision,
+        mut decide: impl FnMut(PageStep, &T) -> PageDecision,
     ) -> FocrResult<(PagesRead<T>, Option<PageStep>)> {
-        self.read_pages_while_at(|_, image| read(image), observer, decide)
+        self.read_pages_while_at(
+            |_, image| read(image),
+            &mut |event| {
+                observer(event);
+                Ok(())
+            },
+            |step, value| Ok(decide(step, value)),
+        )
     }
 
+    /// Delivery errors belong to the consumer, not to an input page. Propagate
+    /// them before advancing the source, even when their error kind would
+    /// otherwise allow skipping a damaged raster or keeping a cancelled prefix.
     pub(crate) fn read_pages_while_at<T>(
         &mut self,
         mut read: impl FnMut(PageStep, DynamicImage) -> FocrResult<T>,
-        observer: &mut dyn FnMut(PageEvent<'_>),
-        mut decide: impl FnMut(PageStep, &T) -> PageDecision,
+        observer: &mut dyn FnMut(PageEvent<'_>) -> FocrResult<()>,
+        mut decide: impl FnMut(PageStep, &T) -> FocrResult<PageDecision>,
     ) -> FocrResult<(PagesRead<T>, Option<PageStep>)> {
         let mut pages = Vec::new();
         let mut skipped = Vec::new();
@@ -759,12 +769,12 @@ impl PageSource {
                 source_page: item.source_page,
                 half: item.half,
             };
-            observer(PageEvent::Started(step));
+            observer(PageEvent::Started(step))?;
             match item.raster.and_then(|image| read(step, image)) {
                 Ok(value) => {
                     let duration = started.elapsed();
                     any_read = true;
-                    let decision = decide(step, &value);
+                    let decision = decide(step, &value)?;
                     if decision.include {
                         pages.push(PageRead {
                             source_page: step.source_page,
@@ -773,7 +783,7 @@ impl PageSource {
                             duration,
                         });
                     }
-                    observer(PageEvent::Done(step));
+                    observer(PageEvent::Done(step))?;
                     if !decision.keep_reading {
                         break;
                     }
@@ -784,7 +794,7 @@ impl PageSource {
                 }
                 Err(error) if is_fatal_to_document(&error) => return Err(error),
                 Err(error) => {
-                    observer(PageEvent::Skipped(step, &error));
+                    observer(PageEvent::Skipped(step, &error))?;
                     skipped.push(SkippedPage {
                         page: step.source_page,
                         reason: error.to_string(),
@@ -1033,6 +1043,101 @@ pub(crate) mod tests {
             }
         }
         PageSource::new(Box::new(Interrupted))
+    }
+
+    #[test]
+    fn result_delivery_errors_stop_before_the_next_raster_for_every_error_kind() {
+        for error in [
+            FocrError::InputDecode("consumer rejected output".into()),
+            FocrError::Timeout("consumer timed out".into()),
+            FocrError::Cancelled,
+            FocrError::Other(anyhow::anyhow!("consumer disk full")),
+        ] {
+            let expected = (error.exit_code(), error.to_string());
+            let mut error = Some(error);
+            let mut source =
+                PageSource::rasters((0..3).map(|_| DynamicImage::new_rgb8(2, 2)).collect())
+                    .unwrap();
+            let mut read = 0;
+            let mut done = Vec::new();
+            let result = source.read_pages_while_at(
+                |_, _| {
+                    read += 1;
+                    Ok(())
+                },
+                &mut |event| {
+                    if let PageEvent::Done(step) = event {
+                        done.push(step.source_page);
+                    }
+                    Ok(())
+                },
+                |step, _| {
+                    if step.index == 1 {
+                        Err(error.take().unwrap())
+                    } else {
+                        Ok(PageDecision::COMPLETE)
+                    }
+                },
+            );
+            let error = result
+                .err()
+                .expect("delivery failure must not be a page skip or partial success");
+            assert_eq!((error.exit_code(), error.to_string()), expected);
+            assert_eq!(read, 2);
+            assert_eq!(done, [1]);
+            assert_eq!(source.unread(), 1);
+            assert_eq!(source.page_map().len(), 2);
+        }
+    }
+
+    #[test]
+    fn observer_failures_stop_before_recognition_or_another_skipped_page() {
+        let mut source = PageSource::rasters(vec![DynamicImage::new_rgb8(2, 2); 3]).unwrap();
+        let result = source.read_pages_while_at(
+            |_, _| -> FocrResult<()> {
+                panic!("a failed Started observer must prevent recognition")
+            },
+            &mut |_| Err(FocrError::Other(anyhow::anyhow!("start output failed"))),
+            |_, _| panic!("no result can be delivered"),
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("start output failed")
+        );
+        assert_eq!(source.unread(), 2);
+
+        struct BrokenFirst;
+        impl Rasterize for BrokenFirst {
+            fn len(&self) -> usize {
+                3
+            }
+            fn render(&self, index: usize) -> FocrResult<DynamicImage> {
+                assert_eq!(
+                    index, 0,
+                    "a skip-notification error must prevent further rasterization"
+                );
+                Err(FocrError::InputDecode("damaged first page".into()))
+            }
+        }
+        let mut source = PageSource::new(Box::new(BrokenFirst));
+        let result = source.read_pages_while_at(
+            |_, _| -> FocrResult<()> { panic!("the raster is damaged") },
+            &mut |event| {
+                if matches!(event, PageEvent::Skipped(..)) {
+                    Err(FocrError::Timeout("skip notification failed".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            |_, _| panic!("there is no decoded page"),
+        );
+        assert!(
+            matches!(result, Err(FocrError::Timeout(message)) if message == "skip notification failed")
+        );
+        assert_eq!(source.unread(), 2);
     }
 
     // ── page selection ─────────────────────────────────────────────────────

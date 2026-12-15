@@ -151,14 +151,37 @@ impl PageResults {
     }
 
     pub(crate) fn begin(&self) -> FocrResult<()> {
-        self.record(&self.header);
-        self.error().map_or(Ok(()), Err)
+        self.record(&self.header)
     }
 
-    fn record(&self, value: &Value) {
+    fn record(&self, value: &Value) -> FocrResult<()> {
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        if stream.error.is_some() {
-            return;
+        self.active_result(&stream)?;
+        self.record_locked(&mut stream, value)
+    }
+
+    fn active_result(&self, stream: &Stream) -> FocrResult<()> {
+        if let Some(reason) = &stream.error {
+            Err(self.write_error(reason))
+        } else if stream.ended {
+            Err(self.write_error("the page-results stream has already ended"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_error(&self, reason: &str) -> FocrError {
+        FocrError::Other(anyhow::anyhow!(
+            "writing --page-results {}: {reason}",
+            self.path.display()
+        ))
+    }
+
+    /// The first failed durable write stops delivery. Keep its cause for the
+    /// final run error, and never notify a downstream consumer of an unsaved page.
+    fn record_locked(&self, stream: &mut Stream, value: &Value) -> FocrResult<()> {
+        if let Some(reason) = &stream.error {
+            return Err(self.write_error(reason));
         }
         let mut line = serde_json::to_vec(value).expect("a JSON value serializes");
         line.push(b'\n');
@@ -169,22 +192,30 @@ impl PageResults {
         {
             stream.error = Some(e.to_string());
         }
+        stream
+            .error
+            .as_deref()
+            .map_or(Ok(()), |reason| Err(self.write_error(reason)))
     }
 
-    pub(crate) fn end(&self, error: Option<&FocrError>) {
-        {
-            let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-            if stream.ended {
-                return;
-            }
-            stream.ended = true;
+    pub(crate) fn end(&self, error: Option<&FocrError>) -> FocrResult<()> {
+        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if stream.ended {
+            return stream
+                .error
+                .as_deref()
+                .map_or(Ok(()), |reason| Err(self.write_error(reason)));
         }
+        // Closing and writing the terminal record share the same lock, so a
+        // late producer cannot insert a page on either side of the end marker.
+        stream.ended = true;
         let code = error.map_or(0, FocrError::exit_code);
-        self.record(
+        self.record_locked(
+            &mut stream,
             &json!({"event":"end", "exit_code":code, "outcome":match code {
                 0 => "completed", crate::error::EXIT_CANCELLED => "cancelled", _ => "failed"
             }}),
-        );
+        )
     }
 
     pub(crate) fn error(&self) -> Option<FocrError> {
@@ -193,12 +224,7 @@ impl PageResults {
             .unwrap_or_else(|e| e.into_inner())
             .error
             .as_ref()
-            .map(|reason| {
-                FocrError::Other(anyhow::anyhow!(
-                    "writing --page-results {}: {reason}",
-                    self.path.display()
-                ))
-            })
+            .map(|reason| self.write_error(reason))
     }
 
     pub(crate) fn independent(
@@ -208,8 +234,8 @@ impl PageResults {
         size: (u32, u32),
         resume: Option<(&str, &crate::native_engine::DecodeReport)>,
         music: Option<&crate::native_engine::MusicPageMeta>,
-    ) {
-        self.independent_with_kern(step, doc, size, resume, music, None);
+    ) -> FocrResult<()> {
+        self.independent_with_kern(step, doc, size, resume, music, None)
     }
 
     /// Keep native recognition recoverable even when a requested music export
@@ -222,7 +248,7 @@ impl PageResults {
         resume: Option<(&str, &crate::native_engine::DecodeReport)>,
         music: Option<&crate::native_engine::MusicPageMeta>,
         kern: Option<&FocrResult<String>>,
-    ) {
+    ) -> FocrResult<()> {
         let mut row = independent_page_row(step, doc, size, music);
         if let Some(kern) = kern {
             crate::cli::merge_kern_result(&mut row, kern);
@@ -230,14 +256,19 @@ impl PageResults {
         if let Some((raster, report)) = resume {
             crate::page_resume::seal(&mut row, raster, report);
         }
-        self.record(&row);
+        self.record(&row)
     }
 
-    pub(crate) fn skipped(&self, page: usize, half: Option<Half>, error: &FocrError) {
+    pub(crate) fn skipped(
+        &self,
+        page: usize,
+        half: Option<Half>,
+        error: &FocrError,
+    ) -> FocrResult<()> {
         self.record(
             &json!({"event":"page","status":"skipped","source_page":page,
             "half":half.map(Half::as_str),"error_kind":error.kind(),"message":error.to_string()}),
-        );
+        )
     }
 
     pub(crate) fn document_sink(
@@ -247,27 +278,30 @@ impl PageResults {
         let results = self.clone();
         Box::new(move |event| {
             if let crate::DocumentEvent::Page(page) = event {
-                results.streamed(page);
+                results.streamed(page)?;
+            } else {
+                results.active_result(&results.stream.lock().unwrap_or_else(|e| e.into_inner()))?;
             }
             if let Some(sink) = &mut previous {
-                sink(event);
+                sink(event)?;
             }
+            Ok(())
         })
     }
 
-    fn streamed(&self, item: &StreamedPage<'_>) {
+    fn streamed(&self, item: &StreamedPage<'_>) -> FocrResult<()> {
         if let Some(page) = item.page {
-            self.mapped(page, "decoded");
+            self.mapped(page, "decoded")
         } else {
             self.record(
                 &json!({"event":"page","status":"decoded","run_index":item.index,
                 "source_page":null,"raw":item.body}),
-            );
+            )
         }
     }
 
     /// v1 may only establish a source mapping after it has decoded the entire document.
-    pub(crate) fn mapped(&self, page: &PageResult, status: &str) {
+    pub(crate) fn mapped(&self, page: &PageResult, status: &str) -> FocrResult<()> {
         let mut value = page.to_json();
         let fields = value.as_object_mut().expect("page results are objects");
         fields.remove("page");
@@ -278,7 +312,7 @@ impl PageResults {
         fields.insert("markdown".into(), page.text.as_str().into());
         fields.insert("raw".into(), page.raw.as_str().into());
         fields.insert("model_id".into(), page.model_id.into());
-        self.record(&value);
+        self.record(&value)
     }
 }
 
@@ -363,6 +397,130 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    fn delivery_stream(name: &str) -> PageResults {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "focr-page-delivery-{name}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        PageResults::open(
+            &dir.join("pages.ndjson"),
+            Path::new("book.pdf"),
+            &[],
+            3,
+            3,
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn durable_write_failure_stops_page_admission_and_keeps_completed_prefix() {
+        use crate::page_source::{PageDecision, PageSource};
+
+        let results = delivery_stream("independent");
+        let mut source = PageSource::rasters(
+            (0..3)
+                .map(|_| image::DynamicImage::new_rgb8(3, 4))
+                .collect(),
+        )
+        .unwrap();
+        let reads = std::cell::Cell::new(0);
+        let outcome = source.read_pages_while_at(
+            |step, _| {
+                reads.set(reads.get() + 1);
+                Ok(RecognizedDocument {
+                    markdown: format!("page {}", step.source_page),
+                    raw: format!("raw page {}", step.source_page),
+                    layout: Vec::new(),
+                })
+            },
+            &mut |_| Ok(()),
+            |step, doc| {
+                results.independent(step, doc, (3, 4), None, None)?;
+                if step.index == 0 {
+                    // Exercise an actual OS write failure through the production
+                    // writer after one durable page, without a synthetic sink.
+                    results.stream.lock().unwrap().file = File::open(&results.path).unwrap();
+                }
+                Ok(PageDecision::COMPLETE)
+            },
+        );
+        let error = outcome.err().expect("the second durable write must fail");
+        assert!(error.to_string().contains("writing --page-results"));
+        assert_eq!(reads.get(), 2, "the third page must not be recognized");
+        assert_eq!(source.unread(), 1, "the third raster must remain unread");
+        assert_eq!(source.page_map().len(), 2);
+        let kept = rows(&results.path);
+        assert_eq!(kept.len(), 2, "only the header and first page are durable");
+        assert_eq!(kept[1]["markdown"], "page 1");
+        let recovered =
+            crate::page_recovery::recover(BufReader::new(File::open(&results.path).unwrap()), None)
+                .unwrap();
+        assert_eq!(recovered.markdown(), "page 1");
+        assert_eq!(
+            results.end(Some(&error)).unwrap_err().to_string(),
+            error.to_string()
+        );
+        assert_eq!(rows(&results.path), kept);
+    }
+
+    #[test]
+    fn failed_document_write_blocks_notifications_and_preserves_its_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let results = delivery_stream("document");
+        let notified = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&notified);
+        let mut sink = results.document_sink(Some(Box::new(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })));
+        sink(&crate::DocumentEvent::Page(StreamedPage {
+            index: 1,
+            body: "saved page",
+            page: None,
+        }))
+        .unwrap();
+        results.stream.lock().unwrap().file = File::open(&results.path).unwrap();
+        let event = crate::DocumentEvent::Page(StreamedPage {
+            index: 2,
+            body: "unsaved page",
+            page: None,
+        });
+        let first = sink(&event).unwrap_err().to_string();
+        assert!(first.contains("writing --page-results"));
+        assert_eq!(sink(&event).unwrap_err().to_string(), first);
+        assert_eq!(results.error().unwrap().to_string(), first);
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        assert_eq!(rows(&results.path).len(), 2);
+    }
+
+    #[test]
+    fn a_closed_recovery_stream_rejects_late_delivery_without_changing_the_file() {
+        let results = delivery_stream("ended");
+        let mut sink = results.document_sink(Some(Box::new(|_| {
+            panic!("a late page must not reach the consumer");
+        })));
+        results.end(None).unwrap();
+        let ended = rows(&results.path);
+        assert_eq!(ended.last().unwrap()["event"], "end");
+        let late = sink(&crate::DocumentEvent::Page(StreamedPage {
+            index: 1,
+            body: "too late",
+            page: None,
+        }));
+        assert!(late.unwrap_err().to_string().contains("already ended"));
+        assert!(results.begin().is_err());
+        results.end(None).unwrap();
+        assert_eq!(rows(&results.path), ended);
     }
 
     #[test]
@@ -470,33 +628,37 @@ mod tests {
             layout: Vec::new(),
         };
         let kern = Ok("**kern\n4fn 4a\n*-\n".to_owned());
-        results.independent_with_kern(
-            PageStep {
-                index: 0,
-                source_page: 1,
-                half: None,
-            },
-            &doc,
-            (808, 220),
-            None,
-            Some(&music),
-            Some(&kern),
-        );
+        results
+            .independent_with_kern(
+                PageStep {
+                    index: 0,
+                    source_page: 1,
+                    half: None,
+                },
+                &doc,
+                (808, 220),
+                None,
+                Some(&music),
+                Some(&kern),
+            )
+            .unwrap();
         let failed = Err(FocrError::InputDecode(
             "**kern export cannot align the staff rhythms".into(),
         ));
-        results.independent_with_kern(
-            PageStep {
-                index: 1,
-                source_page: 2,
-                half: Some(Half::Right),
-            },
-            &doc,
-            (808, 220),
-            None,
-            Some(&music),
-            Some(&failed),
-        );
+        results
+            .independent_with_kern(
+                PageStep {
+                    index: 1,
+                    source_page: 2,
+                    half: Some(Half::Right),
+                },
+                &doc,
+                (808, 220),
+                None,
+                Some(&music),
+                Some(&failed),
+            )
+            .unwrap();
         let live = rows(&path);
         assert_eq!(
             live.len(),
@@ -536,17 +698,19 @@ mod tests {
         );
         assert_eq!(recovered.json()["pages"][1], *retained);
 
-        results.independent(
-            PageStep {
-                index: 2,
-                source_page: 3,
-                half: None,
-            },
-            &doc,
-            (808, 220),
-            None,
-            None,
-        );
+        results
+            .independent(
+                PageStep {
+                    index: 2,
+                    source_page: 3,
+                    half: None,
+                },
+                &doc,
+                (808, 220),
+                None,
+                None,
+            )
+            .unwrap();
         let native = &rows(&path)[3];
         for field in [
             "output_format",
@@ -582,17 +746,19 @@ mod tests {
                 text: Some("first".into()),
             }],
         };
-        first.independent(
-            PageStep {
-                index: 0,
-                source_page: 4,
-                half: Some(Half::Right),
-            },
-            &page,
-            (80, 100),
-            None,
-            None,
-        );
+        first
+            .independent(
+                PageStep {
+                    index: 0,
+                    source_page: 4,
+                    half: Some(Half::Right),
+                },
+                &page,
+                (80, 100),
+                None,
+                None,
+            )
+            .unwrap();
         let live = rows(&path);
         assert_eq!(live.len(), 2);
         assert_eq!(live[1]["source_page"], 4);
@@ -603,12 +769,14 @@ mod tests {
         let observed = count.clone();
         let mut sink = first.document_sink(Some(Box::new(move |_| {
             observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
         })));
         sink(&crate::DocumentEvent::Page(StreamedPage {
             index: 2,
             body: "merged",
             page: None,
-        }));
+        }))
+        .unwrap();
         let v1 = rows(&path);
         assert!(v1[2]["source_page"].is_null());
         assert_eq!(v1[2]["raw"], "merged");
@@ -631,10 +799,11 @@ mod tests {
             index: 2,
             body: &exact.raw,
             page: Some(&exact),
-        }));
+        }))
+        .unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
         drop(sink);
-        first.mapped(&exact, "mapped");
+        first.mapped(&exact, "mapped").unwrap();
         let live = rows(&path);
         assert_eq!(live[3]["source_page"], 7);
         assert_eq!(live[3]["window"], 1);

@@ -726,7 +726,7 @@ fn recognize_document_real_model_when_present_else_skip_with_success() {
         &model_path,
         source,
         &DocumentOptions::default(),
-        Box::new(|_| {}),
+        Box::new(|_| Ok(())),
         None,
     );
     let elapsed_ms = started.elapsed().as_millis();
@@ -855,6 +855,7 @@ fn stream_against_plain(
                 .expect("sink mutex")
                 .push((page.index, page.body.to_string()));
         }
+        Ok(())
     });
     let options = DocumentOptions::default();
     let streamed = engine
@@ -862,12 +863,12 @@ fn stream_against_plain(
             model_path,
             rasters(),
             &options,
-            Box::new(|_| {}),
+            Box::new(|_| Ok(())),
             Some(sink),
         )
         .expect("streaming document pass");
     let plain = engine
-        .recognize_document(model_path, rasters(), &options, Box::new(|_| {}), None)
+        .recognize_document(model_path, rasters(), &options, Box::new(|_| Ok(())), None)
         .expect("plain document pass");
     // Page timings differ run to run; everything else must not.
     let facts = |doc: &franken_ocr::DocumentResult| {
@@ -3107,6 +3108,7 @@ fn v2_library_document_streams_its_pages_in_order_across_a_skip_when_armed() {
         Box::new(move |item: &franken_ocr::page_source::PageItem| {
             let mut items = items.lock().expect("items");
             items.push((item.source_page, item.raster.is_ok()));
+            Ok(())
         })
     };
     let sink = {
@@ -3118,6 +3120,7 @@ fn v2_library_document_streams_its_pages_in_order_across_a_skip_when_armed() {
                     .map(|p| (p.source_page, p.half.map(|h| h.as_str()), p.tokens));
                 streamed.lock().expect("streamed").push((page.index, facts));
             }
+            Ok(())
         })
     };
     let started = Instant::now();
@@ -3232,6 +3235,7 @@ fn v2_windows_a_document(test: &str, count: usize, bad: usize) {
             let out = streamed.lock().expect("streamed").len();
             let mut items = items.lock().expect("items");
             items.push((item.source_page, item.raster.is_ok(), out));
+            Ok(())
         })
     };
     let sink = {
@@ -3241,6 +3245,7 @@ fn v2_windows_a_document(test: &str, count: usize, bad: usize) {
                 let facts = page.page.map(|p| (p.source_page, p.window));
                 streamed.lock().expect("streamed").push((page.index, facts));
             }
+            Ok(())
         })
     };
     let started = Instant::now();

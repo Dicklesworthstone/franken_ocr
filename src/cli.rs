@@ -2130,11 +2130,10 @@ fn run_ocr(args: OcrArgs, robot_mode: bool) -> FocrResult<()> {
     apply_tuning(args.request.threads, args.request.timing)?;
     let mut page_stream = None;
     let mut outcome = run_ocr_inner(args, robot_mode, &mut ran, &mut page_stream);
-    if let Some(results) = page_stream {
-        results.end(outcome.as_ref().err());
-        if let Some(error) = results.error() {
-            outcome = Err(error);
-        }
+    if let Some(results) = page_stream
+        && let Err(error) = results.end(outcome.as_ref().err())
+    {
+        outcome = Err(error);
     }
     // A preflight is not a run: `focr runs` is the recognition history.
     if check {
@@ -2705,7 +2704,9 @@ fn run_ocr_inner(
     if let Some(stages) = &stages {
         let stages = Arc::clone(stages);
         engine.set_stage_sink(Some(Box::new(move |name, budget| {
-            emit(&stages.entered(name, budget));
+            // Stage progress is best-effort; completed page delivery below
+            // propagates output errors through the fallible document sink.
+            let _ = try_emit(&stages.entered(name, budget));
         })));
     }
     let image_dims = source
@@ -2866,7 +2867,7 @@ fn run_ocr_inner(
     let music_meta = resident_music.or_else(|| engine.take_music_page_meta());
     if robot_mode && let Some(meta) = &music_meta {
         for event in music_page_events(meta, None) {
-            emit(&event);
+            try_emit(&event)?;
         }
     }
     if !robot_mode
@@ -2938,11 +2939,10 @@ fn run_ocr_inner(
     if let Some(path) = args.output.as_deref() {
         write_ocr_output(path, &recognition, shape, &figures, extras)?;
     }
-    if let Some(results) = &page_results {
-        results.end(partial.as_ref());
-        if let Some(error) = results.error() {
-            partial = Some(error);
-        }
+    if let Some(results) = &page_results
+        && let Err(error) = results.end(partial.as_ref())
+    {
+        partial = Some(error);
     }
     // The document is out, so what could have resumed it is done with. A
     // file left behind costs disk, not the result.
@@ -2984,13 +2984,13 @@ fn run_ocr_inner(
                 event["windows"] = counts.windows.into();
                 event["extra_markers"] = counts.extra_markers.into();
             }
-            emit(&event);
+            try_emit(&event)?;
         } else if let Recognition::Single(doc) = &recognition
             && matches!(&partial, Some(FocrError::Partial(p)) if p.finish_reason == "runaway")
         {
             // Documents have already delivered their pages. Preserve the
             // partial text of a stopped single-image decode as well (bd-gftg).
-            emit(&robot::page_decoded_event(1, doc.raw.trim()));
+            try_emit(&robot::page_decoded_event(1, doc.raw.trim()))?;
         }
     } else if let Some(path) = args.output.as_deref() {
         // Result already went to the file; don't also echo it to stdout. Confirm
@@ -3634,15 +3634,16 @@ fn report_skipped_page(
     noun: &str,
     page: usize,
     err: &FocrError,
-) {
+) -> FocrResult<()> {
     if run.robot_mode {
-        emit(&match run.paged_model {
+        try_emit(&match run.paged_model {
             Some(model_id) => robot::document_page_skipped_event(page, err, model_id),
             None => robot::page_skipped_event(page, err),
-        });
+        })?;
     } else {
         bar.note(&format!("[focr] {noun} {page} skipped: {err}"));
     }
+    Ok(())
 }
 
 /// A per-page run's observer: its progress bar, where a spread's two halves
@@ -3654,26 +3655,29 @@ fn page_progress<'a>(
     noun: &'a str,
     page_count: usize,
     page_results: Option<&'a crate::page_results::PageResults>,
-) -> impl FnMut(PageEvent<'_>) + 'a {
+) -> impl FnMut(PageEvent<'_>) -> FocrResult<()> + 'a {
     let finished = |page: PageStep| {
         if page.half != Some(Half::Left) {
             bar.complete_item();
         }
     };
-    move |event| match event {
-        PageEvent::Started(page) => {
-            if page.half != Some(Half::Right) {
-                bar.start_item(format!("page {}/{page_count}", page.source_page));
+    move |event| {
+        match event {
+            PageEvent::Started(page) => {
+                if page.half != Some(Half::Right) {
+                    bar.start_item(format!("page {}/{page_count}", page.source_page));
+                }
+            }
+            PageEvent::Done(page) => finished(page),
+            PageEvent::Skipped(page, error) => {
+                if let Some(results) = page_results {
+                    results.skipped(page.source_page, page.half, error)?;
+                }
+                report_skipped_page(run, bar, noun, page.source_page, error)?;
+                finished(page);
             }
         }
-        PageEvent::Done(page) => finished(page),
-        PageEvent::Skipped(page, error) => {
-            if let Some(results) = page_results {
-                results.skipped(page.source_page, page.half, error);
-            }
-            report_skipped_page(run, bar, noun, page.source_page, error);
-            finished(page);
-        }
+        Ok(())
     }
 }
 
@@ -4144,7 +4148,7 @@ fn recognize_document_multi_page(
         let raster_bar = paged_model
             .is_none()
             .then(|| progress::Progress::new("raster", selected, show_progress));
-        let on_item: Box<dyn FnMut(&PageItem) + Send> = {
+        let on_item: crate::DocumentItemSink = {
             let page_results = page_results.cloned();
             let decode_bar = std::sync::Arc::clone(&decode_bar);
             let mut failed = 0usize;
@@ -4159,10 +4163,10 @@ fn recognize_document_multi_page(
                 {
                     failed += 1;
                     if let Some(results) = &page_results {
-                        results.skipped(item.source_page, item.half, e);
+                        results.skipped(item.source_page, item.half, e)?;
                     }
                     let bar = raster_bar.as_ref().unwrap_or(&decode_bar);
-                    report_skipped_page(run, bar, noun, item.source_page, e);
+                    report_skipped_page(run, bar, noun, item.source_page, e)?;
                 }
                 if let Some(bar) = &raster_bar
                     && item.half != Some(Half::Left)
@@ -4181,6 +4185,7 @@ fn recognize_document_multi_page(
                         }
                     }
                 }
+                Ok(())
             })
         };
         // Robot mode streams a `page` event per crossed <PAGE> boundary
@@ -4193,7 +4198,7 @@ fn recognize_document_multi_page(
         let on_event: Option<crate::DocumentSink> = if robot_mode {
             let mut eta = progress::PageEta::default();
             Some(Box::new(move |event: &crate::DocumentEvent<'_>| {
-                emit(&match event {
+                try_emit(&match event {
                     crate::DocumentEvent::Page(streamed) => match streamed.page {
                         Some(page) => robot::document_page_decoded_event(page, streamed.body),
                         None => robot::page_decoded_event(streamed.index, streamed.body),
@@ -4203,7 +4208,7 @@ fn recognize_document_multi_page(
                         let left = selected.saturating_sub(window.pages.end);
                         robot::window_event(window, eta.remaining_ms(left))
                     }
-                });
+                })
             }))
         } else if decode_bar.is_enabled() {
             Some(decode_bar.document_sink())
@@ -4227,7 +4232,7 @@ fn recognize_document_multi_page(
             .is_some_and(|arch| arch.decode_contract().pages.is_none())
     {
         for page in &document.pages {
-            results.mapped(page, "mapped");
+            results.mapped(page, "mapped")?;
         }
     }
     // The run's finish_reason and decode warnings come from the engine's
@@ -4438,7 +4443,7 @@ fn recognize_document_pages(
                     match kern.as_ref() {
                         Some(kern) => results.independent_with_kern(step, doc, *size, resume, music.as_ref(), Some(kern)),
                         None => results.independent(step, doc, *size, resume, music.as_ref()),
-                    }
+                    }?;
                 }
                 let decision = match report {
                     Some(report) if run.paged_model.is_some() => ends.record(step, report),
@@ -4453,10 +4458,10 @@ fn recognize_document_pages(
                     if let Some(kern) = &kern {
                         merge_kern_result(&mut event, kern);
                     }
-                    emit(&event);
+                    try_emit(&event)?;
                     if let Some(music) = music {
                         for event in music_page_events(music, Some(step)) {
-                            emit(&event);
+                            try_emit(&event)?;
                         }
                     }
                 } else if decision.include && let Some(music) = music
@@ -4469,7 +4474,7 @@ fn recognize_document_pages(
                         music.warnings.len(),
                     ));
                 }
-                decision
+                Ok(decision)
             },
         )?;
         if let Some(step) = interrupted {
@@ -5336,7 +5341,7 @@ fn run_batch_images(
             source,
             &options,
             events.map_or_else(
-                || Box::new(|_: &PageItem| {}) as Box<dyn FnMut(&PageItem) + Send>,
+                || Box::new(|_: &PageItem| Ok(())) as crate::DocumentItemSink,
                 |events| events.page_read_sink(images.to_vec()),
             ),
             events.map(|events| events.document_sink(images.to_vec())),
@@ -6609,6 +6614,20 @@ fn emit(value: &serde_json::Value) {
     );
 }
 
+/// Streaming output is part of document delivery: a closed pipe or failed
+/// write must stop the producer instead of panicking inside its worker.
+fn try_emit(value: &serde_json::Value) -> FocrResult<()> {
+    write_document_event(&mut std::io::stdout().lock(), value)
+}
+
+fn write_document_event(out: &mut dyn std::io::Write, value: &serde_json::Value) -> FocrResult<()> {
+    writeln!(out, "{value}")
+        .and_then(|()| out.flush())
+        .map_err(|error| {
+            FocrError::Other(anyhow::anyhow!("writing streamed document output: {error}"))
+        })
+}
+
 /// Both stdin AND stderr are TTYs — the prerequisite for an interactive
 /// download prompt (stderr is where the prompt is written; stdin is the answer
 /// channel; stdout is reserved for the OCR result / JSON).
@@ -6886,8 +6905,15 @@ fn exit_code_from_error(err: &FocrError, mode: ErrorMode) -> ExitCode {
         ErrorMode::Human => {
             let _ = progress::try_stderr_message(format_args!("focr: {err}"));
         }
-        ErrorMode::Robot => emit(&robot::run_error_event(err)),
+        ErrorMode::Robot => return robot_error_exit(err, &mut std::io::stdout().lock()),
     }
+    ExitCode::from(exit_code_byte(err))
+}
+
+fn robot_error_exit(err: &FocrError, output: &mut dyn std::io::Write) -> ExitCode {
+    // A page sink may have stopped because this very pipe closed. Reporting
+    // that failure must neither panic nor replace the original exit status.
+    let _ = write_document_event(output, &robot::run_error_event(err));
     ExitCode::from(exit_code_byte(err))
 }
 
@@ -8652,6 +8678,57 @@ mod tests {
                 measure: 2,
                 detail: "recognized part has an incomplete measure".into(),
             }],
+        }
+    }
+
+    #[test]
+    fn document_events_are_one_record_and_propagate_write_and_flush_failures() {
+        let event = serde_json::json!({"event":"page", "text":"first line\nsecond line"});
+        let mut bytes = Vec::new();
+        write_document_event(&mut bytes, &event).unwrap();
+        assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            event
+        );
+
+        struct FailedOutput {
+            fail_flush: bool,
+        }
+        impl std::io::Write for FailedOutput {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.fail_flush {
+                    Ok(bytes.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "consumer closed",
+                    ))
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush failed"))
+            }
+        }
+        for fail_flush in [false, true] {
+            let error = write_document_event(&mut FailedOutput { fail_flush }, &event).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("writing streamed document output")
+            );
+            assert!(error.to_string().contains(if fail_flush {
+                "flush failed"
+            } else {
+                "consumer closed"
+            }));
+            assert_eq!(error.exit_code(), crate::error::EXIT_GENERIC);
+            let original = FocrError::Timeout("original document deadline".into());
+            assert_eq!(
+                robot_error_exit(&original, &mut FailedOutput { fail_flush }),
+                ExitCode::from(exit_code_byte(&original)),
+                "a failed terminal diagnostic preserves the original error status"
+            );
         }
     }
 

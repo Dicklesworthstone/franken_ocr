@@ -674,7 +674,7 @@ sections as they land.
 
   | Removed | Use instead |
   |---|---|
-  | `OcrEngine::recognize_multi_page(paths)` / `_with_model(m, paths)` | `engine.recognize_document(m, PageSource::images(paths)?, &DocumentOptions::default(), Box::new(\|_\| {}), None)?.markdown` |
+  | `OcrEngine::recognize_multi_page(paths)` / `_with_model(m, paths)` | `engine.recognize_document(m, PageSource::images(paths)?, &DocumentOptions::default(), Box::new(\|_\| Ok(())), None)?.markdown` |
   | `OcrEngine::recognize_multi_page_dynamic(images)` / `_with_model(m, images)` | the same with `PageSource::rasters(images)?` |
   | `OcrEngine::recognize_multi_page_dynamic_streaming_with_model(m, images, sink)` | the same with `Some(sink)` as `on_page` |
   | `OcrEngine::recognize_multi_page_source_with_model(m, source, on_item, sink)` | `engine.recognize_document(m, source, &DocumentOptions::default(), on_item, sink)` |

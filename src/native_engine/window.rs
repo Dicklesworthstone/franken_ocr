@@ -29,7 +29,7 @@ use super::tensor::Mat;
 use super::{
     DecodeParams, DecodeReport, DocumentDecode, DocumentDecoder, DocumentLoop, DocumentPass,
     DocumentPrecision, DocumentStats, FinishReason, LengthCap, MULTI_PAGE_PROMPT_TEXT, OcrModel,
-    PageBodies, PageFinish, UOCR2_UNWINDOWED_PAGE_LIMIT, checkpoint, connector,
+    PageBodies, PageFinish, TokenObserver, UOCR2_UNWINDOWED_PAGE_LIMIT, checkpoint, connector,
     decode_with_retire_fallback, decoder, document_guard, lever_policy, memory, paged_prompt,
     postprocess, sampler, srswa, timing_log,
 };
@@ -802,6 +802,21 @@ impl WindowedDocument {
         self.windows.push(record.stats);
     }
 
+    /// Delivery is part of completing a window. A failed sink must escape
+    /// before the driver can admit a successor or add an accepted record.
+    fn publish(
+        &mut self,
+        record: WindowRecord,
+        boundary: Option<&WindowBoundary<'_>>,
+        on_window: &mut Option<WindowSink<'_>>,
+    ) -> FocrResult<()> {
+        if let Some(sink) = on_window.as_deref_mut() {
+            sink(&record, boundary)?;
+        }
+        self.absorb(record);
+        Ok(())
+    }
+
     /// Read and encode the next window without publishing an incomplete
     /// window. A cancellation while rasterizing, preprocessing or encoding
     /// ends the document with its completed windows and leaves their resume
@@ -1074,7 +1089,9 @@ impl WindowResume {
 
 /// Gets each window's record as it ends, and the boundary a successor will
 /// start from: none when the window was the document's last or stopped it.
-pub type WindowSink<'a> = &'a mut dyn FnMut(&WindowRecord, Option<&WindowBoundary<'_>>);
+/// An error stops the driver immediately, before admitting the next window.
+pub type WindowSink<'a> =
+    &'a mut dyn FnMut(&WindowRecord, Option<&WindowBoundary<'_>>) -> FocrResult<()>;
 
 /// How a window starts.
 enum WindowStart<'s> {
@@ -1146,7 +1163,8 @@ impl OcrModel {
     /// # Errors
     /// A model without a guarded page contract, `window = 0`,
     /// `FOCR_DECODE_STATELESS` (a reused window has no embeddings for its
-    /// copied rows), or any page, vision or decode error.
+    /// copied rows), or any page, vision, decode or window sink error.
+    /// A sink error is returned unchanged, including cancellation and timeout.
     pub fn decode_document_windowed(
         &self,
         pages: &mut dyn Iterator<Item = FocrResult<Preprocessed>>,
@@ -1372,10 +1390,7 @@ impl OcrModel {
                     retired_blocks: 0,
                     vision_encodes,
                 };
-                if let Some(f) = on_window.as_deref_mut() {
-                    f(&record, None);
-                }
-                doc.absorb(record);
+                doc.publish(record, None, &mut on_window)?;
                 break;
             }
             let run = WindowRun {
@@ -1477,20 +1492,16 @@ impl OcrModel {
                 retired_blocks: decode.stats.retired_blocks,
                 vision_encodes,
             };
-            if let Some(f) = on_window.as_deref_mut() {
-                let boundary =
-                    carried
-                        .as_ref()
-                        .filter(|_| !stopped)
-                        .map(|carried| WindowBoundary {
-                            index: span.index + 1,
-                            lo: span.hi,
-                            carried,
-                            retained: retained.as_ref(),
-                        });
-                f(&record, boundary.as_ref());
-            }
-            doc.absorb(record);
+            let boundary = carried
+                .as_ref()
+                .filter(|_| !stopped)
+                .map(|carried| WindowBoundary {
+                    index: span.index + 1,
+                    lo: span.hi,
+                    carried,
+                    retained: retained.as_ref(),
+                });
+            doc.publish(record, boundary.as_ref(), &mut on_window)?;
             // Only the last window has no lookahead.
             if stopped || !span.lookahead {
                 break;
@@ -1554,7 +1565,7 @@ impl OcrModel {
         run: &WindowRun<'_>,
         pass: DocumentPass,
         ids: &mut Vec<u32>,
-        observer: Option<&mut dyn FnMut(u32)>,
+        observer: Option<TokenObserver<'_>>,
         retained: &mut Option<Retained>,
     ) -> FocrResult<DocumentDecode> {
         let WindowRun {
@@ -1841,6 +1852,76 @@ mod tests {
             vision_encodes: 3,
         });
         doc
+    }
+
+    #[test]
+    fn failed_window_delivery_never_accepts_the_record_as_a_partial_success() {
+        for finish in [FinishReason::Stop, FinishReason::Budget] {
+            for error in [
+                FocrError::Cancelled,
+                FocrError::Timeout("window output deadline".into()),
+                FocrError::Usage("cannot persist window".into()),
+            ] {
+                let prefix = completed_prefix();
+                let mut doc = prefix.clone();
+                let record = WindowRecord {
+                    stats: WindowStats {
+                        index: 1,
+                        pages: 2..4,
+                        finish,
+                        ..prefix.windows[0].clone()
+                    },
+                    ids: vec![PAGE, TEXT],
+                    bodies: vec!["third page".into()],
+                    tokens: vec![1],
+                    finish: vec![PageFinish::Eos],
+                    leading_text: false,
+                    extra_markers: 0,
+                    forced_steps: 0,
+                    hf_all_neg_inf_steps: 0,
+                    retired_blocks: 0,
+                    vision_encodes: 2,
+                };
+                let expected_kind = std::mem::discriminant(&error);
+                let expected_message = error.to_string();
+                let mut error = Some(error);
+                let mut calls = 0;
+                let mut sink = |record: &WindowRecord, _: Option<&WindowBoundary<'_>>| {
+                    calls += 1;
+                    assert_eq!(record.stats.index, 1);
+                    Err(error.take().expect("one window delivery"))
+                };
+                let actual = doc.publish(record, None, &mut Some(&mut sink)).unwrap_err();
+                assert_eq!(std::mem::discriminant(&actual), expected_kind);
+                assert_eq!(actual.to_string(), expected_message);
+                assert_eq!(calls, 1);
+                assert_eq!(doc, prefix, "only the previously accepted window remains");
+            }
+        }
+    }
+
+    #[test]
+    fn callback_cancellation_is_not_a_successful_window_preparation_stop() {
+        let prefix = completed_prefix();
+        let mut doc = prefix.clone();
+        let mut source = [
+            Err(super::super::DocumentItemFailure::capture(
+                FocrError::Cancelled,
+            )),
+            Ok(4usize),
+        ]
+        .into_iter();
+        let error = doc
+            .prepare_window(&mut source, (1, 2, 3), None, |_, _| {
+                panic!("a rejected page cannot enter vision")
+            })
+            .unwrap_err();
+        assert!(matches!(
+            super::super::DocumentItemFailure::restore(error),
+            FocrError::Cancelled
+        ));
+        assert_eq!(source.len(), 1, "no later page is admitted");
+        assert_eq!(doc, prefix);
     }
 
     #[test]

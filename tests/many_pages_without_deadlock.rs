@@ -571,6 +571,7 @@ fn multi_page_page_source_completes_within_budget() {
             let seen = Arc::clone(&seen);
             Box::new(move |_: &franken_ocr::page_source::PageItem| {
                 seen.fetch_add(1, Ordering::Relaxed);
+                Ok(())
             })
         };
         let pass = engine
@@ -1693,6 +1694,7 @@ fn io_sink(path: &Path, seen: &Arc<Streamed>) -> franken_ocr::DocumentSink {
         log.write_all(line.as_bytes())
             .expect("write the stream log");
         log.sync_data().expect("sync the stream log");
+        Ok(())
     })
 }
 
@@ -1717,7 +1719,13 @@ fn v2_windowed_document_with_checkpoints_completes_within_budget() {
         let engine = OcrEngine::new().expect("OcrEngine::new builds its single owned runtime");
         let source = PageSource::images(pages).expect("a page source");
         engine
-            .recognize_document(&artifact, source, &options, Box::new(|_| {}), Some(sink))
+            .recognize_document(
+                &artifact,
+                source,
+                &options,
+                Box::new(|_| Ok(())),
+                Some(sink),
+            )
             .expect("the document decodes")
     });
     let Watch::Finished { payload, elapsed } = outcome else {
@@ -1760,7 +1768,13 @@ fn v2_unwindowed_document_completes_within_budget() {
         let engine = OcrEngine::new().expect("OcrEngine::new builds its single owned runtime");
         let source = PageSource::images(pages).expect("a page source");
         engine
-            .recognize_document(&artifact, source, &options, Box::new(|_| {}), Some(sink))
+            .recognize_document(
+                &artifact,
+                source,
+                &options,
+                Box::new(|_| Ok(())),
+                Some(sink),
+            )
             .expect("the document decodes")
     });
     let Watch::Finished { payload, elapsed } = outcome else {

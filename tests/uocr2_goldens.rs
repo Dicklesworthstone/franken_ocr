@@ -387,15 +387,21 @@ fn run_case(model: &OcrModel, case: &Case, pages: &[PathBuf]) -> Result<Observed
                         page.index, page.body,
                     ));
                 }
+                Ok(())
             };
             let streaming = matches!(case.kind, Kind::Stream(_));
             let document = model
                 .recognize_document(
                     &mut source,
                     &franken_ocr::DocumentOptions::default(),
-                    &mut |_| {},
-                    streaming
-                        .then_some(&mut sink as &mut dyn FnMut(&franken_ocr::DocumentEvent<'_>)),
+                    &mut |_| Ok(()),
+                    streaming.then_some(
+                        &mut sink
+                            as &mut dyn FnMut(
+                                &franken_ocr::DocumentEvent<'_>,
+                            )
+                                -> franken_ocr::FocrResult<()>,
+                    ),
                 )
                 .map_err(failed)?;
             if !document.skipped.is_empty() {

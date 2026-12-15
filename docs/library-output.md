@@ -49,7 +49,7 @@ use franken_ocr::page_source::PageSource;
 let model = OcrModel::load(&model_path)?;
 let mut source = PageSource::open(&input)?; // a PDF, TIFF or directory of images
 let document =
-    model.recognize_document(&mut source, &DocumentOptions::default(), &mut |_| {}, None)?;
+    model.recognize_document(&mut source, &DocumentOptions::default(), &mut |_| Ok(()), None)?;
 for page in &document.pages {
     for span in &page.layout {
         // span.label, span.boxes, span.level, span.text
@@ -58,10 +58,25 @@ for page in &document.pages {
 ```
 
 `PageSource::images` takes a list of paths and `PageSource::rasters` takes decoded
-pages. `recognize_document` blocks until the document ends. The two callbacks report
-pages as they are read, and a windowed run delivers finished pages at the end of each
-window, not one by one. Models outside the Unlimited-OCR family return
+pages. `recognize_document` blocks until the document ends. `on_item` observes each
+source item before preprocessing; `on_event` receives `DocumentEvent::Page` and
+`DocumentEvent::Window`. A windowed run delivers its finished pages at the end of
+each window. Models outside the Unlimited-OCR family return
 `FocrError::NotImplemented`.
+
+Both callbacks return `FocrResult<()>`. An error from either callback ends the
+call with that error and stops further page preparation and event delivery.
+This lets a consumer propagate a failed write or refuse more work without
+setting process-wide shutdown. Previously delivered pages remain available to
+the consumer; the failed call does not return a completed `DocumentResult`.
+Callbacks run synchronously and must not start another OCR forward.
+
+With the `native` feature, `OcrEngine::recognize_document` takes boxed
+`DocumentItemSink` and `DocumentSink` callbacks, both `Send + 'static`. The engine
+waits for an active callback to finish and prevents all further callbacks before
+returning, including when its stage times out. A callback must therefore return:
+the stage budget cannot interrupt blocking code inside it. Saving or forwarding
+completed pages inside the callback preserves them if the call later fails.
 
 The `library` feature also includes TIFF documents. `PageSource::tiff` and
 `PageSource::open` read all main image directories of classic TIFF or BigTIFF

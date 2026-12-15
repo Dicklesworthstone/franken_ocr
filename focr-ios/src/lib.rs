@@ -1245,7 +1245,7 @@ fn recognize_pdf_cross_page_envelope(
         &mut source,
         &franken_ocr::DocumentOptions::default()
             .page_window(franken_ocr::native_engine::PageWindow::Off),
-        &mut |_| {},
+        &mut |_| Ok(()),
         None,
     )?;
     require_complete_cross_page(
@@ -1254,7 +1254,8 @@ fn recognize_pdf_cross_page_envelope(
     )?;
     if let Some(skipped) = document.skipped.first() {
         return Err(FocrError::InputDecode(format!(
-            "PDF page {}: {}", skipped.page, skipped.reason
+            "PDF page {}: {}",
+            skipped.page, skipped.reason
         )));
     }
     let output = document.markdown;

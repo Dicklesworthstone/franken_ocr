@@ -3685,7 +3685,7 @@ fn run_l5_multi(
     let ours = model.recognize_document(
         &mut source,
         &franken_ocr::DocumentOptions::default(),
-        &mut |_| {},
+        &mut |_| Ok(()),
         None,
     );
     if subject_token_cap.is_some() {
@@ -4533,7 +4533,7 @@ fn uocr2_l5_corpus_gate_admits_v2_against_the_v1_baseline() {
         // as pre-registered, whatever the default window (U2-D1b).
         let one_pass = DocumentOptions::default().page_window(PageWindow::Off);
         let result = model
-            .recognize_document(&mut source, &one_pass, &mut |_| {}, None)
+            .recognize_document(&mut source, &one_pass, &mut |_| Ok(()), None)
             .expect("read the document");
         let wall_s = started.elapsed().as_secs_f64();
         let report = model

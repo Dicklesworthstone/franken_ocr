@@ -897,10 +897,27 @@ impl<'t> TokenPageStream<'t> {
     /// `on_page(page, body, ids)`. An id the tokenizer does not know adds no
     /// text (the terminal split reports it).
     pub fn push(&mut self, id: u32, mut on_page: impl FnMut(usize, &str, usize)) {
+        self.try_push(id, |index, body, tokens| {
+            on_page(index, body, tokens);
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|never| match never {});
+    }
+
+    /// Fallible [`Self::push`]. A failed delivery stops this push immediately
+    /// and is returned unchanged; the caller must stop the decode.
+    ///
+    /// # Errors
+    /// The first error returned by `on_page`.
+    pub fn try_push<E>(
+        &mut self,
+        id: u32,
+        mut on_page: impl FnMut(usize, &str, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         if id != self.marker {
             let _ = self.decoder.push(self.tok, id, &mut self.current);
             self.tokens += 1;
-            return;
+            return Ok(());
         }
         self.decoder.flush(&mut self.current);
         self.markers += 1;
@@ -910,20 +927,37 @@ impl<'t> TokenPageStream<'t> {
                 self.current.clear();
             }
         } else if self.emitted < self.pages {
+            on_page(self.emitted + 1, self.current.trim(), self.tokens)?;
             self.emitted += 1;
-            on_page(self.emitted, self.current.trim(), self.tokens);
             self.current.clear();
             self.tokens = 0;
         }
+        Ok(())
     }
 
     /// End of decode: emit the page in flight.
-    pub fn finish(mut self, mut on_page: impl FnMut(usize, &str, usize)) {
+    pub fn finish(self, mut on_page: impl FnMut(usize, &str, usize)) {
+        self.try_finish(|index, body, tokens| {
+            on_page(index, body, tokens);
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|never| match never {});
+    }
+
+    /// Fallible [`Self::finish`].
+    ///
+    /// # Errors
+    /// The final page sink's error, unchanged.
+    pub fn try_finish<E>(
+        mut self,
+        mut on_page: impl FnMut(usize, &str, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         self.decoder.flush(&mut self.current);
         let started = self.markers > 0 || !self.current.trim().is_empty();
         if started && self.emitted < self.pages.max(1) {
-            on_page(self.emitted + 1, self.current.trim(), self.tokens);
+            on_page(self.emitted + 1, self.current.trim(), self.tokens)?;
         }
+        Ok(())
     }
 }
 
@@ -968,12 +1002,29 @@ impl PageStream {
     /// this as often or as rarely as it likes; the scanner is idempotent over
     /// already-seen prefixes) and emit every newly COMPLETED page body.
     pub fn feed(&mut self, full_text: &str, mut on_page: impl FnMut(usize, &str)) {
+        self.try_feed(full_text, |index, body| {
+            on_page(index, body);
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|never| match never {});
+    }
+
+    /// Fallible [`Self::feed`]. A failed page prevents all later page
+    /// deliveries in this prefix and is returned unchanged.
+    ///
+    /// # Errors
+    /// The first error returned by `on_page`.
+    pub fn try_feed<E>(
+        &mut self,
+        full_text: &str,
+        mut on_page: impl FnMut(usize, &str) -> Result<(), E>,
+    ) -> Result<(), E> {
         loop {
             match self.body_start {
                 None => {
                     // Waiting for the FIRST marker (page 1's start).
                     let Some(pos) = full_text.find(PAGE_MARKER) else {
-                        return;
+                        return Ok(());
                     };
                     // Non-blank text before the first marker is page 1
                     // (the model skipped the opening marker, GH #17).
@@ -981,17 +1032,17 @@ impl PageStream {
                     self.current_page = if leading.is_empty() {
                         1
                     } else {
-                        on_page(1, leading);
+                        on_page(1, leading)?;
                         2
                     };
                     self.body_start = Some(pos + PAGE_MARKER.len());
                 }
                 Some(start) => {
                     let Some(rel) = full_text[start..].find(PAGE_MARKER) else {
-                        return;
+                        return Ok(());
                     };
                     let end = start + rel;
-                    on_page(self.current_page, full_text[start..end].trim());
+                    on_page(self.current_page, full_text[start..end].trim())?;
                     self.body_start = Some(end + PAGE_MARKER.len());
                     self.current_page += 1;
                 }
@@ -1003,15 +1054,32 @@ impl PageStream {
     /// successor marker). A decode that never emitted a marker emits its whole
     /// text as page 1 when non-blank (matching [`finalize_multi`], GH #17).
     pub fn finish(self, full_text: &str, mut on_page: impl FnMut(usize, &str)) {
+        self.try_finish(full_text, |index, body| {
+            on_page(index, body);
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|never| match never {});
+    }
+
+    /// Fallible [`Self::finish`].
+    ///
+    /// # Errors
+    /// The final page sink's error, unchanged.
+    pub fn try_finish<E>(
+        self,
+        full_text: &str,
+        mut on_page: impl FnMut(usize, &str) -> Result<(), E>,
+    ) -> Result<(), E> {
         match self.body_start {
-            Some(start) => on_page(self.current_page, full_text[start..].trim()),
+            Some(start) => on_page(self.current_page, full_text[start..].trim())?,
             None => {
                 let body = full_text.trim();
                 if !body.is_empty() {
-                    on_page(1, body);
+                    on_page(1, body)?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1259,6 +1327,37 @@ mod tests {
         assert!(md.contains("x := y"));
         assert!(md.contains("![](images/0.jpg)"));
         assert!(!md.contains("\\coloneqq"));
+    }
+
+    #[test]
+    fn page_stream_failure_stops_later_bodies_in_the_same_prefix() {
+        for text in ["<PAGE>one<PAGE>two<PAGE>three", "one<PAGE>two<PAGE>three"] {
+            let mut stream = PageStream::new();
+            let mut seen = Vec::new();
+            let error = stream
+                .try_feed(text, |index, body| {
+                    seen.push((index, body.to_owned()));
+                    Err("first page write failed")
+                })
+                .unwrap_err();
+            assert_eq!(error, "first page write failed");
+            assert_eq!(seen, [(1, "one".to_owned())]);
+        }
+    }
+
+    #[test]
+    fn page_stream_returns_a_final_page_delivery_error() {
+        for text in ["one", "<PAGE>one"] {
+            let mut stream = PageStream::new();
+            stream.try_feed(text, |_, _| Ok::<(), &str>(())).unwrap();
+            assert_eq!(
+                stream.try_finish(text, |index, body| {
+                    assert_eq!((index, body), (1, "one"));
+                    Err("final write failed")
+                }),
+                Err("final write failed")
+            );
+        }
     }
 
     #[test]
@@ -1521,6 +1620,49 @@ mod tests {
 
     /// The streamed v2 page events are the split's bodies, trimmed, on every
     /// guard-shaped stream: up to one extra marker, which ends the decode.
+    #[test]
+    fn token_page_stream_failure_stops_tokens_and_keeps_the_original_error() {
+        use crate::tokenizer::special::PAGE;
+        use crate::tokenizer::tests::{byte_id, byte_tokenizer};
+        let tokenizer = byte_tokenizer();
+        let ids = [
+            PAGE,
+            byte_id(b'a'),
+            PAGE,
+            byte_id(b'b'),
+            PAGE,
+            byte_id(b'c'),
+        ];
+        let mut stream = TokenPageStream::new(&tokenizer, PAGE, 3);
+        let mut admitted = 0;
+        let error = ids
+            .into_iter()
+            .try_for_each(|id| {
+                admitted += 1;
+                stream.try_push(id, |index, body, tokens| {
+                    assert_eq!((index, body, tokens), (1, "a", 1));
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "page sink",
+                    ))
+                })
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(admitted, 3, "nothing past the closing marker is admitted");
+
+        let mut final_page = TokenPageStream::new(&tokenizer, PAGE, 1);
+        final_page.push(PAGE, |_, _, _| panic!("page still open"));
+        final_page.push(byte_id(b'z'), |_, _, _| panic!("page still open"));
+        assert_eq!(
+            final_page.try_finish(|index, body, tokens| {
+                assert_eq!((index, body, tokens), (1, "z", 1));
+                Err("terminal sink")
+            }),
+            Err("terminal sink")
+        );
+    }
+
     #[test]
     fn token_page_stream_emits_the_split_bodies() {
         use crate::tokenizer::special::PAGE;

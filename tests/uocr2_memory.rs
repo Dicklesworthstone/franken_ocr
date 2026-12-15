@@ -77,7 +77,7 @@ fn a_real_document_stays_within_its_estimate() {
     let mut source = PageSource::images(pages.clone()).expect("open the pages");
     let options = DocumentOptions::default().page_window(PageWindow::Pages(PAGE_WINDOW));
     let document = model
-        .recognize_document(&mut source, &options, &mut |_| {}, None)
+        .recognize_document(&mut source, &options, &mut |_| Ok(()), None)
         .expect("decode the document");
     assert_eq!(document.finish_reason, FinishReason::Stop);
     assert_eq!(document.pages.len(), pages.len());

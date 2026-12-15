@@ -436,36 +436,41 @@ impl BatchEvents {
     /// `images` are the batch's inputs, in the document's order.
     pub fn document_sink(&self, images: Vec<PathBuf>) -> crate::DocumentSink {
         let events = self.clone();
-        Box::new(move |event: &DocumentEvent<'_>| match event {
-            DocumentEvent::Page(streamed) => {
-                let page = streamed.page;
-                let source_page = page.map(|page| page.source_page);
-                let image = source_page
-                    .and_then(|n| n.checked_sub(1))
-                    .and_then(|index| images.get(index));
-                let complete = page
-                    .and_then(|page| page.finish)
-                    .is_none_or(|finish| matches!(finish, PageFinish::Marker | PageFinish::Eos));
-                let mut stream = events.lock();
-                let now = (stream.now_ms)();
-                let elapsed = stream.tally.ended(complete, now);
-                let mut fields = Map::new();
-                fields.insert("ordinal".into(), streamed.index.into());
-                fields.insert("source_page".into(), source_page.into());
-                fields.insert(
-                    "image".into(),
-                    image.map(|path| path.display().to_string()).into(),
-                );
-                fields.insert("window".into(), page.and_then(|page| page.window).into());
-                fields.insert("text".into(), streamed.body.into());
-                if let Some(page) = page {
-                    fields.insert("result".into(), page.to_json());
-                    fields.insert("model_id".into(), page.model_id.into());
+        Box::new(move |event: &DocumentEvent<'_>| {
+            match event {
+                DocumentEvent::Page(streamed) => {
+                    let page = streamed.page;
+                    let source_page = page.map(|page| page.source_page);
+                    let image = source_page
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|index| images.get(index));
+                    let complete = page.and_then(|page| page.finish).is_none_or(|finish| {
+                        matches!(finish, PageFinish::Marker | PageFinish::Eos)
+                    });
+                    let mut stream = events.lock();
+                    let now = (stream.now_ms)();
+                    let elapsed = stream.tally.ended(complete, now);
+                    let mut fields = Map::new();
+                    fields.insert("ordinal".into(), streamed.index.into());
+                    fields.insert("source_page".into(), source_page.into());
+                    fields.insert(
+                        "image".into(),
+                        image.map(|path| path.display().to_string()).into(),
+                    );
+                    fields.insert("window".into(), page.and_then(|page| page.window).into());
+                    fields.insert("text".into(), streamed.body.into());
+                    if let Some(page) = page {
+                        fields.insert("result".into(), page.to_json());
+                        fields.insert("model_id".into(), page.model_id.into());
+                    }
+                    stream.tally.progress(&mut fields, now, elapsed);
+                    stream.write("page_complete", fields);
                 }
-                stream.tally.progress(&mut fields, now, elapsed);
-                stream.write("page_complete", fields);
+                DocumentEvent::Window(window) => events.window_ended(window),
             }
-            DocumentEvent::Window(window) => events.window_ended(window),
+            // Progress events are optional observability. Their established
+            // best-effort write policy is distinct from durable page delivery.
+            Ok(())
         })
     }
 
@@ -497,17 +502,17 @@ impl BatchEvents {
     }
 
     /// The sink that reports a `--multi-page` input that did not decode.
-    pub fn page_read_sink(&self, images: Vec<PathBuf>) -> Box<dyn FnMut(&PageItem) + Send> {
+    pub fn page_read_sink(&self, images: Vec<PathBuf>) -> crate::DocumentItemSink {
         let events = self.clone();
         Box::new(move |item: &PageItem| {
             let Err(err) = &item.raster else {
-                return;
+                return Ok(());
             };
             // The document driver stops on these errors; it does not skip
             // this page. Leave the terminal event to report that stop without
             // inventing a failed input or advancing the completion estimate.
             if crate::page_source::is_fatal_to_document(err) {
-                return;
+                return Ok(());
             }
             let image = item
                 .source_page
@@ -525,6 +530,7 @@ impl BatchEvents {
             fields.insert("error".into(), err.to_string().into());
             stream.tally.progress(&mut fields, now, elapsed);
             stream.write("page_skipped", fields);
+            Ok(())
         })
     }
 
@@ -739,7 +745,8 @@ mod tests {
             index: 1,
             body: &first.raw,
             page: Some(&first),
-        }));
+        }))
+        .unwrap();
 
         // The body is already available while the window is still decoding.
         let lines = run.lines();
@@ -763,14 +770,16 @@ mod tests {
                 next: 2,
                 held: false,
             },
-        });
+        })
+        .unwrap();
         run.at(30_000);
         let last = document_page(2, 3, PageFinish::Length);
         pages(&DocumentEvent::Page(crate::StreamedPage {
             index: 2,
             body: &last.raw,
             page: Some(&last),
-        }));
+        }))
+        .unwrap();
         let window = WindowStats {
             index: 0,
             pages: 0..2,
@@ -788,7 +797,7 @@ mod tests {
             retire_fallbacks: 0,
             elapsed_ms: 30_000,
         };
-        pages(&DocumentEvent::Window(&window));
+        pages(&DocumentEvent::Window(&window)).unwrap();
         run.events.end(&Err(partial_error("length", 2)));
 
         let lines = run.lines();
@@ -838,7 +847,8 @@ mod tests {
             index: 1,
             body: "A merged body from multiple source pages.",
             page: None,
-        }));
+        }))
+        .unwrap();
         let lines = run.lines();
         assert_matches_schema(&lines);
         assert_eq!(
@@ -863,7 +873,8 @@ mod tests {
             index: 1,
             body: &page.raw,
             page: Some(&page),
-        }));
+        }))
+        .unwrap();
         run.events.end(&Err(partial_error("cancelled", 1)));
 
         let lines = run.lines();
@@ -1030,7 +1041,8 @@ mod tests {
                 index: 1,
                 body: &first.raw,
                 page: Some(&first),
-            }));
+            }))
+            .unwrap();
             let mut reads = run
                 .events
                 .page_read_sink(vec!["a.png".into(), "b.png".into()]);
@@ -1045,7 +1057,7 @@ mod tests {
                 },
             };
             run.at(12_000);
-            reads(&item);
+            reads(&item).unwrap();
             assert_eq!(kinds(&run.lines()), ["batch_start", "page_complete"]);
             run.events.end(&item.raster.map(|_| ()));
             let lines = run.lines();
