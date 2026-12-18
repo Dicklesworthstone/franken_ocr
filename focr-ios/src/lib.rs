@@ -510,9 +510,9 @@ fn recognition_envelope_json(
             "staves": meta
                 .staves
                 .iter()
-                .map(|(index, bbox)| serde_json::json!({
-                    "index": index,
-                    "bbox": [bbox.0, bbox.1, bbox.2, bbox.3],
+                .map(|staff| serde_json::json!({
+                    "index": staff.index,
+                    "bbox": [staff.bbox.0, staff.bbox.1, staff.bbox.2, staff.bbox.3],
                 }))
                 .collect::<Vec<_>>(),
             "skips": meta

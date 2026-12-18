@@ -134,6 +134,37 @@ fn snapshot(layout: &[LayoutSpan]) -> String {
         .collect()
 }
 
+/// Canonicalize a single JSON value by sorting object keys recursively so
+/// golden comparison does not depend on whether a transitive dependency
+/// enables `serde_json/preserve_order` (matching `tests/cli_robot_golden.rs`).
+fn canonical_json_value(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut btree = std::collections::BTreeMap::new();
+            for (k, val) in map {
+                btree.insert(k.clone(), canonical_json_value(val));
+            }
+            serde_json::Value::Object(btree.into_iter().collect())
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(canonical_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Canonicalize an NDJSON snapshot line-by-line (preserving exact line order
+/// and array order while ignoring `serde_json` map-key iteration order).
+fn canonicalize_ndjson(raw: &str) -> String {
+    raw.lines()
+        .map(|line| {
+            let parsed: serde_json::Value =
+                serde_json::from_str(line).expect("snapshot line is valid JSON");
+            canonical_json_value(&parsed).to_string() + "\n"
+        })
+        .collect()
+}
+
 fn assert_golden(name: &str, actual: &str) {
     let dir = manifest_dir().join("tests/fixtures/golden");
     let golden = dir.join(format!("{name}.golden"));
@@ -147,7 +178,7 @@ fn assert_golden(name: &str, actual: &str) {
             golden.display()
         )
     });
-    if expected != actual {
+    if canonicalize_ndjson(&expected) != canonicalize_ndjson(actual) {
         let candidate: &Path = &dir.join(format!("{name}.actual"));
         std::fs::write(candidate, actual).expect("write the candidate");
         panic!(

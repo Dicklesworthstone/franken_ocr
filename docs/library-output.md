@@ -17,16 +17,22 @@ document and a rotated page, all from real model output.
 franken_ocr = { path = "../franken_ocr", default-features = false, features = ["library"] }
 ```
 
-`library` is not in a published release yet: crates.io stops at 0.9.0, which has no
-such feature. Until the next release, link a checkout by path, with `../frankentorch`
-beside it, because `ft-core` and `ft-kernel-cpu` are path dependencies.
+`library` can be linked from a standalone source export or packaged crate with
+**no sibling repositories** (`../frankentorch`, `../frankensqlite`,
+`../asupersync` are no longer path dependencies; all runtime, storage, and
+kernel crates resolve directly from crates.io).
 
 `library` gives you the models, kernels, page sources, PDF pages and mapped weights.
 It links no CLI, async runtime, run store, signal handler, network stack or
-allocator override, and it needs no `[patch]` section: `asupersync` and `fsqlite`
-are not in the tree. `the_library_feature_links_no_cli_runtime_store_or_network`
-reads the real resolved tree and fails on any of them. `OcrEngine` owns an async
-runtime, so it stays in the `native` feature. Use `OcrModel` directly, as below.
+allocator override, and it needs no `[patch]` section: `asupersync`, `fsqlite`,
+`rustls`, `ring`, and `webpki-roots` are not in the tree.
+`the_library_feature_links_no_cli_runtime_store_or_network` reads the real
+resolved tree and fails on any of them. If an embedder also wants the durable
+FrankenSQLite `RunStore` without CLI or HTTPS fetch (`rustls`/`ring`), enable
+the optional `storage` feature (`features = ["library", "storage"]`).
+`OcrEngine` owns an async runtime, so it stays in the `native` feature (which
+also enables explicit `network-fetch` for `focr pull`). Use `OcrModel` directly,
+as below.
 
 Commit your own lockfile. Your resolve, not ours, picks the numerics crates under
 `frankentorch-kernel-cpu`. Our lock has `wide 1.6.0`, which is yanked, so a fresh

@@ -244,9 +244,13 @@ impl WasmPdfDocument {
     #[wasm_bindgen(constructor)]
     pub fn new(bytes: &[u8]) -> Result<WasmPdfDocument, JsValue> {
         if !franken_ocr::pdf::looks_like_pdf_bytes(bytes) {
-            return Err(js_err("pdf.sniff", "not a PDF: missing the %PDF- magic prefix"));
+            return Err(js_err(
+                "pdf.sniff",
+                "not a PDF: missing the %PDF- magic prefix",
+            ));
         }
-        let pages = franken_ocr::pdf::PdfPages::from_bytes(bytes).map_err(|e| js_err("pdf.parse", e))?;
+        let pages =
+            franken_ocr::pdf::PdfPages::from_bytes(bytes).map_err(|e| js_err("pdf.parse", e))?;
         Ok(Self { pages })
     }
 
@@ -265,13 +269,22 @@ impl WasmPdfDocument {
 
     /// Extract a digital page's text. A scanned page has an empty text layer.
     pub fn embedded_text(&self, page: u32) -> Result<String, JsValue> {
-        let idx = page.checked_sub(1).ok_or_else(|| js_err("pdf.text", "page numbers are 1-based"))?;
-        self.pages.extract_text(idx as usize).map_err(|e| js_err("pdf.text", e))
+        let idx = page
+            .checked_sub(1)
+            .ok_or_else(|| js_err("pdf.text", "page numbers are 1-based"))?;
+        self.pages
+            .extract_text(idx as usize)
+            .map_err(|e| js_err("pdf.text", e))
     }
 
     pub fn render_page(&self, page: u32) -> Result<Vec<u8>, JsValue> {
-        let idx = page.checked_sub(1).ok_or_else(|| js_err("pdf.render", "page numbers are 1-based"))?;
-        let img = self.pages.render_for_ocr(idx as usize).map_err(|e| js_err("pdf.render", e))?;
+        let idx = page
+            .checked_sub(1)
+            .ok_or_else(|| js_err("pdf.render", "page numbers are 1-based"))?;
+        let img = self
+            .pages
+            .render_for_ocr(idx as usize)
+            .map_err(|e| js_err("pdf.render", e))?;
         let mut png = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .map_err(|e| js_err("pdf.encode_png", e))?;
@@ -630,9 +643,9 @@ impl WasmEngine {
                 "staves": meta
                     .staves
                     .iter()
-                    .map(|(index, bbox)| serde_json::json!({
-                        "index": index,
-                        "bbox": [bbox.0, bbox.1, bbox.2, bbox.3],
+                    .map(|staff| serde_json::json!({
+                        "index": staff.index,
+                        "bbox": [staff.bbox.0, staff.bbox.1, staff.bbox.2, staff.bbox.3],
                     }))
                     .collect::<Vec<_>>(),
                 "skips": meta

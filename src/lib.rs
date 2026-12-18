@@ -49,7 +49,7 @@ pub mod resident;
 #[cfg(feature = "native")]
 pub mod robot;
 pub mod simd;
-#[cfg(feature = "native")]
+#[cfg(feature = "storage")]
 pub mod storage;
 pub mod tall;
 #[cfg(feature = "tiff")]

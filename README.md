@@ -279,15 +279,28 @@ On Linux, swap the asset name and use `sha256sum -c "$asset.sha256"`.
 `franken_ocr` requires the nightly Rust toolchain pinned in [`rust-toolchain.toml`](./rust-toolchain.toml). `cargo build --locked --release` builds both the `focr` and `franken_ocr` binaries from one shared entrypoint.
 
 As of `v0.10.0` the crate and its dependency closure (`frankentorch-core`,
-`frankentorch-kernel-cpu`, the `fsqlite` family, `asupersync`) are published on
-crates.io, so `franken_ocr` can be used as a library dependency. Two caveats:
-the crate requires the pinned **nightly** toolchain on aarch64 (stdarch feature
-gates in `lib.rs`), so `cargo install franken_ocr` fails on a stable default
-toolchain there, and the registry build is not the byte-exact release binary.
-**Prebuilt binaries remain the supported install path.** A source checkout
-build still expects the sibling repositories (`../asupersync`,
-`../frankentorch`, `../frankensqlite`) laid out beside it (the workspace
-path-deps win over the registry).
+`frankentorch-kernel-cpu`, the `fsqlite` `0.6` family, `asupersync` `0.7`) are
+resolved directly from crates.io with **no sibling repository layout required**
+and no `[patch.crates-io]` overrides. Two caveats remain: the crate requires the
+pinned **nightly** toolchain on aarch64 (stdarch feature gates in `lib.rs`), so
+`cargo install franken_ocr` fails on a stable default toolchain there, and the
+registry build is not the byte-exact release binary. **Prebuilt binaries remain
+the supported install path.**
+
+Feature combinations keep runtime, storage, network-fetch, and native-crypto
+requirements explicit:
+
+- `default` / `native`: full CLI (`focr` / `franken_ocr`), resident daemon,
+  `storage` (`fsqlite 0.6` + unified `asupersync 0.7`), and `network-fetch`
+  (`asupersync/service-protocols` + `asupersync/tls-webpki-roots`, which brings
+  in `rustls`, Mozilla `webpki-roots`, and the `ring` native-crypto backend for
+  `focr pull`).
+- `--no-default-features --features library`: in-process models, kernels,
+  `mmap`, `pdf`, and `tiff`, with **no** CLI, async runtime, SQLite store,
+  network fetch, or `rustls`/`ring` native crypto.
+- `--no-default-features --features storage` (or `library,storage`): durable
+  FrankenSQLite `RunStore` on the unified `asupersync 0.7` runtime with **no**
+  CLI, `network-fetch`, `rustls`, `webpki-roots`, or `ring`.
 
 ```bash
 cargo build --locked --release

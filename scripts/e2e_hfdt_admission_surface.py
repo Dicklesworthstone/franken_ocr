@@ -16,7 +16,7 @@ line of output is one JSON object with `ok`, `assertion_count`, `assertion_failu
 and `skipped`, and the exit code is 0 only when `ok` is true.
 
   --features F       the feature to link (default `library`); `native` must fail
-  FOCR_E2E_ROOT      the checkout to link (default this one); its siblings must build
+  FOCR_E2E_ROOT      the checkout to link (default this one; no sibling repos needed)
   FOCR_E2E_WORK      where runs are kept (default target/hfdt_admission)
   FOCR_E2E_V2_MODEL  an Unlimited-OCR-2 `.focrq`, with `tokenizer.json` beside it
   FOCR_E2E_PAGES     holds page_0014.png and page_0590.png

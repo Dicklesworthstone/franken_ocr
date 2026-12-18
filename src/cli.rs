@@ -1454,7 +1454,7 @@ fn run_recover_pages(
     json: bool,
     output: Option<&Path>,
 ) -> FocrResult<()> {
-    use std::io::{BufReader, Write as _};
+    use std::io::BufReader;
     let recovered = if stream == Path::new("-") {
         crate::page_recovery::recover(std::io::stdin().lock(), run)?
     } else {

@@ -68,9 +68,10 @@ pub struct RunRecord {
 
 /// The open store.
 ///
-/// fsqlite 0.2 exposes an async surface; the store keeps its public SYNC
-/// facade (plain sequential CLI I/O per the doctrine note above) by owning a
-/// tiny dedicated asupersync runtime and driving every fsqlite future to
+/// fsqlite exposes an async-compatible `Connection` surface over the shared
+/// `asupersync` runtime; the store keeps its public SYNC facade (plain
+/// sequential CLI I/O per the doctrine note above) by owning a tiny dedicated
+/// current-thread `asupersync` runtime and driving every fsqlite future to
 /// completion via `block_on`. The runtime is NEVER exposed: no store method
 /// may be called from async context (the engine's runtime is separate).
 pub struct RunStore {
@@ -275,9 +276,12 @@ impl RunStore {
         // (v1 is current; the match keeps the migration seam explicit.)
         match version {
             SCHEMA_VERSION => Ok(()),
-            older => Err(FocrError::Other(anyhow::anyhow!(
-                "run store schema_version {older} has no migration path (bug: \
-                 versions below {SCHEMA_VERSION} must be handled here)"
+            older => Err(FocrError::FormatMismatch(format!(
+                "run store {} has unsupported older schema_version {older} (this binary requires \
+                 schema_version {SCHEMA_VERSION}): no in-place migration is defined for v{older}; \
+                 export records with the older binary (`focr sync export-jsonl`) and replay into a \
+                 fresh store (`focr sync import-jsonl`)",
+                self.path.display()
             ))),
         }
     }
@@ -355,8 +359,10 @@ impl RunStore {
     /// descending, run_id as the tiebreak).
     ///
     /// # Errors
-    /// An fsqlite failure.
+    /// [`FocrError::Cancelled`] if cooperative shutdown was requested, or an
+    /// fsqlite failure.
     pub fn query(&self, id: Option<&str>, limit: i64) -> FocrResult<Vec<RunRecord>> {
+        crate::cancel_checkpoint()?;
         const COLS: &str = "run_id, started_at, finished_at, input_path, mode, quant, \
                             model_version_tag, exit_code, status";
         let rows = match id {
@@ -382,8 +388,10 @@ impl RunStore {
     /// across stores regardless of insertion order).
     ///
     /// # Errors
-    /// An fsqlite failure.
+    /// [`FocrError::Cancelled`] if cooperative shutdown was requested, or an
+    /// fsqlite failure.
     pub fn all_runs_canonical(&self) -> FocrResult<Vec<RunRecord>> {
+        crate::cancel_checkpoint()?;
         let rows = self
             .drive(self.conn.query(
                 "SELECT run_id, started_at, finished_at, input_path, mode, quant, \
@@ -483,28 +491,37 @@ impl Drop for LockFile {
 }
 
 /// Export every run as canonical JSONL — locked, ATOMIC (temp file in the
-/// same directory → fsync → rename; a crash never leaves a partial file at
-/// `out`). Returns the number of records written.
+/// same directory → fsync → rename; a crash or cancellation never leaves a
+/// partial file at `out`). Returns the number of records written.
 ///
 /// # Errors
-/// Lock contention, I/O, or an fsqlite failure.
+/// [`FocrError::Cancelled`], lock contention, I/O, or an fsqlite failure.
 pub fn export_jsonl(store: &RunStore, out: &Path) -> FocrResult<usize> {
+    crate::cancel_checkpoint()?;
     let _lock = LockFile::acquire(out)?;
     let records = store.all_runs_canonical()?;
     let tmp = out.with_extension("jsonl.tmp");
-    {
+    let write_result: FocrResult<()> = (|| {
         let mut f = std::fs::File::create(&tmp)
             .map_err(|e| FocrError::Other(anyhow::anyhow!("create {}: {e}", tmp.display())))?;
         for r in &records {
+            crate::cancel_checkpoint()?;
             let line = serde_json::to_string(&record_to_json(r))
                 .map_err(|e| FocrError::Other(anyhow::anyhow!("serialize run: {e}")))?;
             writeln!(f, "{line}")
                 .map_err(|e| FocrError::Other(anyhow::anyhow!("write {}: {e}", tmp.display())))?;
         }
+        crate::cancel_checkpoint()?;
         f.sync_all()
             .map_err(|e| FocrError::Other(anyhow::anyhow!("fsync {}: {e}", tmp.display())))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
     std::fs::rename(&tmp, out).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
         FocrError::Other(anyhow::anyhow!(
             "rename {} -> {}: {e}",
             tmp.display(),
@@ -514,28 +531,45 @@ pub fn export_jsonl(store: &RunStore, out: &Path) -> FocrResult<usize> {
     Ok(records.len())
 }
 
-/// Import (replay) a JSONL audit file — locked; records replace by `run_id`
-/// (idempotent). Returns the number of records imported.
+/// Import (replay) a JSONL audit file — locked and transactional; records
+/// replace by `run_id` (idempotent). On cancellation or a malformed line the
+/// transaction rolls back cleanly so previously supported records stay intact.
+/// Returns the number of records imported.
 ///
 /// # Errors
-/// Lock contention, I/O, a malformed line (fails LOUD with its line number),
-/// or an fsqlite failure.
+/// [`FocrError::Cancelled`], lock contention, I/O, a malformed line (fails
+/// LOUD with its line number), or an fsqlite failure.
 pub fn import_jsonl(store: &RunStore, input: &Path) -> FocrResult<usize> {
+    crate::cancel_checkpoint()?;
     let _lock = LockFile::acquire(input)?;
     let text = std::fs::read_to_string(input)
         .map_err(|e| FocrError::Other(anyhow::anyhow!("read {}: {e}", input.display())))?;
+    store
+        .drive(store.conn.execute("BEGIN IMMEDIATE"))
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("fsqlite begin import tx: {e}")))?;
     let mut n = 0usize;
-    for (idx, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+    let outcome: FocrResult<usize> = (|| {
+        for (idx, line) in text.lines().enumerate() {
+            crate::cancel_checkpoint()?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record = record_from_json(line).map_err(|e| {
+                FocrError::FormatMismatch(format!("{}:{}: {e}", input.display(), idx + 1))
+            })?;
+            store.insert_run(&record)?;
+            n += 1;
         }
-        let record = record_from_json(line).map_err(|e| {
-            FocrError::FormatMismatch(format!("{}:{}: {e}", input.display(), idx + 1))
-        })?;
-        store.insert_run(&record)?;
-        n += 1;
+        crate::cancel_checkpoint()?;
+        store
+            .drive(store.conn.execute("COMMIT"))
+            .map_err(|e| FocrError::Other(anyhow::anyhow!("fsqlite commit import tx: {e}")))?;
+        Ok(n)
+    })();
+    if outcome.is_err() && store.conn.in_transaction() {
+        let _ = store.drive(store.conn.execute("ROLLBACK"));
     }
-    Ok(n)
+    outcome
 }
 
 #[cfg(test)]
@@ -556,9 +590,12 @@ mod tests {
     }
 
     fn scratch_store(name: &str) -> (RunStore, PathBuf) {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "focr-runstore-{name}-{}",
-            uuid::Uuid::new_v4().simple()
+            "focr-runstore-{name}-{}-{}-{nonce}",
+            std::process::id(),
+            now_millis()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("runs.db");
