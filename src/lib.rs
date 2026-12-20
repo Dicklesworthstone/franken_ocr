@@ -12,9 +12,12 @@
 //! output (doctrine #1).
 //!
 //! [`COMPREHENSIVE_PLAN_FOR_FRANKEN_OCR.md`]: ../docs/planning/COMPREHENSIVE_PLAN_FOR_FRANKEN_OCR.md
-#![cfg_attr(target_arch = "aarch64", allow(stable_features))]
 #![cfg_attr(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", feature = "nightly-simd"),
+    allow(stable_features)
+)]
+#![cfg_attr(
+    all(target_arch = "aarch64", feature = "nightly-simd"),
     feature(stdarch_neon_dotprod, stdarch_neon_i8mm)
 )]
 #![deny(unsafe_code)]
@@ -1070,6 +1073,26 @@ impl OcrEngine {
         self.run_blocking_stage_with_budget("forward-batch", budget, move || {
             let refs: Vec<&Path> = owned.iter().map(std::path::PathBuf::as_path).collect();
             model.try_recognize_batch(&refs)
+        })
+    }
+
+    /// Recognize pre-decoded in-memory images (such as cropped page regions) in
+    /// one batched forward against `model_path` without writing temp files to disk.
+    ///
+    /// Routes dense zoo models (`got-ocr2`, `smolvlm2`, `onechart`) through their
+    /// shared continuous-batch decoders (`got::recognize_batch`, etc.).
+    ///
+    /// # Errors
+    /// As [`OcrEngine::recognize_batch_with_model`].
+    pub fn recognize_images_batch_with_model(
+        &self,
+        model_path: &Path,
+        images: Vec<image::DynamicImage>,
+    ) -> FocrResult<Vec<RecognizedDocument>> {
+        let model = self.batch_model_at(model_path)?;
+        let budget = Self::forward_budget(&model, images.len().max(1));
+        self.run_blocking_stage_with_budget("forward-batch", budget, move || {
+            model.recognize_images_batch(&images)
         })
     }
 

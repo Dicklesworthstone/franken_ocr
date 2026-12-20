@@ -187,7 +187,7 @@ pub fn detect_tier() -> ArmTier {
 }
 
 fn detect_tier_uncached() -> ArmTier {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "nightly-simd"))]
     {
         let has_i8mm = std::arch::is_aarch64_feature_detected!("i8mm");
         let has_dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
@@ -226,7 +226,7 @@ fn detect_tier_uncached() -> ArmTier {
         }
         ArmTier::None
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", feature = "nightly-simd")))]
     {
         ArmTier::None
     }
@@ -283,7 +283,7 @@ pub(crate) fn igemm_s8s8_with_route(
         out_len
     );
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "nightly-simd"))]
     {
         match detect_tier() {
             ArmTier::Smmla => {
@@ -360,7 +360,7 @@ pub fn igemm_s8s8_packed_b(
     );
     out.fill(0);
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "nightly-simd"))]
     if detect_tier() == ArmTier::Smmla {
         // SAFETY: reached only when `is_aarch64_feature_detected!("i8mm")`
         // returned true in `detect_tier`; slice lengths asserted above.
@@ -422,7 +422,7 @@ pub(crate) fn igemm_u8s8_with_route(
         out_len
     );
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "nightly-simd"))]
     {
         let tier = detect_tier();
         if matches!(tier, ArmTier::Smmla) || (matches!(tier, ArmTier::Sdot) && !autovec_preferred())
@@ -500,6 +500,7 @@ pub fn igemm_s4s8_packed(
     n: usize,
     out: &mut [f32],
 ) {
+    #[cfg(all(target_arch = "aarch64", feature = "nightly-simd"))]
     match detect_tier() {
         ArmTier::Sdot => {
             // SAFETY: reached only when `dotprod` was runtime-detected in
@@ -508,17 +509,18 @@ pub fn igemm_s4s8_packed(
             unsafe {
                 aarch64_impl::igemm_s4s8_packed_sdot(a, b_packed, scales, group, m, k, n, out);
             }
+            return;
         }
         ArmTier::Smmla => {
             // SAFETY: reached only when `i8mm` was runtime-detected; shapes valid.
             unsafe {
                 aarch64_impl::igemm_s4s8_packed_smmla(a, b_packed, scales, group, m, k, n, out);
             }
+            return;
         }
-        ArmTier::None => {
-            super::int4::s4s8_packed_kernel_scalar(a, b_packed, scales, group, m, k, n, out);
-        }
+        ArmTier::None => {}
     }
+    super::int4::s4s8_packed_kernel_scalar(a, b_packed, scales, group, m, k, n, out);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -528,7 +530,7 @@ pub fn igemm_s4s8_packed(
 // `#![deny(unsafe_code)]`; this island re-enables it locally with an explicit
 // allow + per-load SAFETY notes (AGENTS.md Toolchain rule).
 // ─────────────────────────────────────────────────────────────────────────────
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", feature = "nightly-simd"))]
 #[allow(unsafe_code, unsafe_op_in_unsafe_fn)]
 mod aarch64_impl {
     use core::arch::aarch64::{
@@ -1163,7 +1165,7 @@ mod aarch64_impl {
 // Tests — bit-identical to the scalar reference on randomized + adversarial
 // operands at K including the doctrine-#6 worst case 6848.
 // ─────────────────────────────────────────────────────────────────────────────
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(test, target_arch = "aarch64", feature = "nightly-simd"))]
 mod tests {
     use super::*;
 

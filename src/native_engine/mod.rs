@@ -7552,6 +7552,93 @@ impl OcrModel {
             .collect())
     }
 
+    /// Recognize a batch of pre-decoded in-memory images (e.g. cropped page
+    /// regions from `resident-daemon`'s `ocr_regions_batch` op) in one batched
+    /// pass without disk round-trips.
+    ///
+    /// Dense zoo architectures (`got-ocr2`, `smolvlm2`, `onechart`) dispatch
+    /// through their continuous-batch decoders (`got::recognize_batch`, etc.);
+    /// other architectures fall back cleanly to sequential in-memory recognition.
+    ///
+    /// # Errors
+    /// Propagates cancellation, hydration, or decode errors.
+    pub fn recognize_images_batch(
+        &self,
+        imgs: &[image::DynamicImage],
+    ) -> FocrResult<Vec<RecognizedDocument>> {
+        if imgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        use image::GenericImageView;
+        let arch_id = self.arch().id();
+        let max_new = match arch_id {
+            "got-ocr2" => self.decode_params.max_length.min(got::MAX_NEW_TOKENS),
+            _ => self.decode_params.max_length,
+        };
+        let dims: Vec<(u32, u32)> = imgs.iter().map(|im| im.dimensions()).collect();
+        let refs: Vec<&image::DynamicImage> = imgs.iter().collect();
+
+        match arch_id {
+            "got-ocr2" => {
+                let inputs: Vec<_> = refs.iter().map(|img| got_input(img)).collect();
+                let views: Vec<&image::DynamicImage> =
+                    inputs.iter().map(std::borrow::Cow::as_ref).collect();
+                let regions: Vec<String> =
+                    dims.iter().map(|&(w, h)| got_region_prefix(w, h)).collect();
+                let texts = got::recognize_batch(
+                    &self.weights,
+                    self.got_statics()?,
+                    self.got_tokenizer()?,
+                    &views,
+                    max_new,
+                    got_format_requested(),
+                    &regions,
+                )?;
+                texts
+                    .into_iter()
+                    .zip(dims)
+                    .map(|(text, (iw, ih))| Self::finalize_document(&text, iw, ih))
+                    .collect()
+            }
+            "smolvlm2" => {
+                let texts = smolvlm2::recognize_batch(
+                    &self.weights,
+                    self.smol_statics()?,
+                    self.tokenizer()?,
+                    &refs,
+                    &smolvlm2_question(),
+                    max_new,
+                )?;
+                texts
+                    .into_iter()
+                    .zip(dims)
+                    .map(|(text, (iw, ih))| Self::finalize_document(&text, iw, ih))
+                    .collect()
+            }
+            "onechart" => {
+                let rows = onechart::recognize_batch(
+                    &self.weights,
+                    self.onechart_statics()?,
+                    self.tokenizer()?,
+                    &refs,
+                    max_new,
+                )?;
+                rows.into_iter()
+                    .zip(dims)
+                    .map(|(r, (iw, ih))| Self::finalize_document(&r.json_text, iw, ih))
+                    .collect()
+            }
+            _ => {
+                let mut docs = Vec::with_capacity(imgs.len());
+                for img in imgs {
+                    crate::cancel_checkpoint()?;
+                    docs.push(self.recognize_dynamic_with_layout(img.clone())?);
+                }
+                Ok(docs)
+            }
+        }
+    }
+
     /// The continuous-batch spine body for [`Self::recognize_batch`]: prefill every
     /// page, assemble a [`rswa::BatchedRingCache`] from the per-page rings, then
     /// drive the [`batch_scheduler::BatchScheduler`] to emit every page's tokens at

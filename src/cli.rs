@@ -206,9 +206,17 @@ pub enum Command {
 
 #[derive(Clone, Debug, Args)]
 pub struct ResidentDaemonArgs {
-    /// The resolved model artifact path this daemon serves (its identity key).
+    /// The resolved model artifact path this daemon serves by default.
+    /// Required in loopback TCP mode; optional in multi-model `--unix-socket` mode.
     #[arg(long)]
-    pub model_root: PathBuf,
+    pub model_root: Option<PathBuf>,
+    /// Optional Unix domain socket path (`0600` permissions) for sandboxes without loopback TCP.
+    #[cfg(unix)]
+    #[arg(long)]
+    pub unix_socket: Option<PathBuf>,
+    /// Maximum number of hydrated models kept warm simultaneously in the daemon LRU cache.
+    #[arg(long, default_value_t = 1)]
+    pub max_resident_models: usize,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1444,7 +1452,17 @@ pub fn run(cli: Cli) -> FocrResult<()> {
         Command::Runs(args) => run_runs(&args),
         Command::Sync(args) => run_sync(&args),
         Command::Doctor(args) => run_doctor(&args),
-        Command::ResidentDaemon(args) => crate::resident::run_daemon(&args.model_root),
+        Command::ResidentDaemon(args) => {
+            #[cfg(unix)]
+            let unix_socket = args.unix_socket;
+            #[cfg(not(unix))]
+            let unix_socket = None;
+            crate::resident::run_daemon_with_config(crate::resident::ResidentDaemonConfig {
+                default_model_root: args.model_root,
+                unix_socket,
+                max_resident_models: args.max_resident_models,
+            })
+        }
     }
 }
 

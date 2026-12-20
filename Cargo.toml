@@ -246,6 +246,10 @@ tiff = ["image/tiff"]
 # signal handling or network path. `docs/library-output.md` is the contract and
 # `tests/library_contract.rs` holds the dependency line.
 library = ["mmap", "pdf", "tiff"]
+# Opt in to unstable aarch64 NEON dotprod/i8mm stdarch intrinsics (nightly only).
+# Disabled by default so Stable Rust 1.95+ builds cleanly without `#![feature]`
+# gates while keeping x86_64 AVX-512-VNNI/AVX-VNNI/AVX2 and scalar paths active.
+nightly-simd = []
 mimalloc = []
 
 # The browser/wasm boundary crate (site/pkg's source) shares this workspace so

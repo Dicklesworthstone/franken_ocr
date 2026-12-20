@@ -244,7 +244,7 @@ fn detect() -> Caps {
     // property of the Apple core, not of macOS. Gating on `target_os = "macos"`
     // silently dropped every iOS build into the Neoverse branch and preferred
     // the measured-slower SMMLA kernel on A-series silicon.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "nightly-simd"))]
     {
         // `is_aarch64_feature_detected!` is safe: it reads HWCAP / sysctl and is
         // the documented gate for the matching intrinsics. We only push (and

@@ -32,12 +32,14 @@
 //! that steer inference cannot be re-applied to a live process, so an env
 //! fingerprint mismatch refuses the request and the client runs inline.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -109,10 +111,17 @@ const DEFAULT_SPAWN_WAIT: Duration = Duration::from_secs(30);
 /// absurd allocation in the client.
 const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Request size cap (pre-auth): paths + option scalars run a few KB.
+/// Request size cap (pre-auth TCP): paths + option scalars run a few KB.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
-const PROTOCOL: u64 = 8;
+/// Request size cap for authenticated Unix-socket requests carrying inline
+/// base64-encoded PNG/JPEG image payloads (`op: "ocr_regions_batch"`).
+#[cfg(unix)]
+const MAX_UNIX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
+/// Resident daemon wire protocol version (v9 adds Unix-socket multi-model LRU
+/// and batched in-memory region OCR `"op": "ocr_regions_batch"`).
+pub const PROTOCOL: u64 = 9;
 
 /// Upper clamp for user-supplied second counts (one year). `Instant + Duration`
 /// PANICS on overflow, so an absurd `FOCR_RESIDENT_*_SECS` value must not reach
@@ -1342,7 +1351,8 @@ fn handle_connection_with_queue(
         refuse(&mut stream, "auth", "bad token");
         return;
     }
-    if request.get("protocol").and_then(Value::as_u64) != Some(PROTOCOL)
+    let proto = request.get("protocol").and_then(Value::as_u64);
+    if !matches!(proto, Some(PROTOCOL | 8))
         || request.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION"))
     {
         // A different binary version must not be served by this process; the
@@ -1592,6 +1602,960 @@ fn handle_connection_with_queue(
             let _ = stream.write_all(format!("{reply}\n").as_bytes());
         }
     }
+}
+
+// ------------------------------------------------ multi-model LRU + Unix socket (PROTOCOL = 9)
+
+/// Startup configuration for [`run_daemon_with_config`].
+#[derive(Debug, Clone)]
+pub struct ResidentDaemonConfig {
+    /// Default model artifact root (required in loopback TCP mode; optional in
+    /// multi-model `--unix-socket` mode where each request carries `model_root`).
+    pub default_model_root: Option<PathBuf>,
+    /// Optional Unix domain socket path (`0600` permissions) for sandboxes
+    /// without loopback TCP.
+    pub unix_socket: Option<PathBuf>,
+    /// Maximum number of hydrated models held simultaneously in the daemon's
+    /// bounded LRU cache (defaults to `1`, e.g. `3` for `got-ocr2` + `onechart`
+    /// + `smolvlm2`).
+    pub max_resident_models: usize,
+}
+
+/// Run the resident daemon according to `config`.
+///
+/// When `config.unix_socket` is `Some`, binds a `0600` Unix domain socket
+/// serving `PROTOCOL = 9` multi-model LRU requests (`"op": "ocr"` and
+/// `"op": "ocr_regions_batch"`). Otherwise runs the classic loopback TCP daemon
+/// against `config.default_model_root`.
+///
+/// # Errors
+/// Fails on invalid configuration, bind errors, or state-file setup errors.
+pub fn run_daemon_with_config(config: ResidentDaemonConfig) -> FocrResult<()> {
+    if config.max_resident_models == 0 {
+        return Err(FocrError::Usage(
+            "--max-resident-models must be at least 1".into(),
+        ));
+    }
+    #[cfg(unix)]
+    if let Some(socket_path) = config.unix_socket {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(LiveOcrBackend);
+        let _ = serve_unix_socket_with_backend(
+            &socket_path,
+            config.default_model_root.as_deref(),
+            config.max_resident_models,
+            idle_period(),
+            shutdown,
+            backend,
+        )?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    if config.unix_socket.is_some() {
+        return Err(FocrError::Usage(
+            "--unix-socket is only supported on Unix platforms".into(),
+        ));
+    }
+    let model_root = config.default_model_root.ok_or_else(|| {
+        FocrError::Usage("--model-root is required when --unix-socket is not provided".into())
+    })?;
+    run_daemon(&model_root)
+}
+
+/// Pure-Rust RFC 4648 standard Base64 encoder for in-memory PNG/JPEG transport
+/// over `PROTOCOL = 9`.
+#[must_use]
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Pure-Rust RFC 4648 standard Base64 decoder (ignores ASCII whitespace).
+///
+/// # Errors
+/// Returns [`FocrError::InputDecode`] on malformed characters or length.
+pub fn decode_base64(input: &str) -> FocrResult<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err(FocrError::InputDecode(
+            "invalid base64 payload length".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let (quads, _) = clean.as_chunks::<4>();
+    for (idx, &[c0, c1, c2, c3]) in quads.iter().enumerate() {
+        let is_last = idx + 1 == quads.len();
+        let v0 = val(c0).ok_or_else(|| FocrError::InputDecode("invalid base64 byte".into()))?;
+        let v1 = val(c1).ok_or_else(|| FocrError::InputDecode("invalid base64 byte".into()))?;
+        if c2 == b'=' && c3 == b'=' && is_last {
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if c3 == b'=' && is_last {
+            let v2 = val(c2).ok_or_else(|| FocrError::InputDecode("invalid base64 byte".into()))?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        } else {
+            let v2 = val(c2).ok_or_else(|| FocrError::InputDecode("invalid base64 byte".into()))?;
+            let v3 = val(c3).ok_or_else(|| FocrError::InputDecode("invalid base64 byte".into()))?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
+    }
+    Ok(out)
+}
+
+/// Crop a validated `[x1, y1, x2, y2]` pixel region from `img` in memory.
+///
+/// # Errors
+/// Returns [`FocrError::Usage`] if `x1 >= x2`, `y1 >= y2`, or the box exceeds
+/// the decoded image bounds.
+pub fn crop_region_image(
+    img: &image::DynamicImage,
+    bbox: [u32; 4],
+) -> FocrResult<image::DynamicImage> {
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    let [x1, y1, x2, y2] = bbox;
+    if x1 >= x2 || y1 >= y2 || x2 > w || y2 > h {
+        return Err(FocrError::Usage(format!(
+            "invalid region bbox [{x1}, {y1}, {x2}, {y2}] for {w}x{h} image"
+        )));
+    }
+    Ok(img.crop_imm(x1, y1, x2 - x1, y2 - y1))
+}
+
+/// Cache accounting snapshot for [`ResidentModelCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidentCacheStats {
+    pub loads: u64,
+    pub warm_hits: u64,
+    pub evictions: u64,
+    pub resident_count: usize,
+    pub max_resident_models: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ResidentModelKey {
+    canonical_model_root: PathBuf,
+    fingerprint: String,
+}
+
+struct CachedModelEntry<H> {
+    handle: H,
+    stamp: (u64, u64),
+    last_used_seq: u64,
+}
+
+/// Bounded LRU cache of hydrated resident model handles shared by one daemon
+/// process (enforcing `--max-resident-models N`).
+pub struct ResidentModelCache<H> {
+    max_models: usize,
+    seq: u64,
+    entries: BTreeMap<ResidentModelKey, CachedModelEntry<H>>,
+    loads: u64,
+    warm_hits: u64,
+    evictions: u64,
+}
+
+impl<H> ResidentModelCache<H> {
+    /// Construct a bounded LRU cache holding at most `max_models.max(1)` models.
+    #[must_use]
+    pub fn new(max_models: usize) -> Self {
+        Self {
+            max_models: max_models.max(1),
+            seq: 0,
+            entries: BTreeMap::new(),
+            loads: 0,
+            warm_hits: 0,
+            evictions: 0,
+        }
+    }
+
+    /// Snapshot of cumulative loads, warm hits, evictions, and live count.
+    #[must_use]
+    pub fn stats(&self) -> ResidentCacheStats {
+        ResidentCacheStats {
+            loads: self.loads,
+            warm_hits: self.warm_hits,
+            evictions: self.evictions,
+            resident_count: self.entries.len(),
+            max_resident_models: self.max_models,
+        }
+    }
+
+    /// Retrieve an already-hydrated handle for `(model_root, fingerprint)` if
+    /// its artifact stamp still matches, or hydrate via `loader` (evicting the
+    /// least-recently-used handle if the cache is at capacity).
+    ///
+    /// Returns `(&H, warm_hit)`.
+    ///
+    /// # Errors
+    /// Propagates errors from `loader`.
+    pub fn get_or_load(
+        &mut self,
+        model_root: &Path,
+        fingerprint: &str,
+        loader: impl FnOnce(&Path) -> FocrResult<H>,
+    ) -> FocrResult<(&H, bool)> {
+        let canonical_model_root =
+            fs::canonicalize(model_root).unwrap_or_else(|_| model_root.to_path_buf());
+        let stamp = artifact_stamp(&canonical_model_root);
+        let key = ResidentModelKey {
+            canonical_model_root: canonical_model_root.clone(),
+            fingerprint: fingerprint.to_owned(),
+        };
+
+        let stale = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.stamp != stamp);
+        if stale {
+            self.entries.remove(&key);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+
+        if self.entries.contains_key(&key) {
+            self.seq = self.seq.saturating_add(1);
+            self.warm_hits = self.warm_hits.saturating_add(1);
+            let entry = self
+                .entries
+                .get_mut(&key)
+                .expect("checked contains_key above");
+            entry.last_used_seq = self.seq;
+            return Ok((&entry.handle, true));
+        }
+
+        while self.entries.len() >= self.max_models {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.entries.remove(&victim);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+
+        let handle = loader(&canonical_model_root)?;
+        self.seq = self.seq.saturating_add(1);
+        self.loads = self.loads.saturating_add(1);
+        self.entries.insert(
+            key.clone(),
+            CachedModelEntry {
+                handle,
+                stamp,
+                last_used_seq: self.seq,
+            },
+        );
+        let entry = self.entries.get(&key).expect("just inserted");
+        Ok((&entry.handle, false))
+    }
+}
+
+/// Pluggable execution backend for the multi-model Unix-socket daemon.
+pub trait ResidentWorkerBackend: Send + Sync {
+    type Handle: Send;
+
+    /// Hydrate one model handle for `model_root`.
+    ///
+    /// # Errors
+    /// Propagates engine/model load errors.
+    fn hydrate(&self, model_root: &Path) -> FocrResult<Self::Handle>;
+
+    /// Recognize one decoded image with `handle`.
+    ///
+    /// # Errors
+    /// Propagates inference errors.
+    fn recognize_image(
+        &self,
+        handle: &Self::Handle,
+        model_root: &Path,
+        img: image::DynamicImage,
+    ) -> FocrResult<RecognizedDocument>;
+
+    /// Recognize a batch of pre-cropped in-memory regions with `handle`.
+    ///
+    /// # Errors
+    /// Propagates batched inference errors.
+    fn recognize_regions_batch(
+        &self,
+        handle: &Self::Handle,
+        model_root: &Path,
+        crops: Vec<image::DynamicImage>,
+    ) -> FocrResult<Vec<RecognizedDocument>>;
+
+    /// Stable model identifier for wire responses.
+    fn model_id(&self, handle: &Self::Handle, model_root: &Path) -> String;
+}
+
+/// Live production backend backed by [`OcrEngine`] (sharing one global kernel
+/// pool across all cached resident models and routing dense region batches
+/// through `got::recognize_batch` / `smolvlm2::recognize_batch` / `onechart::recognize_batch`).
+pub struct LiveOcrBackend;
+
+impl ResidentWorkerBackend for LiveOcrBackend {
+    type Handle = OcrEngine;
+
+    fn hydrate(&self, _model_root: &Path) -> FocrResult<Self::Handle> {
+        OcrEngine::new()
+    }
+
+    fn recognize_image(
+        &self,
+        handle: &Self::Handle,
+        model_root: &Path,
+        img: image::DynamicImage,
+    ) -> FocrResult<RecognizedDocument> {
+        let mut docs = handle.recognize_images_batch_with_model(model_root, vec![img])?;
+        docs.pop()
+            .ok_or_else(|| FocrError::Other(anyhow::anyhow!("empty single-image batch result")))
+    }
+
+    fn recognize_regions_batch(
+        &self,
+        handle: &Self::Handle,
+        model_root: &Path,
+        crops: Vec<image::DynamicImage>,
+    ) -> FocrResult<Vec<RecognizedDocument>> {
+        handle.recognize_images_batch_with_model(model_root, crops)
+    }
+
+    fn model_id(&self, handle: &Self::Handle, model_root: &Path) -> String {
+        handle.loaded_model_identity().map_or_else(
+            || model_root.to_string_lossy().into_owned(),
+            |m| m.model_id.to_owned(),
+        )
+    }
+}
+
+/// One region result returned by `"op": "ocr_regions_batch"`.
+#[derive(Debug, Clone)]
+pub struct RegionBatchItem {
+    pub index: usize,
+    pub bbox: [u32; 4],
+    pub document: RecognizedDocument,
+}
+
+/// Structured client reply for `"op": "ocr_regions_batch"`.
+#[derive(Debug, Clone)]
+pub struct RegionBatchReply {
+    pub model_id: String,
+    pub warm_model_hit: bool,
+    pub resident_models: usize,
+    pub cache_loads: u64,
+    pub cache_warm_hits: u64,
+    pub cache_evictions: u64,
+    pub regions: Vec<RegionBatchItem>,
+}
+
+/// Structured client reply for single-image Unix-socket `"op": "ocr"`.
+#[derive(Debug, Clone)]
+pub struct UnixOcrReply {
+    pub document: RecognizedDocument,
+    pub model_id: String,
+    pub warm_model_hit: bool,
+    pub resident_models: usize,
+    pub cache_loads: u64,
+    pub cache_warm_hits: u64,
+    pub cache_evictions: u64,
+}
+
+#[cfg(unix)]
+fn parse_regions_wire(value: Option<&Value>) -> FocrResult<Vec<[u32; 4]>> {
+    let arr = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| FocrError::Usage("ocr_regions_batch requires a `regions` array".into()))?;
+    if arr.is_empty() {
+        return Err(FocrError::Usage(
+            "ocr_regions_batch `regions` array must not be empty".into(),
+        ));
+    }
+    let mut regions = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let coords = item.as_array().ok_or_else(|| {
+            FocrError::Usage(format!(
+                "region[{idx}] must be a 4-element [x1,y1,x2,y2] array"
+            ))
+        })?;
+        if coords.len() != 4 {
+            return Err(FocrError::Usage(format!(
+                "region[{idx}] must have 4 coordinates, got {}",
+                coords.len()
+            )));
+        }
+        let mut bbox = [0u32; 4];
+        for (slot, val) in bbox.iter_mut().zip(coords.iter()) {
+            let v = val.as_u64().ok_or_else(|| {
+                FocrError::Usage(format!(
+                    "region[{idx}] coordinate must be a non-negative integer"
+                ))
+            })?;
+            *slot = u32::try_from(v).map_err(|_| {
+                FocrError::Usage(format!("region[{idx}] coordinate exceeds u32: {v}"))
+            })?;
+        }
+        regions.push(bbox);
+    }
+    Ok(regions)
+}
+
+#[cfg(unix)]
+fn load_request_image(request: &Value) -> FocrResult<image::DynamicImage> {
+    if let Some(b64) = request.get("image_b64").and_then(Value::as_str) {
+        let raw = decode_base64(b64)?;
+        return crate::preprocess::decode_bytes(&raw);
+    }
+    if let Some(path) = request.get("image").and_then(Value::as_str)
+        && !path.is_empty()
+    {
+        return crate::preprocess::decode_path(Path::new(path));
+    }
+    Err(FocrError::Usage(
+        "request requires either `image_b64` or `image` path".into(),
+    ))
+}
+
+#[cfg(unix)]
+fn handle_unix_connection<B: ResidentWorkerBackend>(
+    mut stream: std::os::unix::net::UnixStream,
+    default_model_root: Option<&Path>,
+    cache: &mut ResidentModelCache<B::Handle>,
+    backend: &B,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let newline = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                    break pos;
+                }
+                if buffer.len() >= MAX_UNIX_REQUEST_BYTES {
+                    let reply = json!({
+                        "ok": false,
+                        "kind": "request",
+                        "message": "unix request exceeds 32 MiB limit",
+                    });
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    };
+    let Ok(request) = serde_json::from_slice::<Value>(&buffer[..newline]) else {
+        let reply = json!({ "ok": false, "kind": "request", "message": "malformed json" });
+        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        return;
+    };
+
+    let write_ocr_err = |stream: &mut std::os::unix::net::UnixStream, error: &FocrError| {
+        let reply = json!({
+            "ok": false,
+            "kind": "ocr",
+            "exit_code": error.exit_code(),
+            "message": wire_message(error),
+        });
+        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        let _ = stream.flush();
+    };
+
+    let proto = request.get("protocol").and_then(Value::as_u64);
+    if !matches!(proto, Some(PROTOCOL | 8))
+        || request.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION"))
+    {
+        let reply =
+            json!({ "ok": false, "kind": "version", "message": "protocol or version mismatch" });
+        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        return;
+    }
+
+    let model_root = if let Some(model_root_str) = request.get("model_root").and_then(Value::as_str)
+        && !model_root_str.is_empty()
+    {
+        PathBuf::from(model_root_str)
+    } else if let Some(default_root) = default_model_root {
+        default_root.to_path_buf()
+    } else {
+        let reply = json!({ "ok": false, "kind": "request", "message": "missing model_root" });
+        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        return;
+    };
+    let options = request.get("options").cloned().unwrap_or_else(|| json!({}));
+    let fingerprint = load_fingerprint(&options);
+
+    crate::native_engine::set_decode_overrides(decode_overrides_from_wire(&options));
+    crate::native_engine::set_preprocess_overrides(preprocess_overrides_from_wire(&options));
+    crate::native_engine::force_got_format(
+        options
+            .get("format")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    );
+    crate::native_engine::force_got_square_pad(
+        options
+            .get("square_pad")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    );
+    crate::native_engine::set_got_region(region_from_wire(options.get("region")));
+    crate::native_engine::set_smolvlm2_question(
+        options
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    );
+
+    let img = match load_request_image(&request) {
+        Ok(img) => img,
+        Err(err) => {
+            write_ocr_err(&mut stream, &err);
+            return;
+        }
+    };
+
+    let op = request.get("op").and_then(Value::as_str).unwrap_or("ocr");
+
+    match op {
+        "ocr" => {
+            let outcome = cache
+                .get_or_load(&model_root, &fingerprint, |root| backend.hydrate(root))
+                .and_then(|(handle, warm_hit)| {
+                    let doc = backend.recognize_image(handle, &model_root, img)?;
+                    let model_id = backend.model_id(handle, &model_root);
+                    Ok((doc, model_id, warm_hit))
+                });
+            let stats = cache.stats();
+            match outcome {
+                Ok((doc, model_id, warm_hit)) => {
+                    let layout: Vec<Value> = doc.layout.iter().map(LayoutSpan::to_json).collect();
+                    let reply = json!({
+                        "ok": true,
+                        "protocol": PROTOCOL,
+                        "op": "ocr",
+                        "model_id": model_id,
+                        "model_root": model_root.to_string_lossy(),
+                        "warm_model_hit": warm_hit,
+                        "resident_models": stats.resident_count,
+                        "cache_stats": {
+                            "loads": stats.loads,
+                            "warm_hits": stats.warm_hits,
+                            "evictions": stats.evictions,
+                            "max_resident_models": stats.max_resident_models,
+                        },
+                        "markdown": doc.markdown,
+                        "raw": doc.raw,
+                        "layout": layout,
+                    });
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) => write_ocr_err(&mut stream, &err),
+            }
+        }
+        "ocr_regions_batch" => {
+            let bboxes = match parse_regions_wire(request.get("regions")) {
+                Ok(b) => b,
+                Err(err) => {
+                    write_ocr_err(&mut stream, &err);
+                    return;
+                }
+            };
+            let mut crops = Vec::with_capacity(bboxes.len());
+            for &bbox in &bboxes {
+                match crop_region_image(&img, bbox) {
+                    Ok(crop) => crops.push(crop),
+                    Err(err) => {
+                        write_ocr_err(&mut stream, &err);
+                        return;
+                    }
+                }
+            }
+            let outcome = cache
+                .get_or_load(&model_root, &fingerprint, |root| backend.hydrate(root))
+                .and_then(|(handle, warm_hit)| {
+                    let docs = backend.recognize_regions_batch(handle, &model_root, crops)?;
+                    let model_id = backend.model_id(handle, &model_root);
+                    Ok((docs, model_id, warm_hit))
+                });
+            let stats = cache.stats();
+            match outcome {
+                Ok((docs, model_id, warm_hit)) => {
+                    let regions_json: Vec<Value> = docs
+                        .into_iter()
+                        .zip(bboxes)
+                        .enumerate()
+                        .map(|(index, (doc, bbox))| {
+                            let layout: Vec<Value> =
+                                doc.layout.iter().map(LayoutSpan::to_json).collect();
+                            json!({
+                                "index": index,
+                                "bbox": bbox,
+                                "markdown": doc.markdown,
+                                "raw": doc.raw,
+                                "layout": layout,
+                            })
+                        })
+                        .collect();
+                    let reply = json!({
+                        "ok": true,
+                        "protocol": PROTOCOL,
+                        "op": "ocr_regions_batch",
+                        "model_id": model_id,
+                        "model_root": model_root.to_string_lossy(),
+                        "warm_model_hit": warm_hit,
+                        "resident_models": stats.resident_count,
+                        "cache_stats": {
+                            "loads": stats.loads,
+                            "warm_hits": stats.warm_hits,
+                            "evictions": stats.evictions,
+                            "max_resident_models": stats.max_resident_models,
+                        },
+                        "regions": regions_json,
+                    });
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) => write_ocr_err(&mut stream, &err),
+            }
+        }
+        other => {
+            let reply = json!({
+                "ok": false,
+                "kind": "request",
+                "message": format!("unsupported op: {other}"),
+            });
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        }
+    }
+}
+
+/// Bind a `0600` Unix domain socket at `socket_path` and serve `PROTOCOL = 9`
+/// multi-model LRU requests (`"op": "ocr"` and `"op": "ocr_regions_batch"`)
+/// until `idle` elapses without a request or `shutdown` becomes `true`.
+///
+/// # Errors
+/// Returns bind or socket-permission errors.
+#[cfg(unix)]
+pub fn serve_unix_socket_with_backend<B: ResidentWorkerBackend>(
+    socket_path: &Path,
+    default_model_root: Option<&Path>,
+    max_resident_models: usize,
+    idle: Duration,
+    shutdown: Arc<AtomicBool>,
+    backend: Arc<B>,
+) -> FocrResult<ResidentCacheStats> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| FocrError::Other(anyhow::anyhow!("unix socket dir: {e}")))?;
+    }
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("unix socket bind: {e}")))?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("unix socket chmod 0600: {e}")))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("unix socket nonblocking: {e}")))?;
+
+    let mut cache: ResidentModelCache<B::Handle> = ResidentModelCache::new(max_resident_models);
+    let mut deadline = Instant::now() + idle;
+
+    loop {
+        if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Ok(cache.stats());
+        }
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                crate::reset_shutdown();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_unix_connection(
+                        stream,
+                        default_model_root,
+                        &mut cache,
+                        backend.as_ref(),
+                    );
+                }));
+                if outcome.is_err() {
+                    eprintln!(
+                        "focr resident unix daemon: request panicked; connection dropped, cache kept"
+                    );
+                }
+                deadline = Instant::now() + idle;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => {
+                return Err(FocrError::Other(anyhow::anyhow!(
+                    "unix socket accept error: {err}"
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_roundtrip(socket_path: &Path, request: &Value) -> FocrResult<Value> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("unix connect: {e}")))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("unix read timeout: {e}")))?;
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("unix write: {e}")))?;
+
+    let mut line = Vec::new();
+    let mut buf = [0_u8; 8192];
+    loop {
+        let count = stream
+            .read(&mut buf)
+            .map_err(|e| FocrError::Other(anyhow::anyhow!("unix read: {e}")))?;
+        if count == 0 {
+            break;
+        }
+        line.extend_from_slice(&buf[..count]);
+        if let Some(pos) = line.iter().position(|&b| b == b'\n') {
+            line.truncate(pos);
+            break;
+        }
+        if line.len() >= MAX_REPLY_BYTES {
+            return Err(FocrError::Other(anyhow::anyhow!(
+                "unix daemon reply exceeded {MAX_REPLY_BYTES} bytes"
+            )));
+        }
+    }
+    let reply: Value = serde_json::from_slice(&line)
+        .map_err(|e| FocrError::Other(anyhow::anyhow!("unix reply json: {e}")))?;
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = reply
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|c| i32::try_from(c).ok())
+            .unwrap_or(crate::error::EXIT_GENERIC);
+        let msg = reply
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unix resident daemon error")
+            .to_owned();
+        return Err(wire_error(code, msg));
+    }
+    Ok(reply)
+}
+
+/// Send a single-image `"op": "ocr"` request with inline image bytes over a
+/// `0600` Unix domain socket (`PROTOCOL = 9`).
+///
+/// # Errors
+/// Propagates socket or OCR errors.
+#[cfg(unix)]
+pub fn try_recognize_unix(
+    socket_path: &Path,
+    model_root: &Path,
+    image_bytes: &[u8],
+    options: Value,
+) -> FocrResult<UnixOcrReply> {
+    let request = json!({
+        "protocol": PROTOCOL,
+        "op": "ocr",
+        "version": env!("CARGO_PKG_VERSION"),
+        "model_root": model_root.to_string_lossy(),
+        "image_b64": encode_base64(image_bytes),
+        "options": options,
+    });
+    let reply = unix_roundtrip(socket_path, &request)?;
+    let layout = reply
+        .get("layout")
+        .and_then(Value::as_array)
+        .map(|spans| spans.iter().filter_map(LayoutSpan::from_json).collect())
+        .unwrap_or_default();
+    let stats = reply.get("cache_stats").cloned().unwrap_or(Value::Null);
+    Ok(UnixOcrReply {
+        document: RecognizedDocument {
+            markdown: reply
+                .get("markdown")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            raw: reply
+                .get("raw")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            layout,
+        },
+        model_id: reply
+            .get("model_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        warm_model_hit: reply
+            .get("warm_model_hit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        resident_models: reply
+            .get("resident_models")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0),
+        cache_loads: stats.get("loads").and_then(Value::as_u64).unwrap_or(0),
+        cache_warm_hits: stats.get("warm_hits").and_then(Value::as_u64).unwrap_or(0),
+        cache_evictions: stats.get("evictions").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+/// Send an `"op": "ocr_regions_batch"` request with inline image bytes and
+/// pixel bounding boxes `[[x1, y1, x2, y2], ...]` over a `0600` Unix domain
+/// socket (`PROTOCOL = 9`).
+///
+/// # Errors
+/// Propagates socket, region-validation, or OCR errors.
+#[cfg(unix)]
+pub fn try_recognize_regions_batch_unix(
+    socket_path: &Path,
+    model_root: &Path,
+    image_bytes: &[u8],
+    regions: &[[u32; 4]],
+    options: Value,
+) -> FocrResult<RegionBatchReply> {
+    let request = json!({
+        "protocol": PROTOCOL,
+        "op": "ocr_regions_batch",
+        "version": env!("CARGO_PKG_VERSION"),
+        "model_root": model_root.to_string_lossy(),
+        "image_b64": encode_base64(image_bytes),
+        "regions": regions,
+        "options": options,
+    });
+    let reply = unix_roundtrip(socket_path, &request)?;
+    let stats = reply.get("cache_stats").cloned().unwrap_or(Value::Null);
+    let items = reply
+        .get("regions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| FocrError::Other(anyhow::anyhow!("missing regions array in batch reply")))?;
+    let mut parsed_regions = Vec::with_capacity(items.len());
+    for (fallback_idx, item) in items.iter().enumerate() {
+        let index = item
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(fallback_idx);
+        let bbox_arr = item.get("bbox").and_then(Value::as_array);
+        let bbox = match bbox_arr {
+            Some(arr) if arr.len() == 4 => [
+                arr[0]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                arr[1]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                arr[2]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                arr[3]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+            ],
+            _ => [0, 0, 0, 0],
+        };
+        let layout = item
+            .get("layout")
+            .and_then(Value::as_array)
+            .map(|spans| spans.iter().filter_map(LayoutSpan::from_json).collect())
+            .unwrap_or_default();
+        parsed_regions.push(RegionBatchItem {
+            index,
+            bbox,
+            document: RecognizedDocument {
+                markdown: item
+                    .get("markdown")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                raw: item
+                    .get("raw")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                layout,
+            },
+        });
+    }
+    Ok(RegionBatchReply {
+        model_id: reply
+            .get("model_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        warm_model_hit: reply
+            .get("warm_model_hit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        resident_models: reply
+            .get("resident_models")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0),
+        cache_loads: stats.get("loads").and_then(Value::as_u64).unwrap_or(0),
+        cache_warm_hits: stats.get("warm_hits").and_then(Value::as_u64).unwrap_or(0),
+        cache_evictions: stats.get("evictions").and_then(Value::as_u64).unwrap_or(0),
+        regions: parsed_regions,
+    })
 }
 
 #[cfg(test)]
