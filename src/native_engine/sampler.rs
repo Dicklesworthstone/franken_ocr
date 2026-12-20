@@ -18,8 +18,235 @@
 //! (The architecture names this `decode.rs`; the substrate skeleton keeps it as
 //! `sampler` per the engine module list, with the AR loop living here.)
 
+use std::cell::RefCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::tensor::Mat;
 use crate::error::{FocrError, FocrResult};
+
+/// Explicitly UNCALIBRATED raw greedy logit-margin summary (integer millilogits).
+///
+/// Captured opt-in via `--include-raw-token-margins` directly from the greedy
+/// logits vector (`logit_top1 - logit_top2`, zero extra GEMV cost). These are raw
+/// uncalibrated logit gaps, NOT calibrated probabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RawTokenMarginSummary {
+    /// Always `true`: marks these values as raw uncalibrated logit margins, never
+    /// calibrated probabilities.
+    pub uncalibrated: bool,
+    /// Number of greedy decode steps whose `(logit_top1 - logit_top2)` margin was
+    /// captured.
+    pub token_count: usize,
+    /// Minimum observed `(logit_top1 - logit_top2)` across captured steps, in
+    /// deterministic integer millilogits (`round((top1 - top2) * 1000)`).
+    pub raw_min_logit_margin_milli: i64,
+    /// Mean `(logit_top1 - logit_top2)` across captured steps, in deterministic
+    /// integer millilogits (`(sum_milli + token_count / 2) / token_count`).
+    pub raw_mean_logit_margin_milli: i64,
+}
+
+/// Incremental deterministic accumulator for [`RawTokenMarginSummary`].
+#[derive(Debug, Clone, Default)]
+pub struct RawTokenMarginAccumulator {
+    count: usize,
+    min_milli: i64,
+    sum_milli: i128,
+}
+
+impl RawTokenMarginAccumulator {
+    /// Record one step's integer millilogit margin (`>= 0`).
+    pub fn record_milli(&mut self, margin_milli: i64) {
+        let m = margin_milli.max(0);
+        if self.count == 0 || m < self.min_milli {
+            self.min_milli = m;
+        }
+        self.sum_milli += i128::from(m);
+        self.count += 1;
+    }
+
+    /// Scan `logits` for `(top1 - top2)` and record its integer millilogit margin.
+    pub fn record_logits(&mut self, logits: &[f32]) {
+        if let Some(m) = raw_top1_top2_margin_milli(logits) {
+            self.record_milli(m);
+        }
+    }
+
+    /// Finalize into [`RawTokenMarginSummary`], or `None` if zero steps were recorded.
+    #[must_use]
+    pub fn finish(&self) -> Option<RawTokenMarginSummary> {
+        if self.count == 0 {
+            return None;
+        }
+        let n = self.count as i128;
+        let mean = (self.sum_milli + n / 2) / n;
+        Some(RawTokenMarginSummary {
+            uncalibrated: true,
+            token_count: self.count,
+            raw_min_logit_margin_milli: self.min_milli,
+            raw_mean_logit_margin_milli: i64::try_from(mean).unwrap_or(i64::MAX),
+        })
+    }
+}
+
+/// Compute the deterministic integer millilogit gap `round((top1 - top2) * 1000)`
+/// from a greedy logits slice (`O(len)` scan, zero extra GEMV).
+///
+/// Non-finite (`-inf`, `+inf`, `NaN`) entries are ignored as masked/invalid;
+/// returns `None` when fewer than two finite candidate logits exist.
+#[must_use]
+pub fn raw_top1_top2_margin_milli(logits: &[f32]) -> Option<i64> {
+    let mut top1 = f32::NEG_INFINITY;
+    let mut top2 = f32::NEG_INFINITY;
+    let mut finite_count = 0usize;
+    for &v in logits {
+        if !v.is_finite() {
+            continue;
+        }
+        finite_count += 1;
+        if v >= top1 {
+            top2 = top1;
+            top1 = v;
+        } else if v > top2 {
+            top2 = v;
+        }
+    }
+    if finite_count < 2 || !top1.is_finite() || !top2.is_finite() {
+        return None;
+    }
+    let diff = (f64::from(top1) - f64::from(top2)).max(0.0);
+    let scaled = (diff * 1000.0).round();
+    if !scaled.is_finite() {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let clamped = scaled.clamp(0.0, i64::MAX as f64) as i64;
+    Some(clamped)
+}
+
+static INCLUDE_RAW_TOKEN_MARGINS: AtomicBool = AtomicBool::new(false);
+static LAST_RAW_TOKEN_MARGINS: Mutex<Option<RawTokenMarginSummary>> = Mutex::new(None);
+static LAST_BATCH_RAW_TOKEN_MARGINS: Mutex<Vec<Option<RawTokenMarginSummary>>> =
+    Mutex::new(Vec::new());
+
+thread_local! {
+    static ACTIVE_MARGIN_ACCUMULATOR: RefCell<Option<RawTokenMarginAccumulator>> =
+        const { RefCell::new(None) };
+}
+
+/// Toggle opt-in uncalibrated raw logit-margin telemetry (`--include-raw-token-margins`).
+/// Default is `false` (zero overhead, zero output schema changes).
+pub fn set_include_raw_token_margins(on: bool) {
+    INCLUDE_RAW_TOKEN_MARGINS.store(on, Ordering::Relaxed);
+    if !on {
+        clear_last_raw_token_margins();
+    }
+}
+
+/// Whether opt-in raw token logit-margin capture is currently enabled.
+#[must_use]
+pub fn include_raw_token_margins_enabled() -> bool {
+    INCLUDE_RAW_TOKEN_MARGINS.load(Ordering::Relaxed)
+}
+
+/// Clear any previously recorded raw token margin summaries.
+pub fn clear_last_raw_token_margins() {
+    if let Ok(mut guard) = LAST_RAW_TOKEN_MARGINS.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = LAST_BATCH_RAW_TOKEN_MARGINS.lock() {
+        guard.clear();
+    }
+}
+
+/// Store the raw token margin summary for the most recent single-stream decode.
+pub fn record_last_raw_token_margins(summary: Option<RawTokenMarginSummary>) {
+    if let Ok(mut guard) = LAST_RAW_TOKEN_MARGINS.lock() {
+        *guard = summary;
+    }
+}
+
+/// Take (and clear) the raw token margin summary from the most recent decode.
+#[must_use]
+pub fn take_last_raw_token_margins() -> Option<RawTokenMarginSummary> {
+    LAST_RAW_TOKEN_MARGINS
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+/// Store per-stream raw token margin summaries from a batched greedy decode.
+pub fn record_last_batch_raw_token_margins(summaries: Vec<Option<RawTokenMarginSummary>>) {
+    if let Ok(mut guard) = LAST_BATCH_RAW_TOKEN_MARGINS.lock() {
+        *guard = summaries;
+    }
+}
+
+/// Take (and clear) per-stream raw token margin summaries from the most recent
+/// batched greedy decode.
+#[must_use]
+pub fn take_last_batch_raw_token_margins() -> Vec<Option<RawTokenMarginSummary>> {
+    LAST_BATCH_RAW_TOKEN_MARGINS
+        .lock()
+        .ok()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default()
+}
+
+/// Record one step's margin into the active thread-local capture scope, if any.
+pub(crate) fn record_active_logits_margin(logits: &[f32]) {
+    if !include_raw_token_margins_enabled() {
+        return;
+    }
+    ACTIVE_MARGIN_ACCUMULATOR.with(|slot| {
+        if let Some(acc) = slot.borrow_mut().as_mut() {
+            acc.record_logits(logits);
+        }
+    });
+}
+
+/// RAII scope that captures greedy step margins on the current thread when
+/// [`include_raw_token_margins_enabled`] is `true` and publishes the finalized
+/// [`RawTokenMarginSummary`] on drop.
+pub(crate) struct RawMarginCaptureGuard {
+    active: bool,
+    previous: Option<RawTokenMarginAccumulator>,
+}
+
+impl RawMarginCaptureGuard {
+    #[must_use]
+    pub(crate) fn start_if_enabled() -> Self {
+        if !include_raw_token_margins_enabled() {
+            record_last_raw_token_margins(None);
+            return Self {
+                active: false,
+                previous: None,
+            };
+        }
+        let previous = ACTIVE_MARGIN_ACCUMULATOR.with(|slot| {
+            slot.borrow_mut()
+                .replace(RawTokenMarginAccumulator::default())
+        });
+        Self {
+            active: true,
+            previous,
+        }
+    }
+}
+
+impl Drop for RawMarginCaptureGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let finished = ACTIVE_MARGIN_ACCUMULATOR.with(|slot| {
+            let current = slot.borrow_mut().take();
+            *slot.borrow_mut() = self.previous.take();
+            current.and_then(|acc| acc.finish())
+        });
+        record_last_raw_token_margins(finished);
+    }
+}
 
 /// Vocabulary size — the lm_head output width and logits-row length
 /// (`config.json:118` `"vocab_size": 129280`, [SPEC-081]). Kept as a named
@@ -617,6 +844,7 @@ pub(crate) fn argmax_row(logits: &[f32]) -> FocrResult<u32> {
         }
     }
     let best_idx = best.map_or(0, |(i, _)| i);
+    record_active_logits_margin(logits);
     Ok(best_idx as u32)
 }
 

@@ -742,6 +742,7 @@ mod tests {
             layout: vec![LayoutSpan {
                 label: "title".into(),
                 boxes: vec![[0, 1, 9, 10]],
+                boxes_norm_1000: vec![[0, 100, 900, 1000]],
                 level: Some(1),
                 text: Some("first".into()),
             }],

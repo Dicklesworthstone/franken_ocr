@@ -72,7 +72,9 @@ pub use native_engine::checkpoint::{ResumeKey, RunFiles};
 pub use native_engine::model_arch;
 pub use native_engine::{
     BatchOutcome, DocumentEvent, DocumentOptions, ExtractedFigure, Half, LayoutSpan, PageFinish,
-    PageOrigin, PageResult, PageWindow, RecognizedDocument, ResumePolicy, StreamedPage,
+    PageOrigin, PageResult, PageWindow, RawTokenMarginAccumulator, RawTokenMarginSummary,
+    RecognizedDocument, ResumePolicy, StreamedPage, grid_999_to_norm_1000, normalize_box_1000,
+    raw_top1_top2_margin_milli, set_include_raw_token_margins,
 };
 
 /// The version of the document output contract, `docs/library-output.md`. A new
@@ -679,6 +681,23 @@ impl OcrEngine {
             .ok()
             .and_then(|slot| slot.as_ref().map(std::sync::Arc::clone))
             .and_then(|model| model.take_last_decode())
+    }
+
+    /// Take (consume) the opt-in uncalibrated [`native_engine::RawTokenMarginSummary`]
+    /// from the most recent single-stream greedy decode (when
+    /// `--include-raw-token-margins` is enabled). Returns `None` when disabled.
+    #[must_use]
+    pub fn take_last_raw_token_margins(&self) -> Option<native_engine::RawTokenMarginSummary> {
+        native_engine::take_last_raw_token_margins()
+    }
+
+    /// Take (consume) per-stream uncalibrated raw token margin summaries from
+    /// the most recent batched greedy decode. Empty when disabled.
+    #[must_use]
+    pub fn take_batch_raw_token_margins(
+        &self,
+    ) -> Vec<Option<native_engine::RawTokenMarginSummary>> {
+        native_engine::take_last_batch_raw_token_margins()
     }
 
     /// Take (consume) one [`native_engine::DecodeReport`] per image of the

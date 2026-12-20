@@ -157,8 +157,13 @@ pub enum Command {
         pages: Option<String>,
         /// Write one JSON record per page with embedded glyph codes, Unicode mappings and text positions.
         /// Supports embedded Type0/Identity-H and Type1C/WinAnsi font subsets.
-        #[arg(long, conflicts_with = "ocr_fallback")]
+        #[arg(long, conflicts_with_all = ["ocr_fallback", "pdf_text_layer"])]
         glyphs_jsonl: bool,
+        /// Extract general born-digital text spans with upright `0..=1000` bounding
+        /// boxes as JSON lines, reporting per-page `unmapped_glyph_count`,
+        /// `image_xobject_count`, and `requires_visual_ocr` fail-closed.
+        #[arg(long, conflicts_with = "glyphs_jsonl")]
+        pdf_text_layer: bool,
         /// Use visual OCR for visible page content when its text layer is missing or unreadable.
         #[arg(long)]
         ocr_fallback: bool,
@@ -266,6 +271,12 @@ pub struct OcrArgs {
     /// or tall-image strip.
     #[arg(long)]
     pub raw: bool,
+    /// Opt-in general born-digital PDF text-layer fast path: extracts exact
+    /// text and upright `0..=1000` boxes directly when every glyph has an
+    /// admitted Unicode mapping and zero raster Image XObjects are present;
+    /// falls through to visual OCR whenever `requires_visual_ocr` is true.
+    #[arg(long)]
+    pub pdf_text_layer: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -588,6 +599,12 @@ pub struct OcrRequestArgs {
     /// watch for `low_yield: true` on `run_complete`.
     #[arg(long)]
     pub fail_on_low_yield: bool,
+    /// Opt-in uncalibrated raw greedy logit-margin telemetry
+    /// (`raw_min_logit_margin_milli`, `raw_mean_logit_margin_milli`,
+    /// `raw_token_margins`) on `--json` and `resident-daemon` replies.
+    /// Zero change to decoded tokens or default schemas when off.
+    #[arg(long)]
+    pub include_raw_token_margins: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -617,6 +634,7 @@ pub struct OcrRequest {
     pub resume: Option<ResumeMode>,
     pub keep_checkpoint: bool,
     pub no_resident: bool,
+    pub include_raw_token_margins: bool,
 }
 
 impl OcrArgs {
@@ -637,6 +655,7 @@ impl RobotRunArgs {
             robot: true,
             check: false,
             raw: false,
+            pdf_text_layer: false,
         }
     }
 }
@@ -724,6 +743,7 @@ impl OcrRequestArgs {
             resume: self.resume,
             keep_checkpoint: self.keep_checkpoint,
             no_resident: self.no_resident,
+            include_raw_token_margins: self.include_raw_token_margins,
         })
     }
 
@@ -1432,12 +1452,14 @@ pub fn run(cli: Cli) -> FocrResult<()> {
             pages,
             ocr_fallback,
             glyphs_jsonl,
+            pdf_text_layer,
             model,
         } => run_pdf_text(
             &path,
             pages.as_deref(),
             ocr_fallback,
             glyphs_jsonl,
+            pdf_text_layer,
             model.as_deref(),
         ),
         Command::RecoverPages {
@@ -2296,6 +2318,7 @@ fn run_pdf_text(
     pages: Option<&str>,
     ocr_fallback: bool,
     glyphs_jsonl: bool,
+    pdf_text_layer: bool,
     model: Option<&Path>,
 ) -> FocrResult<()> {
     use std::io::Write as _;
@@ -2314,6 +2337,15 @@ fn run_pdf_text(
     for (position, index) in selected.into_iter().enumerate() {
         if crate::shutdown_requested() {
             return Err(FocrError::Cancelled);
+        }
+        if pdf_text_layer {
+            let record = pdf.extract_text_layer(index)?;
+            serde_json::to_writer(&mut stdout, &record)
+                .map_err(|e| write_error(std::io::Error::other(e)))?;
+            stdout.write_all(b"\n").map_err(write_error)?;
+            stdout.flush().map_err(write_error)?;
+            crate::cancel_checkpoint()?;
+            continue;
         }
         if glyphs_jsonl {
             let record = pdf
@@ -2539,10 +2571,97 @@ fn run_ocr_inner(
     native_engine::set_smolvlm2_question(request.question.clone());
     native_engine::set_decode_overrides(decode_overrides_from(&request));
     native_engine::set_preprocess_overrides(preprocess_overrides_from(&request));
+    native_engine::set_include_raw_token_margins(request.include_raw_token_margins);
     if let Some(err) = forced_test_error()? {
         return Err(err);
     }
     native_engine::validate_test_max_positions()?;
+
+    // Opt-in born-digital `--pdf-text-layer` fast path: if every selected page
+    // decodes cleanly with zero unmapped glyphs and zero raster Image XObjects,
+    // emit exact text and upright 0..=1000 boxes without loading any OCR model.
+    // Any page with `requires_visual_ocr == true` falls through to visual OCR.
+    if args.pdf_text_layer {
+        if !pdf::looks_like_pdf(&request.image) {
+            return Err(FocrError::Usage(format!(
+                "--pdf-text-layer requires a PDF input, got {}",
+                request.image.display()
+            )));
+        }
+        let pdf = pdf::PdfPages::open(&request.image)?;
+        let selected = crate::page_source::select_pages(request.pages.as_deref(), pdf.len())?;
+        let mut extracted = Vec::with_capacity(selected.len());
+        for index in selected {
+            extracted.push(pdf.extract_text_layer(index)?);
+        }
+        if !extracted.is_empty() && extracted.iter().all(|p| !p.requires_visual_ocr) {
+            let markdown = extracted
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let shape = OutputShape {
+                json: args.json || output_is_json(args.output.as_deref()),
+                raw: args.raw,
+            };
+            if shape.json {
+                let pages_json: Vec<serde_json::Value> = extracted
+                    .iter()
+                    .map(|p| {
+                        let layout: Vec<serde_json::Value> = p
+                            .to_layout_spans()
+                            .iter()
+                            .map(native_engine::LayoutSpan::to_json)
+                            .collect();
+                        serde_json::json!({
+                            "page": p.page,
+                            "text": p.text,
+                            "layout": layout,
+                            "pdf_text_layer": p,
+                        })
+                    })
+                    .collect();
+                let value = serde_json::json!({
+                    "schema_version": robot::ROBOT_SCHEMA_VERSION,
+                    "source": "pdf_text_layer",
+                    "markdown": markdown,
+                    "pages": pages_json,
+                });
+                if let Some(path) = args.output.as_deref() {
+                    let mut out = serde_json::to_string_pretty(&value).map_err(|e| {
+                        FocrError::Other(anyhow::anyhow!(
+                            "serializing PDF text-layer JSON for {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    out.push('\n');
+                    std::fs::write(path, out).map_err(|e| {
+                        FocrError::Other(anyhow::anyhow!(
+                            "writing PDF text-layer JSON to {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                } else {
+                    emit(&value);
+                }
+            } else if let Some(path) = args.output.as_deref() {
+                let out = if markdown.ends_with('\n') {
+                    markdown
+                } else {
+                    format!("{markdown}\n")
+                };
+                std::fs::write(path, out).map_err(|e| {
+                    FocrError::Other(anyhow::anyhow!(
+                        "writing PDF text-layer output to {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            } else {
+                println!("{markdown}");
+            }
+            return Ok(());
+        }
+    }
     // Resolve the figure-extraction policy BEFORE the forward so a usage error
     // (e.g. `--extract-figures` without a place to put the subfolder) fires fast.
     let figure_plan = FigurePlan::resolve(&args)?;
@@ -2718,6 +2837,7 @@ fn run_ocr_inner(
     let mut resident_model: Option<native_engine::ModelIdentity> = None;
     let mut resident_music: Option<native_engine::MusicPageMeta> = None;
     let mut resident_chart: Option<native_engine::ChartPageMeta> = None;
+    let mut resident_raw_margins: Option<native_engine::RawTokenMarginSummary> = None;
     let stages = robot_mode.then(|| Arc::new(robot::StageClock::start()));
     if let Some(stages) = &stages {
         let stages = Arc::clone(stages);
@@ -2807,6 +2927,7 @@ fn run_ocr_inner(
                     resident_model = reply.model;
                     resident_music = reply.music;
                     resident_chart = reply.chart;
+                    resident_raw_margins = reply.raw_token_margins;
                     reply.document
                 }
                 None => recognize_with_autodownload(&request, robot_mode, |model| match model {
@@ -2938,6 +3059,13 @@ fn run_ocr_inner(
     // `--json` forces JSON; a `.json` output path selects it implicitly. (When no
     // `-o` is given, `output_is_json(None)` is false, so stdout behavior is exactly
     // the legacy `args.json` choice.)
+    let raw_token_margins = if request.include_raw_token_margins {
+        resident_raw_margins.or_else(|| engine.take_last_raw_token_margins())
+    } else {
+        None
+    };
+    native_engine::set_include_raw_token_margins(false);
+
     let shape = OutputShape {
         json: args.json || output_is_json(args.output.as_deref()),
         raw: args.raw,
@@ -2949,6 +3077,7 @@ fn run_ocr_inner(
         warnings: &run_warnings,
         model: model.as_ref(),
         kern: kern.as_ref(),
+        raw_token_margins: raw_token_margins.as_ref(),
     };
 
     // An `-o/--output FILE` writes the result to disk (markdown or JSON-with-boxes)
@@ -2992,6 +3121,11 @@ fn run_ocr_inner(
             }
             if let Some(meta) = &chart_meta {
                 event["chart"] = chart_meta_to_json(meta);
+            }
+            if let Some(margins) = raw_token_margins {
+                event["raw_min_logit_margin_milli"] = margins.raw_min_logit_margin_milli.into();
+                event["raw_mean_logit_margin_milli"] = margins.raw_mean_logit_margin_milli.into();
+                event["raw_token_margins"] = serde_json::json!(margins);
             }
             if let Some(kern) = &kern {
                 kern.merge_into(&mut event);
@@ -3048,6 +3182,7 @@ struct RunExtras<'a> {
     warnings: &'a [native_engine::RunWarning],
     model: Option<&'a native_engine::ModelIdentity>,
     kern: Option<&'a KernExport>,
+    raw_token_margins: Option<&'a native_engine::RawTokenMarginSummary>,
 }
 
 impl RunExtras<'_> {
@@ -3068,6 +3203,11 @@ impl RunExtras<'_> {
         }
         if let Some(kern) = self.kern {
             kern.merge_into(value);
+        }
+        if let Some(margins) = self.raw_token_margins {
+            value["raw_min_logit_margin_milli"] = margins.raw_min_logit_margin_milli.into();
+            value["raw_mean_logit_margin_milli"] = margins.raw_mean_logit_margin_milli.into();
+            value["raw_token_margins"] = serde_json::json!(margins);
         }
     }
 }
@@ -3480,6 +3620,7 @@ fn resident_recognition(
         square_pad: request.square_pad,
         region: request.region,
         question: request.question.as_deref(),
+        include_raw_token_margins: request.include_raw_token_margins,
         on_stage: Some(&on_stage),
     })
 }
@@ -7774,6 +7915,7 @@ mod tests {
                     threads: None,
                     timing: false,
                     fail_on_low_yield: false,
+                    include_raw_token_margins: false,
                 },
                 json: false,
                 output: None,
@@ -7783,6 +7925,7 @@ mod tests {
                 robot: true,
                 check: false,
                 raw: false,
+                pdf_text_layer: false,
             }),
         };
         assert_eq!(ErrorMode::from_cli(&cli), ErrorMode::Robot);
@@ -7820,6 +7963,7 @@ mod tests {
                         threads: None,
                         timing: false,
                         fail_on_low_yield: false,
+                        include_raw_token_margins: false,
                     },
                 })),
             },
@@ -7857,6 +8001,7 @@ mod tests {
                 threads: None,
                 timing: false,
                 fail_on_low_yield: false,
+                include_raw_token_margins: false,
             },
             json: false,
             output: None,
@@ -7866,6 +8011,7 @@ mod tests {
             robot: false,
             check: false,
             raw: false,
+            pdf_text_layer: false,
         };
         let err = args.to_request().expect_err("negative base-size is usage");
         assert!(matches!(err, FocrError::Usage(_)), "got {err:?}");
@@ -8380,12 +8526,14 @@ mod tests {
                 native_engine::LayoutSpan {
                     label: "title".to_string(),
                     boxes: vec![[10, 20, 110, 60]],
+                    boxes_norm_1000: vec![[10, 20, 110, 60]],
                     level: None,
                     text: Some("# Title".to_string()),
                 },
                 native_engine::LayoutSpan {
                     label: "title".to_string(),
                     boxes: vec![[10, 70, 110, 90]],
+                    boxes_norm_1000: vec![[10, 70, 110, 90]],
                     level: Some(2),
                     text: None,
                 },
@@ -8621,6 +8769,7 @@ mod tests {
             let span = native_engine::LayoutSpan {
                 label: "title".to_string(),
                 boxes: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
+                boxes_norm_1000: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
                 level,
                 text,
             };
@@ -9061,6 +9210,7 @@ mod tests {
                 layout: vec![native_engine::LayoutSpan {
                     label: "staff".into(),
                     boxes: vec![[4, 120, 804, 210]],
+                    boxes_norm_1000: vec![[4, 120, 804, 210]],
                     level: None,
                     text: None,
                 }],
@@ -9421,6 +9571,7 @@ mod tests {
                     layout: vec![native_engine::LayoutSpan {
                         label: "text".to_string(),
                         boxes: vec![[0, 0, 5, 5]],
+                        boxes_norm_1000: vec![[0, 0, 5, 5]],
                         level: None,
                         text: None,
                     }],
@@ -9464,6 +9615,7 @@ mod tests {
         let span = native_engine::LayoutSpan {
             label: "title".to_string(),
             boxes: vec![[1, 2, 3, 4]],
+            boxes_norm_1000: vec![[1, 2, 3, 4]],
             level: Some(1),
             text: None,
         };
@@ -9507,7 +9659,12 @@ mod tests {
             serde_json::json!({
                 "page": 1, "run_index": 1, "width": 640, "height": 480, "text": "page 1",
                 "tokens": 7, "finish": "marker",
-                "layout": [{"label": "title", "boxes": [[1, 2, 3, 4]], "level": 1}],
+                "layout": [{
+                    "label": "title",
+                    "boxes": [[1, 2, 3, 4]],
+                    "boxes_norm_1000": [[1, 2, 3, 4]],
+                    "level": 1,
+                }],
             }),
             "no half, no window, and elapsed_ms only on the robot event"
         );
@@ -10049,6 +10206,7 @@ mod tests {
             layout: vec![native_engine::LayoutSpan {
                 label: "text".into(),
                 boxes: vec![[10, 20, 30, 40]],
+                boxes_norm_1000: vec![[16, 42, 47, 83]],
                 level: None,
                 text: Some(format!("page {source_page}")),
             }],
@@ -10184,6 +10342,7 @@ mod tests {
             layout: vec![native_engine::LayoutSpan {
                 label: "text".to_string(),
                 boxes: vec![[1, 2, 3, 4]],
+                boxes_norm_1000: vec![[1, 2, 3, 4]],
                 level: None,
                 text: Some("hello world".to_string()),
             }],
@@ -10271,6 +10430,7 @@ mod tests {
                 threads: None,
                 timing: false,
                 fail_on_low_yield: false,
+                include_raw_token_margins: false,
             },
             json: false,
             output: None,
@@ -10280,6 +10440,7 @@ mod tests {
             robot: false,
             check: false,
             raw: false,
+            pdf_text_layer: false,
         };
         f(&mut args);
         args

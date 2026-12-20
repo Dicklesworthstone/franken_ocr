@@ -193,11 +193,20 @@ fn assert_well_formed(name: &str, body: &str, layout: &[LayoutSpan]) {
     assert!(!layout.is_empty(), "{name}: no spans");
     for span in layout {
         assert!(!span.boxes.is_empty(), "{name}: {span:?} has no box");
+        assert_eq!(
+            span.boxes_norm_1000.len(),
+            span.boxes.len(),
+            "{name}: boxes_norm_1000 length mismatch on {span:?}"
+        );
         for &[x1, y1, x2, y2] in &span.boxes {
             assert!((0..=i64::from(SIZE.0)).contains(&x1), "{name}: {span:?}");
             assert!((0..=i64::from(SIZE.0)).contains(&x2), "{name}: {span:?}");
             assert!((0..=i64::from(SIZE.1)).contains(&y1), "{name}: {span:?}");
             assert!((0..=i64::from(SIZE.1)).contains(&y2), "{name}: {span:?}");
+        }
+        for &[nx0, ny0, nx1, ny1] in &span.boxes_norm_1000 {
+            assert!(nx0 <= nx1 && nx1 <= 1000, "{name}: bad x norm box {span:?}");
+            assert!(ny0 <= ny1 && ny1 <= 1000, "{name}: bad y norm box {span:?}");
         }
     }
     assert_eq!(

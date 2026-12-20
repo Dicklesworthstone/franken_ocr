@@ -52,6 +52,12 @@ pub mod vision_siglip;
 pub mod weights;
 pub mod window;
 
+pub use sampler::{
+    RawTokenMarginAccumulator, RawTokenMarginSummary, include_raw_token_margins_enabled,
+    raw_top1_top2_margin_milli, set_include_raw_token_margins, take_last_batch_raw_token_margins,
+    take_last_raw_token_margins,
+};
+
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -2546,10 +2552,45 @@ pub fn chart_warning(meta: &ChartPageMeta) -> Option<RunWarning> {
     })
 }
 
+/// Convert a single model-grid box `[x0, y0, x1, y1]` (on the model's `0..=999`
+/// grid) directly to post-rotation upright normalized `0..=1000` millipercents,
+/// guaranteeing `x0 <= x1 <= 1000` and `y0 <= y1 <= 1000`.
+#[must_use]
+pub fn grid_999_to_norm_1000(grid_box: [i64; 4]) -> [u16; 4] {
+    let scale = |v: i64| -> u16 {
+        let clamped = v.clamp(0, 999);
+        let scaled = (clamped * 1000 + 499) / 999;
+        u16::try_from(scaled.clamp(0, 1000)).unwrap_or(1000)
+    };
+    let (x0, x1) = (scale(grid_box[0]), scale(grid_box[2]));
+    let (y0, y1) = (scale(grid_box[1]), scale(grid_box[3]));
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
+/// Normalize a pixel bounding box `[x0, y0, x1, y1]` against post-rotation
+/// upright image dimensions `(image_w, image_h)` into `0..=1000` millipercents,
+/// guaranteeing `x0 <= x1 <= 1000` and `y0 <= y1 <= 1000`.
+#[must_use]
+pub fn normalize_box_1000(box_px: [i64; 4], image_w: u32, image_h: u32) -> [u16; 4] {
+    let scale = |v: i64, dim: u32| -> u16 {
+        if dim == 0 {
+            return 0;
+        }
+        let dim_i = i64::from(dim);
+        let clamped = v.clamp(0, dim_i);
+        let scaled = (clamped * 1000 + dim_i / 2) / dim_i;
+        u16::try_from(scaled.clamp(0, 1000)).unwrap_or(1000)
+    };
+    let (x0, x1) = (scale(box_px[0], image_w), scale(box_px[2], image_w));
+    let (y0, y1) = (scale(box_px[1], image_h), scale(box_px[3], image_h));
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
 /// One parsed layout span from the model's grounding output: a ref/det label
 /// or Unlimited-OCR-2 block label (`"title"`, `"text"`, `"image"`, …) plus its
 /// bounding boxes in PIXEL coordinates `[x1, y1, x2, y2]` for the source image
-/// (de-normalized from the model's 0..=999 grid). Surfaced by
+/// (de-normalized from the model's 0..=999 grid) and normalized post-rotation
+/// upright `0..=1000` coordinates (`boxes_norm_1000`). Surfaced by
 /// [`OcrModel::recognize_with_layout`] for the `focr ocr --json` /
 /// `-o out.json` structured-output path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2558,6 +2599,9 @@ pub struct LayoutSpan {
     pub label: String,
     /// Pixel bounding boxes `[x1, y1, x2, y2]`; a span may carry several.
     pub boxes: Vec<[i64; 4]>,
+    /// Post-rotation upright normalized bounding boxes `[x0, y0, x1, y1]` in
+    /// `0..=1000` integer millipercents (`x0 <= x1 <= 1000`, `y0 <= y1 <= 1000`).
+    pub boxes_norm_1000: Vec<[u16; 4]>,
     /// The heading level of an Unlimited-OCR-2 `title` block (`<LEVELn>`, U2-E3b);
     /// `None` for v1 spans and unleveled blocks.
     pub level: Option<u8>,
@@ -2568,11 +2612,16 @@ pub struct LayoutSpan {
 }
 
 impl LayoutSpan {
-    /// The span as `{label, boxes}`, plus `level` and `text` when it has them:
-    /// the `--json` layout entry and the resident daemon's wire form.
+    /// The span as `{label, boxes, boxes_norm_1000}`, plus `level` and `text`
+    /// when it has them: the `--json` layout entry and the resident daemon's
+    /// wire form.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
-        let mut value = serde_json::json!({ "label": self.label, "boxes": self.boxes });
+        let mut value = serde_json::json!({
+            "label": self.label,
+            "boxes": self.boxes,
+            "boxes_norm_1000": self.boxes_norm_1000,
+        });
         if let Some(level) = self.level {
             value["level"] = level.into();
         }
@@ -2584,7 +2633,8 @@ impl LayoutSpan {
 
     /// The inverse of [`Self::to_json`]; `None` without a string `label` or a
     /// `boxes` array. A box that is not four integers is skipped, as is a
-    /// `level` that is not a `u8` and a `text` that is not a string.
+    /// `level` that is not a `u8` and a `text` that is not a string. Legacy
+    /// wire entries omitting `boxes_norm_1000` parse with an empty vector.
     #[must_use]
     pub fn from_json(value: &serde_json::Value) -> Option<Self> {
         let label = value.get("label")?.as_str()?.to_owned();
@@ -2604,6 +2654,34 @@ impl LayoutSpan {
                 Some(out)
             })
             .collect();
+        let boxes_norm_1000 = value
+            .get("boxes_norm_1000")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|b| {
+                        let coords = b.as_array()?;
+                        if coords.len() != 4 {
+                            return None;
+                        }
+                        let mut out = [0_u16; 4];
+                        for (slot, coord) in out.iter_mut().zip(coords) {
+                            let v = coord.as_u64()?;
+                            if v > 1000 {
+                                return None;
+                            }
+                            *slot = u16::try_from(v).ok()?;
+                        }
+                        Some([
+                            out[0].min(out[2]),
+                            out[1].min(out[3]),
+                            out[0].max(out[2]),
+                            out[1].max(out[3]),
+                        ])
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let level = value
             .get("level")
             .and_then(serde_json::Value::as_u64)
@@ -2615,6 +2693,7 @@ impl LayoutSpan {
         Some(Self {
             label,
             boxes,
+            boxes_norm_1000,
             level,
             text,
         })
@@ -7005,6 +7084,7 @@ impl OcrModel {
             .saturating_sub(prompt_len + forced_prefix);
         let mut stats = DocumentStats::default();
         let mut finish_reason = FinishReason::Length;
+        let _margin_guard = sampler::RawMarginCaptureGuard::start_if_enabled();
         let td = Instant::now();
         decoder::prof::reset();
         loop {
@@ -8641,6 +8721,7 @@ impl OcrModel {
         runaway_guard: &mut sampler::RunawayGuard,
     ) -> FocrResult<Vec<u32>> {
         timing_log(&format!("precision {}", precision.name()));
+        let _margin_guard = sampler::RawMarginCaptureGuard::start_if_enabled();
         let hidden_dim = inputs_embeds.cols;
         let prefill_len = inputs_embeds.rows;
 
@@ -8760,6 +8841,7 @@ impl OcrModel {
     ) -> FocrResult<Vec<u32>> {
         self.require_full_int8_authorization()?;
         timing_log("precision focr-full-int8");
+        let _margin_guard = sampler::RawMarginCaptureGuard::start_if_enabled();
         let hidden_dim = inputs_embeds.cols;
         let prefill_len = inputs_embeds.rows;
 
@@ -9121,6 +9203,7 @@ impl OcrModel {
         runaway_guard: &mut sampler::RunawayGuard,
     ) -> FocrResult<Vec<u32>> {
         let hidden_dim = inputs_embeds.cols;
+        let _margin_guard = sampler::RawMarginCaptureGuard::start_if_enabled();
 
         let table = self.embed_table()?;
         let vocab = table.rows();

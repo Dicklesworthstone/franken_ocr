@@ -336,6 +336,7 @@ mod tests {
             layout: vec![LayoutSpan {
                 label: "text".to_string(),
                 boxes: vec![[1, 2, 3, 4]],
+                boxes_norm_1000: vec![[1, 2, 3, 4]],
                 level: None,
                 text: Some("first strip".to_string()),
             }],
@@ -351,6 +352,7 @@ mod tests {
             layout: vec![LayoutSpan {
                 label: "text".to_string(),
                 boxes: vec![[5, 6, 7, 8]],
+                boxes_norm_1000: vec![[5, 6, 7, 8]],
                 level: None,
                 text: None,
             }],

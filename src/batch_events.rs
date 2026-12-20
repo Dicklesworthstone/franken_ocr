@@ -706,6 +706,7 @@ mod tests {
             layout: vec![crate::LayoutSpan {
                 label: "title".into(),
                 boxes: vec![[1, 2, 30, 40]],
+                boxes_norm_1000: vec![[10, 10, 300, 200]],
                 level: Some(1),
                 text: Some("中文 title".into()),
             }],

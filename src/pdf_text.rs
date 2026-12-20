@@ -3386,6 +3386,565 @@ fn hash_field(hash: &mut Sha256, role: &[u8], value: &[u8]) {
     hash.update(value);
 }
 
+// ---------------------------------------------------------------------------
+// General born-digital `--pdf-text-layer` fast path (fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Frozen schema identifier for [`PdfTextLayerPage`].
+pub const PDF_TEXT_LAYER_SCHEMA_V1: &str = "franken_ocr.pdf.text_layer.v1";
+
+/// One positioned text span extracted from a born-digital PDF content stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct PdfTextLayerSpan {
+    /// Decoded Unicode text containing only glyphs with admitted Unicode mappings.
+    pub text: String,
+    /// Post-rotation upright normalized bounding box `[x0, y0, x1, y1]` in
+    /// `0..=1000` integer millipercents (`x0 <= x1 <= 1000`, `y0 <= y1 <= 1000`,
+    /// top-left origin).
+    pub bbox_norm_1000: [u16; 4],
+    /// Page font resource name (without leading `/`).
+    pub font_resource: String,
+    /// Number of glyphs in this span that lacked an admitted Unicode mapping.
+    pub unmapped_glyph_count: usize,
+}
+
+/// Fail-closed general born-digital text-layer extraction result for one page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct PdfTextLayerPage {
+    /// Schema identifier ([`PDF_TEXT_LAYER_SCHEMA_V1`]).
+    pub schema_version: String,
+    /// 1-based page number.
+    pub page: usize,
+    /// Ordered positioned spans extracted from page content and nested Form XObjects.
+    pub spans: Vec<PdfTextLayerSpan>,
+    /// Joined Unicode text in content/line order.
+    pub text: String,
+    /// Total count of shown glyphs on this page that lacked an admitted Unicode
+    /// mapping (never guessed).
+    pub unmapped_glyph_count: usize,
+    /// Total count of painted raster Image XObjects (and inline images) on this
+    /// page or inside its Form XObjects.
+    pub image_xobject_count: usize,
+    /// `true` whenever visual OCR is required (`unmapped_glyph_count > 0 ||
+    /// image_xobject_count > 0 || spans.is_empty()`).
+    pub requires_visual_ocr: bool,
+    /// Machine-readable reasons why `requires_visual_ocr` is `true` (empty when `false`).
+    pub fallback_reasons: Vec<String>,
+}
+
+impl PdfTextLayerPage {
+    /// Project extracted spans into [`crate::native_engine::LayoutSpan`] entries
+    /// carrying `boxes_norm_1000` (`[0..=1000]` upright coordinates).
+    #[must_use]
+    pub fn to_layout_spans(&self) -> Vec<crate::native_engine::LayoutSpan> {
+        self.spans
+            .iter()
+            .map(|span| {
+                let b = span.bbox_norm_1000;
+                crate::native_engine::LayoutSpan {
+                    label: "text".to_owned(),
+                    boxes: vec![[
+                        i64::from(b[0]),
+                        i64::from(b[1]),
+                        i64::from(b[2]),
+                        i64::from(b[3]),
+                    ]],
+                    boxes_norm_1000: vec![b],
+                    level: None,
+                    text: Some(span.text.clone()),
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LayerPageGeometry {
+    llx: f64,
+    lly: f64,
+    width: f64,
+    height: f64,
+    rotation: i64,
+}
+
+impl LayerPageGeometry {
+    fn from_page(doc: &Document, page_id: ObjectId) -> anyhow::Result<Self> {
+        let box_obj = super::inherited(doc, page_id, b"CropBox")
+            .or_else(|| super::inherited(doc, page_id, b"MediaBox"))
+            .ok_or_else(|| anyhow::anyhow!("PDF page missing MediaBox/CropBox"))?;
+        let resolved = doc.dereference(box_obj)?.1;
+        let arr = resolved.as_array()?;
+        if arr.len() != 4 {
+            anyhow::bail!("PDF page box must have 4 numbers, got {}", arr.len());
+        }
+        let coords = [
+            f64::from(arr[0].as_float()?),
+            f64::from(arr[1].as_float()?),
+            f64::from(arr[2].as_float()?),
+            f64::from(arr[3].as_float()?),
+        ];
+        let llx = coords[0].min(coords[2]);
+        let lly = coords[1].min(coords[3]);
+        let urx = coords[0].max(coords[2]);
+        let ury = coords[1].max(coords[3]);
+        let width = urx - llx;
+        let height = ury - lly;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            anyhow::bail!("PDF page has non-positive MediaBox/CropBox dimensions");
+        }
+        Ok(Self {
+            llx,
+            lly,
+            width,
+            height,
+            rotation: super::page_rotation(doc, page_id),
+        })
+    }
+
+    fn point_to_norm_1000(self, x: f64, y: f64) -> (u16, u16) {
+        let u = ((x - self.llx) / self.width).clamp(0.0, 1.0);
+        let v_pdf = ((y - self.lly) / self.height).clamp(0.0, 1.0);
+        let (nx, ny) = match self.rotation {
+            90 => (v_pdf, u),
+            180 => (1.0 - u, v_pdf),
+            270 => (1.0 - v_pdf, 1.0 - u),
+            _ => (u, 1.0 - v_pdf),
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let qx = (nx.clamp(0.0, 1.0) * 1000.0).round().clamp(0.0, 1000.0) as u16;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let qy = (ny.clamp(0.0, 1.0) * 1000.0).round().clamp(0.0, 1000.0) as u16;
+        (qx, qy)
+    }
+
+    fn run_bbox_norm_1000(
+        self,
+        start: super::digital::Matrix,
+        end: super::digital::Matrix,
+        font_size: f64,
+    ) -> [u16; 4] {
+        let size = font_size.abs().max(1.0);
+        let up_x = start.0[2] * size;
+        let up_y = start.0[3] * size;
+        let corners = [
+            (start.0[4] - 0.2 * up_x, start.0[5] - 0.2 * up_y),
+            (start.0[4] + 0.85 * up_x, start.0[5] + 0.85 * up_y),
+            (end.0[4] - 0.2 * up_x, end.0[5] - 0.2 * up_y),
+            (end.0[4] + 0.85 * up_x, end.0[5] + 0.85 * up_y),
+        ];
+        let mut x0 = 1000_u16;
+        let mut y0 = 1000_u16;
+        let mut x1 = 0_u16;
+        let mut y1 = 0_u16;
+        for (cx, cy) in corners {
+            let (nx, ny) = self.point_to_norm_1000(cx, cy);
+            x0 = x0.min(nx);
+            y0 = y0.min(ny);
+            x1 = x1.max(nx);
+            y1 = y1.max(ny);
+        }
+        [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+    }
+}
+
+#[derive(Clone)]
+struct LayerGraphics<'a> {
+    ctm: super::digital::Matrix,
+    font: Option<&'a Dictionary>,
+    font_name: String,
+    size: f64,
+    leading: f64,
+    scale: f64,
+    character_space: f64,
+    word_space: f64,
+}
+
+impl Default for LayerGraphics<'_> {
+    fn default() -> Self {
+        Self {
+            ctm: super::digital::Matrix::IDENTITY,
+            font: None,
+            font_name: String::new(),
+            size: 0.0,
+            leading: 0.0,
+            scale: 1.0,
+            character_space: 0.0,
+            word_space: 0.0,
+        }
+    }
+}
+
+struct TextLayerWalker<'a> {
+    doc: &'a Document,
+    geometry: LayerPageGeometry,
+    fonts: std::collections::HashMap<*const Dictionary, super::fonts::TextFont<'a>>,
+    forms: Vec<*const Stream>,
+    budget: super::digital::ContentBudget,
+    spans: Vec<PdfTextLayerSpan>,
+    unmapped_glyph_count: usize,
+    image_xobject_count: usize,
+}
+
+impl<'a> TextLayerWalker<'a> {
+    fn resource(
+        &self,
+        res: Option<&'a Dictionary>,
+        kind: &[u8],
+        name: &[u8],
+    ) -> anyhow::Result<&'a Object> {
+        let dict = res
+            .ok_or_else(|| anyhow::anyhow!("missing PDF resources"))?
+            .get_deref(kind, self.doc)?
+            .as_dict()?;
+        Ok(dict.get_deref(name, self.doc)?)
+    }
+
+    fn walk(
+        &mut self,
+        bytes: &[u8],
+        res: Option<&'a Dictionary>,
+        mut g: LayerGraphics<'a>,
+    ) -> anyhow::Result<()> {
+        let content = self.budget.operations(bytes)?;
+        let mut saved: Vec<LayerGraphics<'a>> = Vec::new();
+        let mut line = super::digital::Matrix::IDENTITY;
+        let mut pen = line;
+        for op in &content.operations {
+            let args = op.operands.as_slice();
+            let arg = |idx: usize| -> anyhow::Result<&Object> {
+                args.get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("missing operand {idx} for {}", op.operator))
+            };
+            match op.operator.as_str() {
+                "q" => {
+                    anyhow::ensure!(
+                        saved.len() < MAX_GRAPHICS_STATE_DEPTH,
+                        "graphics state nesting limit exceeded"
+                    );
+                    saved.push(g.clone());
+                }
+                "Q" => {
+                    g = saved
+                        .pop()
+                        .ok_or_else(|| anyhow::anyhow!("unmatched Q in PDF content stream"))?;
+                }
+                "cm" => g.ctm = g.ctm.concat(super::digital::Matrix::parse(args)?),
+                "BT" => {
+                    line = super::digital::Matrix::IDENTITY;
+                    pen = line;
+                }
+                "Tm" => {
+                    line = super::digital::Matrix::parse(args)?;
+                    pen = line;
+                }
+                "Td" | "TD" => {
+                    let tx = f64::from(arg(0)?.as_float()?);
+                    let ty = f64::from(arg(1)?.as_float()?);
+                    if op.operator == "TD" {
+                        g.leading = -ty;
+                    }
+                    line = line.concat(super::digital::Matrix([1.0, 0.0, 0.0, 1.0, tx, ty]));
+                    pen = line;
+                }
+                "TL" => g.leading = f64::from(arg(0)?.as_float()?),
+                "Tz" => g.scale = f64::from(arg(0)?.as_float()?) / 100.0,
+                "Tc" => g.character_space = f64::from(arg(0)?.as_float()?),
+                "Tw" => g.word_space = f64::from(arg(0)?.as_float()?),
+                "Tf" => {
+                    let name = arg(0)?.as_name()?;
+                    g.font_name = String::from_utf8_lossy(name).into_owned();
+                    g.font = self
+                        .resource(res, b"Font", name)
+                        .ok()
+                        .and_then(|o| o.as_dict().ok());
+                    g.size = f64::from(arg(1)?.as_float()?);
+                }
+                "gs" => {
+                    if let Ok(gs) = self
+                        .resource(res, b"ExtGState", arg(0)?.as_name()?)
+                        .and_then(|o| Ok(o.as_dict()?))
+                        && let Ok(font_obj) = gs.get_deref(b"Font", self.doc)
+                        && let Ok(arr) = font_obj.as_array()
+                        && arr.len() == 2
+                        && let Ok((_, font_ref)) = self.doc.dereference(&arr[0])
+                        && let Ok(font_dict) = font_ref.as_dict()
+                    {
+                        g.font = Some(font_dict);
+                        if let Ok(sz) = arr[1].as_float() {
+                            g.size = f64::from(sz);
+                        }
+                    }
+                }
+                "T*" | "'" | "\"" => {
+                    line = line.concat(super::digital::Matrix([
+                        1.0, 0.0, 0.0, 1.0, 0.0, -g.leading,
+                    ]));
+                    pen = line;
+                    if op.operator == "\"" {
+                        g.word_space = f64::from(arg(0)?.as_float()?);
+                        g.character_space = f64::from(arg(1)?.as_float()?);
+                    }
+                    if op.operator != "T*" {
+                        let s = arg(if op.operator == "'" { 0 } else { 2 })?;
+                        self.show_single(s, &g, &mut pen)?;
+                    }
+                }
+                "Tj" => self.show_single(arg(0)?, &g, &mut pen)?,
+                "TJ" => {
+                    let items = arg(0)?.as_array()?;
+                    self.show_tj_array(items, &g, &mut pen)?;
+                }
+                "BI" => {
+                    self.image_xobject_count = self.image_xobject_count.saturating_add(1);
+                }
+                "Do" => {
+                    let name = arg(0)?.as_name()?;
+                    if let Ok(obj) = self.resource(res, b"XObject", name)
+                        && let Ok(stream) = obj.as_stream()
+                        && let Ok(subtype) = stream.dict.get(b"Subtype").and_then(Object::as_name)
+                    {
+                        if subtype == b"Image" {
+                            self.image_xobject_count = self.image_xobject_count.saturating_add(1);
+                        } else if subtype == b"Form" {
+                            self.walk_form(stream, res, g.clone())?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_form(
+        &mut self,
+        stream: &'a Stream,
+        parent_res: Option<&'a Dictionary>,
+        mut g: LayerGraphics<'a>,
+    ) -> anyhow::Result<()> {
+        let id = std::ptr::from_ref(stream);
+        anyhow::ensure!(!self.forms.contains(&id), "recursive Form XObject");
+        anyhow::ensure!(
+            self.forms.len() < super::digital::MAX_FORMS_DEEP,
+            "Form nesting limit exceeded"
+        );
+        if let Ok(matrix) = stream.dict.get_deref(b"Matrix", self.doc) {
+            g.ctm = g
+                .ctm
+                .concat(super::digital::Matrix::parse(matrix.as_array()?)?);
+        }
+        let form_res = match stream.dict.get(b"Resources") {
+            Ok(r) => Some(self.doc.dereference(r)?.1.as_dict()?),
+            Err(_) => parent_res,
+        };
+        let bytes = self.budget.read_stream(stream)?;
+        self.forms.push(id);
+        let result = self.walk(&bytes, form_res, g);
+        self.forms.pop();
+        result
+    }
+
+    fn decode_and_advance(
+        &mut self,
+        bytes: &[u8],
+        g: &LayerGraphics<'a>,
+        pen: &mut super::digital::Matrix,
+    ) -> anyhow::Result<(
+        String,
+        usize,
+        super::digital::Matrix,
+        super::digital::Matrix,
+    )> {
+        let start = g.ctm.concat(*pen);
+        let Some(font) = g.font else {
+            let unmapped = bytes.len().max(1);
+            let adv = (bytes.len() as f64) * 0.5 * g.size * g.scale;
+            *pen = pen.concat(super::digital::Matrix([1.0, 0.0, 0.0, 1.0, adv, 0.0]));
+            let end = g.ctm.concat(*pen);
+            return Ok((String::new(), unmapped, start, end));
+        };
+        let count = self.fonts.len();
+        let decoder = match self.fonts.entry(std::ptr::from_ref(font)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                anyhow::ensure!(count < 256, "page font limit exceeded");
+                entry.insert(super::fonts::TextFont::new(self.doc, font))
+            }
+        };
+        let (text, unmapped) = decoder.decode_counted(bytes);
+        let (width, chars, spaces) = decoder.advance(bytes).unwrap_or_else(|| {
+            let chars = text.chars().count().max(bytes.len());
+            (
+                chars as f64 * 0.5,
+                chars,
+                bytes.iter().filter(|&&b| b == b' ').count(),
+            )
+        });
+        let dx = g.scale
+            * (width * g.size + chars as f64 * g.character_space + spaces as f64 * g.word_space);
+        *pen = pen.concat(super::digital::Matrix([1.0, 0.0, 0.0, 1.0, dx, 0.0]));
+        let end = g.ctm.concat(*pen);
+        Ok((text, unmapped, start, end))
+    }
+
+    fn show_single(
+        &mut self,
+        value: &Object,
+        g: &LayerGraphics<'a>,
+        pen: &mut super::digital::Matrix,
+    ) -> anyhow::Result<()> {
+        let bytes = value.as_str()?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (text, unmapped, start, end) = self.decode_and_advance(bytes, g, pen)?;
+        self.unmapped_glyph_count = self.unmapped_glyph_count.saturating_add(unmapped);
+        if !text.is_empty() || unmapped > 0 {
+            anyhow::ensure!(
+                self.spans.len() < MAX_TEXT_RUNS,
+                "page text span limit exceeded"
+            );
+            self.spans.push(PdfTextLayerSpan {
+                text,
+                bbox_norm_1000: self.geometry.run_bbox_norm_1000(start, end, g.size),
+                font_resource: g.font_name.clone(),
+                unmapped_glyph_count: unmapped,
+            });
+        }
+        Ok(())
+    }
+
+    fn show_tj_array(
+        &mut self,
+        items: &[Object],
+        g: &LayerGraphics<'a>,
+        pen: &mut super::digital::Matrix,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            items.len() <= MAX_TJ_OPERANDS,
+            "TJ array exceeds operand limit"
+        );
+        let mut combined_text = String::new();
+        let mut combined_unmapped = 0usize;
+        let mut span_start: Option<super::digital::Matrix> = None;
+        let mut span_end: Option<super::digital::Matrix> = None;
+        for part in items {
+            if let Object::String(bytes, _) = part {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let (text, unmapped, start, end) = self.decode_and_advance(bytes, g, pen)?;
+                self.unmapped_glyph_count = self.unmapped_glyph_count.saturating_add(unmapped);
+                if span_start.is_none() {
+                    span_start = Some(start);
+                }
+                span_end = Some(end);
+                combined_text.push_str(&text);
+                combined_unmapped = combined_unmapped.saturating_add(unmapped);
+            } else {
+                let adj = f64::from(part.as_float()?);
+                if adj <= -180.0
+                    && !combined_text.is_empty()
+                    && !combined_text.ends_with(char::is_whitespace)
+                {
+                    combined_text.push(' ');
+                }
+                let dx = -adj * g.size * g.scale / 1000.0;
+                *pen = pen.concat(super::digital::Matrix([1.0, 0.0, 0.0, 1.0, dx, 0.0]));
+            }
+        }
+        if let (Some(start), Some(end)) = (span_start, span_end)
+            && (!combined_text.is_empty() || combined_unmapped > 0)
+        {
+            anyhow::ensure!(
+                self.spans.len() < MAX_TEXT_RUNS,
+                "page text span limit exceeded"
+            );
+            self.spans.push(PdfTextLayerSpan {
+                text: combined_text,
+                bbox_norm_1000: self.geometry.run_bbox_norm_1000(start, end, g.size),
+                font_resource: g.font_name.clone(),
+                unmapped_glyph_count: combined_unmapped,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Extract positioned born-digital text spans with upright `0..=1000` bounding
+/// boxes and explicit fail-closed accounting for unmapped glyphs and raster
+/// Image XObjects.
+pub(super) fn extract_text_layer_page(
+    doc: &Document,
+    page_id: ObjectId,
+    page_index: usize,
+) -> anyhow::Result<PdfTextLayerPage> {
+    let geometry = LayerPageGeometry::from_page(doc, page_id)?;
+    let page_dict = doc.get_dictionary(page_id)?;
+    let resources = super::inherited(doc, page_id, b"Resources")
+        .map(|v| doc.dereference(v)?.1.as_dict())
+        .transpose()?;
+    let mut walker = TextLayerWalker {
+        doc,
+        geometry,
+        fonts: std::collections::HashMap::new(),
+        forms: Vec::new(),
+        budget: super::digital::ContentBudget::default(),
+        spans: Vec::new(),
+        unmapped_glyph_count: 0,
+        image_xobject_count: 0,
+    };
+    if let Ok(contents) = page_dict.get(b"Contents") {
+        let content_bytes = walker.budget.page(doc, contents)?;
+        walker.walk(&content_bytes, resources, LayerGraphics::default())?;
+    }
+
+    let mut joined = String::new();
+    let mut prev_y: Option<u16> = None;
+    for span in &walker.spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            let same_line = prev_y.is_some_and(|py| py.abs_diff(span.bbox_norm_1000[1]) <= 8);
+            if same_line {
+                if !joined.ends_with(char::is_whitespace)
+                    && !span.text.starts_with(char::is_whitespace)
+                {
+                    joined.push(' ');
+                }
+            } else if !joined.ends_with('\n') {
+                joined.push('\n');
+            }
+        }
+        joined.push_str(&span.text);
+        prev_y = Some(span.bbox_norm_1000[1]);
+    }
+
+    let mut fallback_reasons = Vec::new();
+    if walker.unmapped_glyph_count > 0 {
+        fallback_reasons.push("unmapped_glyphs".to_owned());
+    }
+    if walker.image_xobject_count > 0 {
+        fallback_reasons.push("image_xobjects_present".to_owned());
+    }
+    if walker.spans.is_empty() {
+        fallback_reasons.push("no_extracted_text_spans".to_owned());
+    }
+    let requires_visual_ocr = !fallback_reasons.is_empty();
+
+    Ok(PdfTextLayerPage {
+        schema_version: PDF_TEXT_LAYER_SCHEMA_V1.to_owned(),
+        page: page_index + 1,
+        spans: walker.spans,
+        text: joined,
+        unmapped_glyph_count: walker.unmapped_glyph_count,
+        image_xobject_count: walker.image_xobject_count,
+        requires_visual_ocr,
+        fallback_reasons,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;

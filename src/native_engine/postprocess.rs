@@ -1102,6 +1102,12 @@ pub fn parse_layout(decoded: &str, image_w: u32, image_h: u32) -> Vec<super::Lay
         .iter()
         .map(|m| super::LayoutSpan {
             boxes: m.rescaled_boxes(image_w, image_h),
+            boxes_norm_1000: m
+                .boxes
+                .iter()
+                .copied()
+                .map(super::grid_999_to_norm_1000)
+                .collect(),
             text: span_text(&stripped, m, &starts),
             label: m.label.clone(),
             level: m.level,

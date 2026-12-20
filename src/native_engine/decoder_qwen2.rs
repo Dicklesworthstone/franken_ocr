@@ -663,6 +663,8 @@ pub fn generate_greedy(
     let (vocab, hidden) = (embed.rows, embed.cols);
     let mut data = inputs_embeds.data.clone();
     let mut ids = Vec::new();
+    let mut margins = sampler::include_raw_token_margins_enabled()
+        .then(sampler::RawTokenMarginAccumulator::default);
     for _ in 0..max_new {
         crate::cancel_checkpoint()?;
         let rows = data.len() / hidden;
@@ -672,7 +674,12 @@ pub fn generate_greedy(
         // lm_head) — `vocab` above comes from embed.rows, which an untied
         // checkpoint could legitimately size differently (fresh-eyes fix).
         let last = &logits.data[(logits.rows - 1) * logits.cols..];
-        let next = argmax_no_repeat(last, &ids, cfg.no_repeat_ngram_size) as u32;
+        let (next_idx, margin) =
+            argmax_no_repeat_with_margin(last, &ids, cfg.no_repeat_ngram_size, margins.is_some());
+        if let (Some(acc), Some(m)) = (margins.as_mut(), margin) {
+            acc.record_milli(m);
+        }
+        let next = next_idx as u32;
         ids.push(next);
         // reclaim the prefix embeds and append the chosen token's embedding.
         data = cur.data;
@@ -682,6 +689,7 @@ pub fn generate_greedy(
         let te = decoder::embed_tokens(&embed.data, vocab, hidden, &[next])?;
         data.extend_from_slice(&te.data);
     }
+    sampler::record_last_raw_token_margins(margins.and_then(|acc| acc.finish()));
     Ok(ids)
 }
 
@@ -1285,21 +1293,58 @@ fn got_lm_head(w: &GotDecodeWeights<'_>, x_row: &Mat, eps: f32) -> FocrResult<Ve
 /// row-major — the tied embed table OR the arch's untied lm_head
 /// ([`GotDecodeWeights::head_matrix`]), never blindly the embed.
 fn refine_topk_f32(logits: &mut [f32], normed: &[f32], embed: &[f32], hidden: usize) {
+    let _ = refine_topk_f32_with_margin(logits, normed, embed, hidden, false);
+}
+
+/// Recompute the `GOT_LMHEAD_REFINE_K` largest int8-approx `logits` in exact f32
+/// (`normed · embed_row`) and, when `capture_margin` is `true`, simultaneously
+/// compute the uncalibrated `(logit_top1 - logit_top2)` integer millilogit margin
+/// over the refined top-K candidates in L1 cache at zero extra GEMV cost.
+pub fn refine_topk_f32_with_margin(
+    logits: &mut [f32],
+    normed: &[f32],
+    embed: &[f32],
+    hidden: usize,
+    capture_margin: bool,
+) -> Option<i64> {
     let vocab = logits.len();
     let k = GOT_LMHEAD_REFINE_K.min(vocab);
     if k == 0 {
-        return;
+        return None;
     }
     // Partition so idx[..k] index the k largest int8-approx logits (O(vocab), no full sort).
     let mut idx: Vec<u32> = (0..vocab as u32).collect();
     idx.select_nth_unstable_by(k - 1, |&a, &b| {
         logits[b as usize].total_cmp(&logits[a as usize])
     });
+    let mut top1 = f32::NEG_INFINITY;
+    let mut top2 = f32::NEG_INFINITY;
+    let mut finite_count = 0usize;
     for &t in &idx[..k] {
         let t = t as usize;
         let row = &embed[t * hidden..(t + 1) * hidden];
-        logits[t] = normed.iter().zip(row).map(|(&x, &wv)| x * wv).sum();
+        let exact: f32 = normed.iter().zip(row).map(|(&x, &wv)| x * wv).sum();
+        logits[t] = exact;
+        if capture_margin && exact.is_finite() {
+            finite_count += 1;
+            if exact >= top1 {
+                top2 = top1;
+                top1 = exact;
+            } else if exact > top2 {
+                top2 = exact;
+            }
+        }
     }
+    if !capture_margin || finite_count < 2 || !top1.is_finite() || !top2.is_finite() {
+        return None;
+    }
+    let diff = (f64::from(top1) - f64::from(top2)).max(0.0);
+    let scaled = (diff * 1000.0).round();
+    if !scaled.is_finite() {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(scaled.clamp(0.0, i64::MAX as f64) as i64)
 }
 
 /// Seeding prefill: run all `N` positions through the layers (BIT-IDENTICAL to
@@ -1706,6 +1751,7 @@ struct DenseDecoderBatchStep<'w> {
     // Indexed by the scheduler's stable slot, excluding zero-cap pages.
     caps: Vec<usize>,
     eos: u32,
+    margins: Option<Vec<sampler::RawTokenMarginAccumulator>>,
 }
 
 impl batch_scheduler::BatchStep for DenseDecoderBatchStep<'_> {
@@ -1715,11 +1761,19 @@ impl batch_scheduler::BatchStep for DenseDecoderBatchStep<'_> {
     ) -> FocrResult<Vec<batch_scheduler::StreamOut>> {
         let cfg = &self.w.cfg;
         let n = cfg.no_repeat_ngram_size;
+        let capture_margins = self.margins.is_some();
         // 1. Pick each stream's next token from its CURRENT logits row.
         let picks: Vec<_> = slots
             .iter()
             .map(|sl| {
-                let token = argmax_no_repeat(&sl.hidden.data, sl.history, n) as u32;
+                let (token_idx, margin) =
+                    argmax_no_repeat_with_margin(&sl.hidden.data, sl.history, n, capture_margins);
+                if let (Some(accs), Some(m)) = (self.margins.as_mut(), margin)
+                    && let Some(acc) = accs.get_mut(sl.slot_index)
+                {
+                    acc.record_milli(m);
+                }
+                let token = token_idx as u32;
                 let is_eos = token == self.eos;
                 // Dense histories contain only emitted tokens. A terminal pick
                 // needs no next-position embedding, KV row, or logits.
@@ -1846,11 +1900,15 @@ fn generate_greedy_batched_with(
             .with_max_emit(caps[i]),
         );
     }
+    let live_caps: Vec<usize> = caps.iter().copied().filter(|&cap| cap > 0).collect();
+    let capture_margins = sampler::include_raw_token_margins_enabled();
     let mut sched = batch_scheduler::BatchScheduler::from_env(max_new);
     let mut step = DenseDecoderBatchStep {
         w,
         caches: BatchedQwen2KvCache::from_streams(stream_caches),
-        caps: caps.iter().copied().filter(|&cap| cap > 0).collect(),
+        margins: capture_margins
+            .then(|| vec![sampler::RawTokenMarginAccumulator::default(); live_caps.len()]),
+        caps: live_caps,
         eos,
     };
     let out = sched.run(pages, &mut step)?;
@@ -1859,6 +1917,19 @@ fn generate_greedy_batched_with(
         stats.max_concurrent_forwards <= 1,
         "dense spine: >1 live forward"
     );
+    if let Some(accs) = step.margins.take() {
+        let mut per_input = vec![None; caps.len()];
+        let live = caps.iter().enumerate().filter(|(_, cap)| **cap > 0);
+        for ((i, _), acc) in live.zip(accs) {
+            per_input[i] = acc.finish();
+        }
+        if per_input.len() == 1 {
+            sampler::record_last_raw_token_margins(per_input[0]);
+        }
+        sampler::record_last_batch_raw_token_margins(per_input);
+    } else {
+        sampler::record_last_batch_raw_token_margins(Vec::new());
+    }
     if out.len() == caps.len() {
         return Ok(out);
     }
@@ -1938,7 +2009,18 @@ fn generate_greedy_kvcache_with(
     let seed_s = tseed.elapsed().as_secs_f64();
     let tdec = Instant::now();
     let mut ids = Vec::new();
-    let mut next = argmax_no_repeat(&last_logits, &ids, cfg.no_repeat_ngram_size) as u32;
+    let mut margins = sampler::include_raw_token_margins_enabled()
+        .then(sampler::RawTokenMarginAccumulator::default);
+    let (next_idx, margin) = argmax_no_repeat_with_margin(
+        &last_logits,
+        &ids,
+        cfg.no_repeat_ngram_size,
+        margins.is_some(),
+    );
+    if let (Some(acc), Some(m)) = (margins.as_mut(), margin) {
+        acc.record_milli(m);
+    }
+    let mut next = next_idx as u32;
     for _ in 0..max_new {
         crate::cancel_checkpoint()?;
         ids.push(next);
@@ -1949,8 +2031,18 @@ fn generate_greedy_kvcache_with(
         // the new token occupies the position after every currently-cached row.
         let position = caches[0].n_kv;
         let logits = qwen2_decode_step(w, &mut caches, &te, position)?;
-        next = argmax_no_repeat(&logits, &ids, cfg.no_repeat_ngram_size) as u32;
+        let (step_idx, step_margin) = argmax_no_repeat_with_margin(
+            &logits,
+            &ids,
+            cfg.no_repeat_ngram_size,
+            margins.is_some(),
+        );
+        if let (Some(acc), Some(m)) = (margins.as_mut(), step_margin) {
+            acc.record_milli(m);
+        }
+        next = step_idx as u32;
     }
+    sampler::record_last_raw_token_margins(margins.and_then(|acc| acc.finish()));
     if timing {
         let dec_s = tdec.elapsed().as_secs_f64();
         let ns = 1e-9;
@@ -1985,11 +2077,33 @@ fn generate_greedy_kvcache_with(
 /// completion can re-match only by re-emitting prompt text (no observed case).
 /// Composes with the int8+top-K-refine head: a ban removes at most a handful of
 /// ids per step, so the masked argmax still lands inside the refined top-K.
-fn argmax_no_repeat(logits: &[f32], ids: &[u32], n: usize) -> usize {
+fn argmax_no_repeat_with_margin(
+    logits: &[f32],
+    ids: &[u32],
+    n: usize,
+    capture_margin: bool,
+) -> (usize, Option<i64>) {
     match sampler::masked_sliding_window_logits_if_needed(logits, ids, n, 0, &[]) {
-        Some(masked) => argmax(&masked),
-        None => argmax(logits),
+        Some(masked) => {
+            let pick = argmax(&masked);
+            let margin = capture_margin
+                .then(|| sampler::raw_top1_top2_margin_milli(&masked))
+                .flatten();
+            (pick, margin)
+        }
+        None => {
+            let pick = argmax(logits);
+            let margin = capture_margin
+                .then(|| sampler::raw_top1_top2_margin_milli(logits))
+                .flatten();
+            (pick, margin)
+        }
     }
+}
+
+#[cfg(test)]
+fn argmax_no_repeat(logits: &[f32], ids: &[u32], n: usize) -> usize {
+    argmax_no_repeat_with_margin(logits, ids, n, false).0
 }
 
 /// Argmax over a logit row (first max on ties) — the shared greedy pick.

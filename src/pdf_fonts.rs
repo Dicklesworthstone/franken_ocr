@@ -166,6 +166,76 @@ impl<'a> TextFont<'a> {
             }
         }
     }
+
+    /// Decode `bytes` through this font's admitted Unicode mapping without
+    /// guessing unmapped glyphs. Returns `(decoded_text, unmapped_glyph_count)`.
+    pub(super) fn decode_counted(&self, bytes: &[u8]) -> (String, usize) {
+        if bytes.is_empty() {
+            return (String::new(), 0);
+        }
+        let is_type0 = self.font.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0");
+        let decoder = self
+            .decoder
+            .get_or_init(|| Self::decoder(self.doc, self.font));
+        let Ok(decoder) = decoder.as_ref() else {
+            let unmapped = if is_type0 {
+                bytes.len().div_ceil(2)
+            } else {
+                bytes.len()
+            };
+            return (String::new(), unmapped.max(1));
+        };
+        match decoder {
+            Decoder::Unicode(map) => map.decode_counted(bytes, is_type0),
+            Decoder::Named(encoding) => match encoding.bytes_to_string(bytes) {
+                Ok(decoded) => {
+                    let mut clean = String::with_capacity(decoded.len());
+                    let mut unmapped = 0usize;
+                    for ch in decoded.chars() {
+                        if ch == '\u{fffd}' || ch == '\0' {
+                            unmapped += 1;
+                        } else {
+                            clean.push(ch);
+                        }
+                    }
+                    (clean, unmapped)
+                }
+                Err(_) => {
+                    let unmapped = if is_type0 {
+                        bytes.len().div_ceil(2)
+                    } else {
+                        bytes.len()
+                    };
+                    (String::new(), unmapped.max(1))
+                }
+            },
+            Decoder::Simple(table) => {
+                let mut text = String::new();
+                let mut unmapped = 0usize;
+                for &byte in bytes {
+                    let index = usize::from(byte);
+                    let glyph = match table[index].as_deref() {
+                        None if self.font.has(b"ToUnicode") => self
+                            .simple_fallback
+                            .get_or_init(|| Self::simple_table(self.doc, self.font))
+                            .as_ref()
+                            .ok()
+                            .and_then(|fb| fb[index].as_deref()),
+                        mapped => mapped,
+                    };
+                    match glyph {
+                        Some(s) if !s.is_empty() && !s.contains('\u{fffd}') => {
+                            if append(&mut text, s).is_err() {
+                                unmapped += 1;
+                            }
+                        }
+                        _ => unmapped += 1,
+                    }
+                }
+                (text, unmapped)
+            }
+        }
+    }
 }
 
 enum FontWidths<'a> {
@@ -240,7 +310,8 @@ impl<'a> FontWidths<'a> {
             && font
                 .get_deref(b"Subtype", doc)
                 .and_then(Object::as_name)
-                .ok() == Some(b"Type1")
+                .ok()
+                == Some(b"Type1")
         {
             return super::vector::standard_font_widths(doc, font).map(Self::Standard);
         }
@@ -858,6 +929,70 @@ impl UnicodeMap {
             bytes = &bytes[width..];
         }
         Ok(text)
+    }
+
+    fn decode_counted(&self, mut bytes: &[u8], is_type0: bool) -> (String, usize) {
+        let mut text = String::new();
+        let mut unmapped = 0usize;
+        while !bytes.is_empty() {
+            let mut code = 0u32;
+            let mut matched_width = None;
+            let mut matched_code = 0u32;
+            for (i, &b) in bytes.iter().take(4).enumerate() {
+                code = (code << 8) | u32::from(b);
+                let width = i + 1;
+                if !self.codespaces.is_empty() {
+                    if self.codespaces.iter().any(|s| s.contains(&bytes[..width])) {
+                        matched_width = Some(width);
+                        matched_code = code;
+                        break;
+                    }
+                } else if self.mapping(width, code).is_some() {
+                    matched_width = Some(width);
+                    matched_code = code;
+                    break;
+                }
+            }
+            let Some(width) = matched_width else {
+                unmapped += 1;
+                let step = if is_type0 && bytes.len() >= 2 { 2 } else { 1 };
+                bytes = &bytes[step..];
+                continue;
+            };
+            let decoded = self.mapping(width, matched_code).and_then(|range| {
+                let offset = matched_code - range.origin;
+                match range.destination.as_ref() {
+                    Destination::Text(value) => value.clone(),
+                    Destination::Array(values) => values.get(offset as usize).cloned().flatten(),
+                    Destination::Sequence(start) => {
+                        let mut glyph = start.clone();
+                        let mut carry = offset;
+                        for byte in glyph.iter_mut().rev() {
+                            let sum = u32::from(*byte) + (carry & 0xff);
+                            *byte = sum as u8;
+                            carry = (carry >> 8) + (sum >> 8);
+                            if carry == 0 {
+                                break;
+                            }
+                        }
+                        if carry != 0 {
+                            return None;
+                        }
+                        unicode(&glyph).ok()
+                    }
+                }
+            });
+            match decoded {
+                Some(s) if !s.is_empty() && !s.contains('\u{fffd}') => {
+                    if append(&mut text, &s).is_err() {
+                        unmapped += 1;
+                    }
+                }
+                _ => unmapped += 1,
+            }
+            bytes = &bytes[width..];
+        }
+        (text, unmapped)
     }
 }
 

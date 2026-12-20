@@ -54,7 +54,7 @@ use crate::native_engine::got::{FrameColor, Region};
 use crate::native_engine::tromr::{MusicWarning, StaffBBox, StaffSkip};
 use crate::native_engine::{
     ChartPageMeta, DecodeOverrides, DecodeReport, ModelIdentity, MusicPageMeta, MusicStaffResult,
-    PreprocessOverrides,
+    PreprocessOverrides, RawTokenMarginSummary,
 };
 use crate::resident_coordinator::{FallbackDecision, RequestVisibility, StageTimings};
 use crate::{LayoutSpan, OcrEngine, RecognizedDocument};
@@ -395,6 +395,9 @@ pub struct ResidentReply {
     pub chart: Option<ChartPageMeta>,
     /// Per-request model, fallback, effective deadline, and stage timing visibility.
     pub visibility: Option<RequestVisibility>,
+    /// Opt-in uncalibrated raw greedy logit-margin summary (`--include-raw-token-margins`).
+    /// Always `None` unless the caller explicitly opted in.
+    pub raw_token_margins: Option<RawTokenMarginSummary>,
 }
 
 fn chart_to_wire(meta: &ChartPageMeta) -> Value {
@@ -570,6 +573,8 @@ pub struct ResidentRequest<'a> {
     pub region: Option<Region>,
     /// SmolVLM2 `--task describe` question (forward-read; set per request).
     pub question: Option<&'a str>,
+    /// Opt-in uncalibrated raw greedy logit-margin telemetry (`--include-raw-token-margins`).
+    pub include_raw_token_margins: bool,
     /// Told each stage the daemon enters for this request.
     pub on_stage: Option<OnStage<'a>>,
 }
@@ -578,7 +583,7 @@ pub struct ResidentRequest<'a> {
 pub type OnStage<'a> = &'a dyn Fn(&str, Option<Duration>);
 
 fn options_value(request: &ResidentRequest<'_>) -> Value {
-    json!({
+    let mut val = json!({
         "decode": {
             "max_length": request.decode.max_length,
             "temperature": request.decode.temperature,
@@ -595,7 +600,11 @@ fn options_value(request: &ResidentRequest<'_>) -> Value {
         "square_pad": request.square_pad,
         "region": region_to_wire(request.region),
         "question": request.question,
-    })
+    });
+    if request.include_raw_token_margins {
+        val["include_raw_token_margins"] = Value::Bool(true);
+    }
+    val
 }
 
 /// A region as `{"box": [x1, y1, x2, y2]}`, `{"point": [x, y]}`,
@@ -897,6 +906,13 @@ fn reply_from_wire(line: &[u8]) -> FocrResult<Option<ResidentReply>> {
                 Err(_) => return Ok(None),
             },
         };
+        let raw_token_margins = match reply.get("raw_token_margins") {
+            None | Some(Value::Null) => None,
+            Some(wire) => match RawTokenMarginSummary::deserialize(wire) {
+                Ok(m) => Some(m),
+                Err(_) => return Ok(None),
+            },
+        };
         return Ok(Some(ResidentReply {
             document: RecognizedDocument {
                 markdown,
@@ -908,6 +924,7 @@ fn reply_from_wire(line: &[u8]) -> FocrResult<Option<ResidentReply>> {
             music,
             chart,
             visibility,
+            raw_token_margins,
         }));
     }
     // A recognition error is real and final; anything transport-shaped means
@@ -1446,6 +1463,11 @@ fn handle_connection_with_queue(
             .and_then(Value::as_str)
             .map(str::to_owned),
     );
+    let include_raw_token_margins = options
+        .get("include_raw_token_margins")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    crate::native_engine::set_include_raw_token_margins(include_raw_token_margins);
 
     let warm_model_hit = resident.is_some();
     if resident.is_none() {
@@ -1505,6 +1527,7 @@ fn handle_connection_with_queue(
             engine.engine.take_last_decode_report(),
             engine.engine.take_music_page_meta(),
             engine.engine.take_chart_page_meta(),
+            engine.engine.take_last_raw_token_margins(),
         )
     };
     drop(take_run_meta());
@@ -1534,7 +1557,8 @@ fn handle_connection_with_queue(
     });
     let inference_us = u64::try_from(forward_started.elapsed().as_micros()).unwrap_or(u64::MAX);
     engine.engine.set_stage_sink(None);
-    let (report, music, chart) = take_run_meta();
+    let (report, music, chart, raw_token_margins) = take_run_meta();
+    crate::native_engine::set_include_raw_token_margins(false);
     match outcome {
         Ok(document) => {
             let layout: Vec<Value> = document.layout.iter().map(LayoutSpan::to_json).collect();
@@ -1588,6 +1612,11 @@ fn handle_connection_with_queue(
             }
             if let Some(model) = model_identity {
                 model.merge_into(&mut reply);
+            }
+            if include_raw_token_margins && let Some(margins) = raw_token_margins {
+                reply["raw_min_logit_margin_milli"] = margins.raw_min_logit_margin_milli.into();
+                reply["raw_mean_logit_margin_milli"] = margins.raw_mean_logit_margin_milli.into();
+                reply["raw_token_margins"] = json!(margins);
             }
             let _ = stream.write_all(format!("{reply}\n").as_bytes());
             let _ = stream.flush();
@@ -1924,6 +1953,19 @@ pub trait ResidentWorkerBackend: Send + Sync {
 
     /// Stable model identifier for wire responses.
     fn model_id(&self, handle: &Self::Handle, model_root: &Path) -> String;
+
+    /// Optional opt-in raw token margin summary for the last single-image call.
+    fn take_last_raw_token_margins(&self, _handle: &Self::Handle) -> Option<RawTokenMarginSummary> {
+        None
+    }
+
+    /// Optional opt-in per-region raw token margin summaries for the last batch call.
+    fn take_batch_raw_token_margins(
+        &self,
+        _handle: &Self::Handle,
+    ) -> Vec<Option<RawTokenMarginSummary>> {
+        Vec::new()
+    }
 }
 
 /// Live production backend backed by [`OcrEngine`] (sharing one global kernel
@@ -1964,6 +2006,17 @@ impl ResidentWorkerBackend for LiveOcrBackend {
             |m| m.model_id.to_owned(),
         )
     }
+
+    fn take_last_raw_token_margins(&self, handle: &Self::Handle) -> Option<RawTokenMarginSummary> {
+        handle.take_last_raw_token_margins()
+    }
+
+    fn take_batch_raw_token_margins(
+        &self,
+        handle: &Self::Handle,
+    ) -> Vec<Option<RawTokenMarginSummary>> {
+        handle.take_batch_raw_token_margins()
+    }
 }
 
 /// One region result returned by `"op": "ocr_regions_batch"`.
@@ -1972,6 +2025,7 @@ pub struct RegionBatchItem {
     pub index: usize,
     pub bbox: [u32; 4],
     pub document: RecognizedDocument,
+    pub raw_token_margins: Option<RawTokenMarginSummary>,
 }
 
 /// Structured client reply for `"op": "ocr_regions_batch"`.
@@ -1996,6 +2050,7 @@ pub struct UnixOcrReply {
     pub cache_loads: u64,
     pub cache_warm_hits: u64,
     pub cache_evictions: u64,
+    pub raw_token_margins: Option<RawTokenMarginSummary>,
 }
 
 #[cfg(unix)]
@@ -2149,10 +2204,22 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
             .and_then(Value::as_str)
             .map(str::to_owned),
     );
+    let include_raw_token_margins = options
+        .get("include_raw_token_margins")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    crate::native_engine::set_include_raw_token_margins(include_raw_token_margins);
+
+    let include_raw_token_margins = options
+        .get("include_raw_token_margins")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    crate::native_engine::set_include_raw_token_margins(include_raw_token_margins);
 
     let img = match load_request_image(&request) {
         Ok(img) => img,
         Err(err) => {
+            crate::native_engine::set_include_raw_token_margins(false);
             write_ocr_err(&mut stream, &err);
             return;
         }
@@ -2167,13 +2234,17 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
                 .and_then(|(handle, warm_hit)| {
                     let doc = backend.recognize_image(handle, &model_root, img)?;
                     let model_id = backend.model_id(handle, &model_root);
-                    Ok((doc, model_id, warm_hit))
+                    let margins = include_raw_token_margins
+                        .then(|| backend.take_last_raw_token_margins(handle))
+                        .flatten();
+                    Ok((doc, model_id, warm_hit, margins))
                 });
+            crate::native_engine::set_include_raw_token_margins(false);
             let stats = cache.stats();
             match outcome {
-                Ok((doc, model_id, warm_hit)) => {
+                Ok((doc, model_id, warm_hit, margins)) => {
                     let layout: Vec<Value> = doc.layout.iter().map(LayoutSpan::to_json).collect();
-                    let reply = json!({
+                    let mut reply = json!({
                         "ok": true,
                         "protocol": PROTOCOL,
                         "op": "ocr",
@@ -2191,6 +2262,11 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
                         "raw": doc.raw,
                         "layout": layout,
                     });
+                    if let Some(m) = margins {
+                        reply["raw_min_logit_margin_milli"] = m.raw_min_logit_margin_milli.into();
+                        reply["raw_mean_logit_margin_milli"] = m.raw_mean_logit_margin_milli.into();
+                        reply["raw_token_margins"] = json!(m);
+                    }
                     let _ = stream.write_all(format!("{reply}\n").as_bytes());
                     let _ = stream.flush();
                 }
@@ -2201,6 +2277,7 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
             let bboxes = match parse_regions_wire(request.get("regions")) {
                 Ok(b) => b,
                 Err(err) => {
+                    crate::native_engine::set_include_raw_token_margins(false);
                     write_ocr_err(&mut stream, &err);
                     return;
                 }
@@ -2210,6 +2287,7 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
                 match crop_region_image(&img, bbox) {
                     Ok(crop) => crops.push(crop),
                     Err(err) => {
+                        crate::native_engine::set_include_raw_token_margins(false);
                         write_ocr_err(&mut stream, &err);
                         return;
                     }
@@ -2220,11 +2298,17 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
                 .and_then(|(handle, warm_hit)| {
                     let docs = backend.recognize_regions_batch(handle, &model_root, crops)?;
                     let model_id = backend.model_id(handle, &model_root);
-                    Ok((docs, model_id, warm_hit))
+                    let batch_margins = if include_raw_token_margins {
+                        backend.take_batch_raw_token_margins(handle)
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((docs, model_id, warm_hit, batch_margins))
                 });
+            crate::native_engine::set_include_raw_token_margins(false);
             let stats = cache.stats();
             match outcome {
-                Ok((docs, model_id, warm_hit)) => {
+                Ok((docs, model_id, warm_hit, batch_margins)) => {
                     let regions_json: Vec<Value> = docs
                         .into_iter()
                         .zip(bboxes)
@@ -2232,13 +2316,21 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
                         .map(|(index, (doc, bbox))| {
                             let layout: Vec<Value> =
                                 doc.layout.iter().map(LayoutSpan::to_json).collect();
-                            json!({
+                            let mut entry = json!({
                                 "index": index,
                                 "bbox": bbox,
                                 "markdown": doc.markdown,
                                 "raw": doc.raw,
                                 "layout": layout,
-                            })
+                            });
+                            if let Some(Some(m)) = batch_margins.get(index) {
+                                entry["raw_min_logit_margin_milli"] =
+                                    m.raw_min_logit_margin_milli.into();
+                                entry["raw_mean_logit_margin_milli"] =
+                                    m.raw_mean_logit_margin_milli.into();
+                                entry["raw_token_margins"] = json!(m);
+                            }
+                            entry
                         })
                         .collect();
                     let reply = json!({
@@ -2452,6 +2544,9 @@ pub fn try_recognize_unix(
         cache_loads: stats.get("loads").and_then(Value::as_u64).unwrap_or(0),
         cache_warm_hits: stats.get("warm_hits").and_then(Value::as_u64).unwrap_or(0),
         cache_evictions: stats.get("evictions").and_then(Value::as_u64).unwrap_or(0),
+        raw_token_margins: reply
+            .get("raw_token_margins")
+            .and_then(|v| RawTokenMarginSummary::deserialize(v).ok()),
     })
 }
 
@@ -2518,6 +2613,9 @@ pub fn try_recognize_regions_batch_unix(
             .and_then(Value::as_array)
             .map(|spans| spans.iter().filter_map(LayoutSpan::from_json).collect())
             .unwrap_or_default();
+        let raw_token_margins = item
+            .get("raw_token_margins")
+            .and_then(|v| RawTokenMarginSummary::deserialize(v).ok());
         parsed_regions.push(RegionBatchItem {
             index,
             bbox,
@@ -2534,6 +2632,7 @@ pub fn try_recognize_regions_batch_unix(
                     .to_owned(),
                 layout,
             },
+            raw_token_margins,
         });
     }
     Ok(RegionBatchReply {
@@ -3080,6 +3179,7 @@ mod tests {
             square_pad: true,
             region: Some(Region::Box([10.0, 20.5, 300.0, 400.0])),
             question: Some("what?"),
+            include_raw_token_margins: false,
             on_stage: None,
         };
         let wire = options_value(&request);

@@ -93,8 +93,9 @@ mod scan;
 #[path = "pdf_text.rs"]
 mod selectable;
 pub use selectable::{
-    PDF_SELECTABLE_TEXT_SCHEMA_V2, PdfSelectableTextEncodingV2, PdfSelectableTextError,
-    PdfSelectableTextErrorKind, PdfSelectableTextPageV2, PdfSelectableTextRunV2, PdfTextPositionV1,
+    PDF_SELECTABLE_TEXT_SCHEMA_V2, PDF_TEXT_LAYER_SCHEMA_V1, PdfSelectableTextEncodingV2,
+    PdfSelectableTextError, PdfSelectableTextErrorKind, PdfSelectableTextPageV2,
+    PdfSelectableTextRunV2, PdfTextLayerPage, PdfTextLayerSpan, PdfTextPositionV1,
 };
 #[path = "pdf_vector.rs"]
 mod vector;
@@ -241,6 +242,28 @@ impl PdfPages {
         })()
         .map_err(|e| error(PdfSelectableTextErrorKind::PageContent, format!("{e:#}")))?;
         selectable::extract_page(&self.doc, page, page_index, self.source_sha256, &contents)
+    }
+
+    /// Extract positioned born-digital text spans with upright `0..=1000`
+    /// normalized bounding boxes and fail-closed `unmapped_glyph_count` /
+    /// `image_xobject_count` / `requires_visual_ocr` accounting (`--pdf-text-layer`).
+    ///
+    /// # Errors
+    /// [`FocrError::InputDecode`] on an invalid page index or unreadable PDF
+    /// content/box geometry.
+    pub fn extract_text_layer(&self, idx: usize) -> FocrResult<PdfTextLayerPage> {
+        let id = *self.pages.get(idx).ok_or_else(|| {
+            FocrError::InputDecode(format!(
+                "PDF page index {idx} out of range ({})",
+                self.len()
+            ))
+        })?;
+        selectable::extract_text_layer_page(&self.doc, id, idx).map_err(|e| {
+            FocrError::InputDecode(format!(
+                "extract PDF text layer from page {}: {e:#}",
+                idx + 1
+            ))
+        })
     }
 
     /// Extract embedded Unicode text from one zero-based page without OCR.
@@ -578,7 +601,9 @@ fn sample_stream(
         let last = i + 1 == filters.len();
         let params = filter_params(doc, img.origin_dict, i)?;
         let limit = if last { cap } else { cap.max(64 * 1024) };
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX - 1).min(usize::MAX - 1);
+        let limit = usize::try_from(limit)
+            .unwrap_or(usize::MAX - 1)
+            .min(usize::MAX - 1);
         let mut decoded = match filter.as_str() {
             "FlateDecode" | "Fl" => {
                 let hint = if last { sized } else { 0 };
@@ -639,7 +664,10 @@ fn sample_stream(
 /// was kept (U2-D0).
 fn bounded_inflate(raw: &[u8], cap: u64, sized: u64) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
-    let reserve = sized.min(cap).min((raw.len() as u64).saturating_mul(1024)).min(32 << 20);
+    let reserve = sized
+        .min(cap)
+        .min((raw.len() as u64).saturating_mul(1024))
+        .min(32 << 20);
     let mut out = Vec::with_capacity(usize::try_from(reserve).unwrap_or(0));
     if flate2::read::ZlibDecoder::new(raw)
         .take(cap.saturating_add(1))
@@ -726,11 +754,18 @@ fn raw_samples_to_image(
     device_image(bytes, width, height, comps)
 }
 
-fn device_image(bytes: Vec<u8>, width: u32, height: u32, comps: usize) -> Result<DynamicImage, String> {
+fn device_image(
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    comps: usize,
+) -> Result<DynamicImage, String> {
     match comps {
         1 => from_raw_gray(width, height, bytes),
         3 => from_raw_rgb(width, height, bytes),
-        _ => Ok(DynamicImage::ImageRgb8(cmyk8_to_rgb(&bytes, width, height)?)),
+        _ => Ok(DynamicImage::ImageRgb8(cmyk8_to_rgb(
+            &bytes, width, height,
+        )?)),
     }
 }
 
@@ -922,9 +957,15 @@ fn unpack_indices(samples: &[u8], width: u32, height: u32, bpc: i64) -> Result<V
         }
     };
     let (w, h) = (width as usize, height as usize);
-    let row_bits = w.checked_mul(bits).ok_or("packed sample row size overflow")?;
+    let row_bits = w
+        .checked_mul(bits)
+        .ok_or("packed sample row size overflow")?;
     let row_bytes = row_bits.div_ceil(8);
-    if samples.len() < row_bytes.checked_mul(h).ok_or("packed sample size overflow")? {
+    if samples.len()
+        < row_bytes
+            .checked_mul(h)
+            .ok_or("packed sample size overflow")?
+    {
         return Err("indexed sample count does not match image dimensions".to_string());
     }
     let mask = if bits == 8 { 0xFF } else { (1u8 << bits) - 1 };
@@ -1094,7 +1135,9 @@ pub(crate) mod tests {
         );
         std::fs::remove_file(&path).expect("remove input after both documents are loaded");
         let source_digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let stored = by_path.selectable_text(0).expect("extract after input removal");
+        let stored = by_path
+            .selectable_text(0)
+            .expect("extract after input removal");
         assert_eq!(stored.source_sha256, source_digest);
         assert_eq!(stored, by_bytes.selectable_text(0).unwrap());
     }
@@ -1111,10 +1154,9 @@ pub(crate) mod tests {
 
     #[test]
     fn painted_icc_scans_use_device_alternates_and_clip_component_ranges() {
-        let pages = PdfPages::from_bytes(include_bytes!(
-            "../tests/fixtures/scan_icc_alternates.pdf"
-        ))
-        .unwrap();
+        let pages =
+            PdfPages::from_bytes(include_bytes!("../tests/fixtures/scan_icc_alternates.pdf"))
+                .unwrap();
         assert_eq!(pages.len(), 6);
         // The grayscale and RGB pages embed matrix/TRC display profiles.
         let gray = pages.render(0).unwrap().into_luma8().into_raw();
@@ -1135,32 +1177,38 @@ pub(crate) mod tests {
 
     #[test]
     fn painted_flate_and_lzw_scans_reconstruct_predictor_rows() {
-        let pages = PdfPages::from_bytes(include_bytes!(
-            "../tests/fixtures/scan_predictors.pdf"
-        ))
-        .unwrap();
+        let pages =
+            PdfPages::from_bytes(include_bytes!("../tests/fixtures/scan_predictors.pdf")).unwrap();
         assert_eq!(pages.len(), 6);
         let gray = |i| pages.render(i).unwrap().into_luma8().into_raw();
         let rgb = |i| pages.render(i).unwrap().into_rgb8().into_raw();
         assert_eq!(gray(0), [0, 1, 2]); // TIFF differences carry across bytes.
         assert_eq!(gray(1), [17, 34, 51, 68, 85, 102]); // Hex + Flate + packed PNG.
         assert_eq!(rgb(2), [255, 0, 85, 85, 170, 0, 0, 85, 255]); // packed TIFF + LZW
-        assert_eq!(rgb(3), [
-            20, 100, 70, 30, 90, 110, 11, 99, 89, 25, 81, 120,
-            22, 11, 99, 33, 55, 77, 19, 9, 88, 34, 54, 72, 200, 0, 1, 22, 220, 78,
-        ]); // all five PNG tags, three bytes per pixel
+        assert_eq!(
+            rgb(3),
+            [
+                20, 100, 70, 30, 90, 110, 11, 99, 89, 25, 81, 120, 22, 11, 99, 33, 55, 77, 19, 9,
+                88, 34, 54, 72, 200, 0, 1, 22, 220, 78,
+            ]
+        ); // all five PNG tags, three bytes per pixel
         let err = pages.render(4).unwrap_err();
-        assert!(err.to_string().contains("invalid PNG predictor tag 7"), "{err}");
+        assert!(
+            err.to_string().contains("invalid PNG predictor tag 7"),
+            "{err}"
+        );
         let err = pages.render(5).unwrap_err();
-        assert!(err.to_string().contains("truncated TIFF predictor row"), "{err}");
+        assert!(
+            err.to_string().contains("truncated TIFF predictor row"),
+            "{err}"
+        );
     }
 
     #[test]
     fn painted_scans_map_components_before_palette_lookup_and_color_conversion() {
-        let pages = PdfPages::from_bytes(include_bytes!(
-            "../tests/fixtures/scan_decode_samples.pdf"
-        ))
-        .unwrap();
+        let pages =
+            PdfPages::from_bytes(include_bytes!("../tests/fixtures/scan_decode_samples.pdf"))
+                .unwrap();
         assert_eq!(pages.len(), 7);
         let gray = |i| pages.render(i).unwrap().into_luma8().into_raw();
         let rgb = |i| pages.render(i).unwrap().into_rgb8().into_raw();
@@ -1168,13 +1216,13 @@ pub(crate) mod tests {
         assert_eq!(rgb(1), [0, 0, 85, 255, 255, 170]); // two padded RGB rows
         assert_eq!(rgb(2), [0, 0, 0, 255, 255, 255]); // invert K before CMYK -> RGB
         assert_eq!(gray(3), [34, 204, 85]); // ignore the last padding nibble
-        assert_eq!(
-            rgb(4),
-            [255, 255, 0, 255, 255, 0, 119, 170, 0, 17, 34, 51]
-        );
+        assert_eq!(rgb(4), [255, 255, 0, 255, 255, 0, 119, 170, 0, 17, 34, 51]);
         assert_eq!(gray(5), [0, 64]); // low-order bits matter to this Decode range
         let err = pages.render(6).unwrap_err();
-        assert!(err.to_string().contains("3 pairs for 1 components"), "{err}");
+        assert!(
+            err.to_string().contains("3 pairs for 1 components"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1184,7 +1232,12 @@ pub(crate) mod tests {
         let mut complemented = original.clone();
         complemented.dict.set(
             "Decode",
-            Object::Array([1, 0, 0, 1, 0, 1].into_iter().map(Object::Integer).collect()),
+            Object::Array(
+                [1, 0, 0, 1, 0, 1]
+                    .into_iter()
+                    .map(Object::Integer)
+                    .collect(),
+            ),
         );
         let path = build_multi_page_pdf(&[Some(original), Some(complemented)]);
         let pages = PdfPages::open(&path).unwrap();
@@ -1199,8 +1252,8 @@ pub(crate) mod tests {
     #[test]
     fn bilevel_unpacks_msb_first() {
         // 8x1: 0b1010_0000 -> px0=255, px1=0, px2=255, rest 0.
-        let img = raw_samples_to_image(vec![0b1010_0000], 8, 1, 1, "DeviceGray", &[])
-            .expect("bilevel");
+        let img =
+            raw_samples_to_image(vec![0b1010_0000], 8, 1, 1, "DeviceGray", &[]).expect("bilevel");
         let gray = img.to_luma8();
         assert_eq!(gray.get_pixel(0, 0).0[0], 255);
         assert_eq!(gray.get_pixel(1, 0).0[0], 0);
@@ -1506,11 +1559,16 @@ pub(crate) mod tests {
             "DecodeParms" => Object::Array(vec![Object::Null, dictionary! { "K" => -1, "Columns" => 4 }.into()]),
         }, zlib.finish().unwrap()).with_compression(false);
         let mut reversed = stream.clone();
-        reversed.dict.set("Decode", Object::Array(vec![1.into(), 0.into()]));
-        reversed.dict.set("DecodeParms", Object::Array(vec![
-            Object::Null,
-            dictionary! { "K" => -1, "Columns" => 4, "BlackIs1" => true }.into(),
-        ]));
+        reversed
+            .dict
+            .set("Decode", Object::Array(vec![1.into(), 0.into()]));
+        reversed.dict.set(
+            "DecodeParms",
+            Object::Array(vec![
+                Object::Null,
+                dictionary! { "K" => -1, "Columns" => 4, "BlackIs1" => true }.into(),
+            ]),
+        );
         let path = build_multi_page_pdf(&[Some(stream), Some(reversed)]);
         let pages = PdfPages::open(&path).unwrap();
         for page in 0..2 {

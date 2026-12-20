@@ -1741,6 +1741,7 @@ pub fn analyze_page_layout(
         spans.push(LayoutSpan {
             label: "text".into(),
             boxes: vec![[0, 0, 1000, 1000]],
+            boxes_norm_1000: vec![[0, 0, 1000, 1000]],
             level: None,
             text: None,
         });
@@ -1786,13 +1787,26 @@ pub fn analyze_page_layout(
             } else {
                 "text"
             };
+            let bx = [
+                to_norm(x_min, wi),
+                to_norm(y0, hi),
+                to_norm(x_max + 1, wi),
+                to_norm(y1 + 1, hi),
+            ];
+            let bx_norm = [
+                u16::try_from(bx[0].clamp(0, 1000)).unwrap_or(0),
+                u16::try_from(bx[1].clamp(0, 1000)).unwrap_or(0),
+                u16::try_from(bx[2].clamp(0, 1000)).unwrap_or(1000),
+                u16::try_from(bx[3].clamp(0, 1000)).unwrap_or(1000),
+            ];
             spans.push(LayoutSpan {
                 label: label.into(),
-                boxes: vec![[
-                    to_norm(x_min, wi),
-                    to_norm(y0, hi),
-                    to_norm(x_max + 1, wi),
-                    to_norm(y1 + 1, hi),
+                boxes: vec![bx],
+                boxes_norm_1000: vec![[
+                    bx_norm[0].min(bx_norm[2]),
+                    bx_norm[1].min(bx_norm[3]),
+                    bx_norm[0].max(bx_norm[2]),
+                    bx_norm[1].max(bx_norm[3]),
                 ]],
                 level: if label == "title" { Some(1) } else { None },
                 text: None,
