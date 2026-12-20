@@ -184,52 +184,90 @@ fn clip8(v: i32) -> u8 {
 
 /// One horizontal pass (`ImagingResampleHorizontal_8bpc`): every output
 /// pixel of every row is the clipped fixed-point dot product of its window.
+///
+/// Operates directly on contiguous RGB scanline slices with register-held
+/// channel accumulators (zero per-pixel `get_pixel`/`put_pixel` bounds checks)
+/// while preserving bit-for-bit identical `i32` fixed-point arithmetic to
+/// Pillow's `Resample.c`.
 fn resample_horizontal(src: &RgbImage, out_w: u32, filter: PilFilter) -> RgbImage {
+    let src_w = src.width() as usize;
+    let height = src.height() as usize;
+    let dst_w = out_w as usize;
     let coeffs = precompute_coeffs(src.width(), out_w, filter);
     let mut out = RgbImage::new(out_w, src.height());
-    for yy in 0..src.height() {
-        for xx in 0..out_w {
-            let (xmin, taps) = coeffs.bounds[xx as usize];
-            let k = &coeffs.kk[xx as usize * coeffs.ksize..];
-            // Accumulators start at the pre-added rounding half (1 << 21).
-            let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
-            for (x, &w) in k.iter().enumerate().take(taps) {
-                let p = src.get_pixel((xmin + x) as u32, yy).0;
-                for c in 0..3 {
-                    ss[c] += i32::from(p[c]) * w;
+    if height == 0 || dst_w == 0 {
+        return out;
+    }
+    let src_raw = src.as_raw();
+    let out_raw = out.as_mut();
+    let src_stride = src_w * 3;
+    let dst_stride = dst_w * 3;
+    let half = 1i32 << (PRECISION_BITS - 1);
+    let ksize = coeffs.ksize;
+
+    for yy in 0..height {
+        let src_row = &src_raw[yy * src_stride..(yy + 1) * src_stride];
+        let dst_row = &mut out_raw[yy * dst_stride..(yy + 1) * dst_stride];
+        for (xx, dst_px) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let (xmin, taps) = coeffs.bounds[xx];
+            let mut r = half;
+            let mut g = half;
+            let mut b = half;
+            if taps > 0 {
+                let weights = &coeffs.kk[xx * ksize..xx * ksize + taps];
+                let window = &src_row[xmin * 3..(xmin + taps) * 3];
+                for (px, &w) in window.as_chunks::<3>().0.iter().zip(weights.iter()) {
+                    r += i32::from(px[0]) * w;
+                    g += i32::from(px[1]) * w;
+                    b += i32::from(px[2]) * w;
                 }
             }
-            out.put_pixel(
-                xx,
-                yy,
-                image::Rgb([clip8(ss[0]), clip8(ss[1]), clip8(ss[2])]),
-            );
+            dst_px[0] = clip8(r);
+            dst_px[1] = clip8(g);
+            dst_px[2] = clip8(b);
         }
     }
     out
 }
 
-/// One vertical pass (`ImagingResampleVertical_8bpc`) — the same dot product
-/// down columns of the (already horizontally resampled, u8-clipped) image.
+/// One vertical pass (`ImagingResampleVertical_8bpc`) — the same fixed-point
+/// dot product down columns of the horizontally resampled image, accumulated
+/// row-major into one reusable scanline buffer so every source read streams
+/// sequentially through L1/L2 cache and autovectorizes cleanly.
+///
+/// Exactness: fixed-point `i32` addition is associative/commutative and
+/// overflow-free (`sum(|w|) * 255 < 2^30`), producing bit-identical bytes to
+/// Pillow's column-order loop.
 fn resample_vertical(src: &RgbImage, out_h: u32, filter: PilFilter) -> RgbImage {
+    let width = src.width() as usize;
+    let dst_h = out_h as usize;
     let coeffs = precompute_coeffs(src.height(), out_h, filter);
     let mut out = RgbImage::new(src.width(), out_h);
-    for yy in 0..out_h {
-        let (ymin, taps) = coeffs.bounds[yy as usize];
-        let k = &coeffs.kk[yy as usize * coeffs.ksize..];
-        for xx in 0..src.width() {
-            let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
-            for (y, &w) in k.iter().enumerate().take(taps) {
-                let p = src.get_pixel(xx, (ymin + y) as u32).0;
-                for c in 0..3 {
-                    ss[c] += i32::from(p[c]) * w;
+    if width == 0 || dst_h == 0 {
+        return out;
+    }
+    let src_raw = src.as_raw();
+    let out_raw = out.as_mut();
+    let row_bytes = width * 3;
+    let half = 1i32 << (PRECISION_BITS - 1);
+    let ksize = coeffs.ksize;
+    let mut acc = vec![0i32; row_bytes];
+
+    for (yy, dst_row) in out_raw.chunks_exact_mut(row_bytes).enumerate() {
+        let (ymin, taps) = coeffs.bounds[yy];
+        acc.fill(half);
+        if taps > 0 {
+            let weights = &coeffs.kk[yy * ksize..yy * ksize + taps];
+            for (tap_idx, &w) in weights.iter().enumerate() {
+                let row_start = (ymin + tap_idx) * row_bytes;
+                let src_row = &src_raw[row_start..row_start + row_bytes];
+                for (a, &px) in acc.iter_mut().zip(src_row.iter()) {
+                    *a += i32::from(px) * w;
                 }
             }
-            out.put_pixel(
-                xx,
-                yy,
-                image::Rgb([clip8(ss[0]), clip8(ss[1]), clip8(ss[2])]),
-            );
+        }
+        for (dst, &v) in dst_row.iter_mut().zip(acc.iter()) {
+            *dst = clip8(v);
         }
     }
     out
@@ -637,5 +675,88 @@ mod tests {
             msg.contains("zero output dimension"),
             "unexpected panic: {msg}"
         );
+    }
+
+    /// Reference pixel-by-pixel Resample.c loop kept for bit-exact differential
+    /// proof against the cache-friendly row-major fast path.
+    fn resize_naive_reference(
+        src: &RgbImage,
+        out_w: u32,
+        out_h: u32,
+        filter: PilFilter,
+    ) -> RgbImage {
+        let horiz = if out_w != src.width() {
+            let coeffs = precompute_coeffs(src.width(), out_w, filter);
+            let mut out = RgbImage::new(out_w, src.height());
+            for yy in 0..src.height() {
+                for xx in 0..out_w {
+                    let (xmin, taps) = coeffs.bounds[xx as usize];
+                    let k = &coeffs.kk[xx as usize * coeffs.ksize..];
+                    let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
+                    for (x, &w) in k.iter().enumerate().take(taps) {
+                        let p = src.get_pixel((xmin + x) as u32, yy).0;
+                        for c in 0..3 {
+                            ss[c] += i32::from(p[c]) * w;
+                        }
+                    }
+                    out.put_pixel(
+                        xx,
+                        yy,
+                        image::Rgb([clip8(ss[0]), clip8(ss[1]), clip8(ss[2])]),
+                    );
+                }
+            }
+            out
+        } else {
+            src.clone()
+        };
+        if out_h != horiz.height() {
+            let coeffs = precompute_coeffs(horiz.height(), out_h, filter);
+            let mut out = RgbImage::new(horiz.width(), out_h);
+            for yy in 0..out_h {
+                let (ymin, taps) = coeffs.bounds[yy as usize];
+                let k = &coeffs.kk[yy as usize * coeffs.ksize..];
+                for xx in 0..horiz.width() {
+                    let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
+                    for (y, &w) in k.iter().enumerate().take(taps) {
+                        let p = horiz.get_pixel(xx, (ymin + y) as u32).0;
+                        for c in 0..3 {
+                            ss[c] += i32::from(p[c]) * w;
+                        }
+                    }
+                    out.put_pixel(
+                        xx,
+                        yy,
+                        image::Rgb([clip8(ss[0]), clip8(ss[1]), clip8(ss[2])]),
+                    );
+                }
+            }
+            out
+        } else {
+            horiz
+        }
+    }
+
+    #[test]
+    fn row_major_fast_path_is_bit_exact_with_naive_reference() {
+        let mut src = RgbImage::new(257, 193);
+        for (idx, px) in src.as_mut().iter_mut().enumerate() {
+            *px = ((idx.wrapping_mul(37).wrapping_add(13)) & 0xff) as u8;
+        }
+        for (filter, dst_w, dst_h) in [
+            (PilFilter::Bicubic, 128, 128),
+            (PilFilter::Bicubic, 311, 97),
+            (PilFilter::Lanczos, 128, 96),
+            (PilFilter::Lanczos, 257, 111),
+            (PilFilter::Bicubic, 101, 193),
+        ] {
+            let fast = resize_with(&src, dst_w, dst_h, filter);
+            let reference = resize_naive_reference(&src, dst_w, dst_h, filter);
+            assert_eq!(
+                fast.as_raw(),
+                reference.as_raw(),
+                "fast path diverged from naive reference for {filter:?} -> {dst_w}x{dst_h}"
+            );
+        }
     }
 }

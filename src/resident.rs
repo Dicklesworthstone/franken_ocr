@@ -54,6 +54,7 @@ use crate::native_engine::{
     ChartPageMeta, DecodeOverrides, DecodeReport, ModelIdentity, MusicPageMeta, MusicStaffResult,
     PreprocessOverrides,
 };
+use crate::resident_coordinator::{FallbackDecision, RequestVisibility, StageTimings};
 use crate::{LayoutSpan, OcrEngine, RecognizedDocument};
 
 /// Default idle unload period. Overridable through `FOCR_RESIDENT_IDLE_SECS`
@@ -383,6 +384,8 @@ pub struct ResidentReply {
     pub music: Option<MusicPageMeta>,
     /// A OneChart run's number head and verdict; `None` for every other run.
     pub chart: Option<ChartPageMeta>,
+    /// Per-request model, fallback, effective deadline, and stage timing visibility.
+    pub visibility: Option<RequestVisibility>,
 }
 
 fn chart_to_wire(meta: &ChartPageMeta) -> Value {
@@ -878,6 +881,13 @@ fn reply_from_wire(line: &[u8]) -> FocrResult<Option<ResidentReply>> {
             Some(Some(chart)) => Some(chart),
             Some(None) => return Ok(None),
         };
+        let visibility = match reply.get("visibility") {
+            None | Some(Value::Null) => None,
+            Some(wire) => match RequestVisibility::deserialize(wire) {
+                Ok(v) => Some(v),
+                Err(_) => return Ok(None),
+            },
+        };
         return Ok(Some(ResidentReply {
             document: RecognizedDocument {
                 markdown,
@@ -888,6 +898,7 @@ fn reply_from_wire(line: &[u8]) -> FocrResult<Option<ResidentReply>> {
             model,
             music,
             chart,
+            visibility,
         }));
     }
     // A recognition error is real and final; anything transport-shaped means
@@ -1055,14 +1066,18 @@ struct ResidentEngine {
 
 /// Answer every connection at once and hand it to the serial worker, whatever
 /// the worker is doing, so a client can tell a busy daemon from a dead one.
-fn accept_connections(listener: &TcpListener, queue: &std::sync::mpsc::SyncSender<TcpStream>) {
+fn accept_connections(
+    listener: &TcpListener,
+    queue: &std::sync::mpsc::SyncSender<(TcpStream, Instant)>,
+) {
     let acknowledgement = format!("{}\n", json!({ "ok": true, "kind": ACK_KIND }));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
             return;
         };
+        let accepted_at = Instant::now();
         let _ = stream.write_all(acknowledgement.as_bytes());
-        if queue.send(stream).is_err() {
+        if queue.send((stream, accepted_at)).is_err() {
             return;
         }
     }
@@ -1103,7 +1118,8 @@ pub fn run_daemon(model_root: &Path) -> FocrResult<()> {
 
     loop {
         match connections.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(stream) => {
+            Ok((stream, accepted_at)) => {
+                let queue_us = u64::try_from(accepted_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                 // Un-poison the cooperative-shutdown flag before serving. On
                 // Unix the daemon shares its spawner's process group, so a
                 // Ctrl+C during a resident-served run delivers SIGINT here
@@ -1122,7 +1138,14 @@ pub fn run_daemon(model_root: &Path) -> FocrResult<()> {
                 // is only ever replaced wholesale (`Some(...)` after the
                 // engine is fully built), never mutated in place.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle_connection(stream, model_root, &token, port, &mut resident);
+                    handle_connection_with_queue(
+                        stream,
+                        model_root,
+                        &token,
+                        port,
+                        &mut resident,
+                        queue_us,
+                    );
                 }));
                 if outcome.is_err() {
                     eprintln!(
@@ -1236,12 +1259,24 @@ fn stop_when_client_leaves(stream: &TcpStream, done: &AtomicBool, stop: impl Fn(
     }
 }
 
+#[cfg(test)]
 fn handle_connection(
     stream: TcpStream,
     model_root: &Path,
     token: &str,
     port: u16,
     resident: &mut Option<ResidentEngine>,
+) {
+    handle_connection_with_queue(stream, model_root, token, port, resident, 0);
+}
+
+fn handle_connection_with_queue(
+    stream: TcpStream,
+    model_root: &Path,
+    token: &str,
+    port: u16,
+    resident: &mut Option<ResidentEngine>,
+    queue_us: u64,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -1402,6 +1437,7 @@ fn handle_connection(
             .map(str::to_owned),
     );
 
+    let warm_model_hit = resident.is_some();
     if resident.is_none() {
         match OcrEngine::new() {
             Ok(engine) => {
@@ -1471,6 +1507,7 @@ fn handle_connection(
     // request, which clears the flag anyway.
     let done = AtomicBool::new(false);
     let watch = stream.try_clone().ok();
+    let forward_started = Instant::now();
     let outcome = std::thread::scope(|scope| {
         if let Some(watch) = &watch {
             scope.spawn(|| stop_when_client_leaves(watch, &done, crate::request_shutdown));
@@ -1485,17 +1522,53 @@ fn handle_connection(
         }
         outcome
     });
+    let inference_us = u64::try_from(forward_started.elapsed().as_micros()).unwrap_or(u64::MAX);
     engine.engine.set_stage_sink(None);
     let (report, music, chart) = take_run_meta();
     match outcome {
         Ok(document) => {
             let layout: Vec<Value> = document.layout.iter().map(LayoutSpan::to_json).collect();
+            let model_identity = engine.engine.loaded_model_identity();
+            let selected_model = model_identity.as_ref().map_or_else(
+                || model_root.to_string_lossy().into_owned(),
+                |m| m.model_id.to_owned(),
+            );
+            let effective_deadline_ms = crate::forward_stage_budget()
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let peak_rss = crate::native_engine::memory::peak_rss_bytes();
+            let visibility = RequestVisibility {
+                selected_model: selected_model.clone(),
+                fallback: FallbackDecision {
+                    fallback_used: false,
+                    requested_model: selected_model.clone(),
+                    executed_model: selected_model,
+                    quality_changing: false,
+                    caller_consented: false,
+                    reason: None,
+                },
+                effective_deadline_ms,
+                stage_timings: StageTimings {
+                    queue_us,
+                    decode_us: 0,
+                    layout_us: 0,
+                    preprocess_us: 0,
+                    inference_us,
+                    page_assembly_us: 0,
+                    total_us: queue_us.saturating_add(inference_us),
+                },
+                warm_model_hit,
+                page_cache_hit: false,
+                resident_bytes_after: peak_rss.unwrap_or(0),
+                peak_resident_bytes: peak_rss.unwrap_or(0),
+                process_peak_rss_bytes: peak_rss,
+            };
             let mut reply = json!({
                 "ok": true,
                 "markdown": document.markdown,
                 "raw": document.raw,
                 "layout": layout,
                 "report": report,
+                "visibility": visibility,
             });
             if let Some(music) = music {
                 reply["music"] = music_to_wire(&music);
@@ -1503,7 +1576,7 @@ fn handle_connection(
             if let Some(chart) = chart {
                 reply["chart"] = chart_to_wire(&chart);
             }
-            if let Some(model) = engine.engine.loaded_model_identity() {
+            if let Some(model) = model_identity {
                 model.merge_into(&mut reply);
             }
             let _ = stream.write_all(format!("{reply}\n").as_bytes());
@@ -2300,5 +2373,58 @@ mod tests {
         }
         let mut stream = client_of(daemon(BUDGETED));
         assert_eq!(read(&mut stream, (LONG, ReplyWait::Fixed(SHORT))), None);
+    }
+
+    #[test]
+    fn request_visibility_crosses_the_wire_and_rejects_malformed_payloads() {
+        let vis = RequestVisibility {
+            selected_model: "got-ocr2".into(),
+            fallback: FallbackDecision {
+                fallback_used: true,
+                requested_model: "unlimited-ocr".into(),
+                executed_model: "got-ocr2".into(),
+                quality_changing: true,
+                caller_consented: true,
+                reason: Some("caller consented under tight cap".into()),
+            },
+            effective_deadline_ms: 45_000,
+            stage_timings: StageTimings {
+                queue_us: 120,
+                decode_us: 800,
+                layout_us: 1_200,
+                preprocess_us: 3_400,
+                inference_us: 9_100,
+                page_assembly_us: 250,
+                total_us: 14_870,
+            },
+            warm_model_hit: true,
+            page_cache_hit: false,
+            resident_bytes_after: 512 * 1024 * 1024,
+            peak_resident_bytes: 512 * 1024 * 1024,
+            process_peak_rss_bytes: Some(700 * 1024 * 1024),
+        };
+        let wire = json!({
+            "ok": true,
+            "markdown": "hello",
+            "raw": "hello",
+            "visibility": vis,
+        });
+        let parsed = reply_from_wire(wire.to_string().as_bytes())
+            .unwrap()
+            .expect("valid visibility parses");
+        assert_eq!(parsed.visibility, Some(vis));
+
+        let bad = json!({
+            "ok": true,
+            "markdown": "hello",
+            "raw": "hello",
+            "visibility": { "selected_model": 123 },
+        });
+        assert!(
+            reply_from_wire(bad.to_string().as_bytes())
+                .unwrap()
+                .is_none(),
+            "malformed visibility must fall back safely rather than half-report"
+        );
     }
 }

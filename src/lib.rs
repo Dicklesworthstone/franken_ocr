@@ -47,6 +47,7 @@ pub mod progress;
 pub mod quant;
 #[cfg(feature = "native")]
 pub mod resident;
+pub mod resident_coordinator;
 #[cfg(feature = "native")]
 pub mod robot;
 pub mod shared_store;

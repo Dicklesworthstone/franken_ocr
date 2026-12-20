@@ -645,15 +645,18 @@ fn pad_to_square(img: &DynamicImage, size: u32, kernel: ResampleKind) -> Dynamic
     };
     let resized = resample_exact_with(kernel, img, rw, rh).to_rgb8();
 
-    // Center on a gray canvas.
+    // Center on a gray canvas using contiguous row copies (bit-identical to pixel copy).
     let mut canvas = image::RgbImage::from_pixel(size, size, image::Rgb([PAD_FILL; 3]));
-    let ox = pillow_center_offset(size, rw);
-    let oy = pillow_center_offset(size, rh);
-    for y in 0..rh {
-        for x in 0..rw {
-            let p = *resized.get_pixel(x, y);
-            canvas.put_pixel(ox + x, oy + y, p);
-        }
+    let ox = pillow_center_offset(size, rw) as usize;
+    let oy = pillow_center_offset(size, rh) as usize;
+    let src_stride = (rw as usize) * 3;
+    let dst_stride = (size as usize) * 3;
+    let src_raw = resized.as_raw();
+    let dst_raw = canvas.as_mut();
+    for y in 0..rh as usize {
+        let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
+        let dst_start = (oy + y) * dst_stride + ox * 3;
+        dst_raw[dst_start..dst_start + src_stride].copy_from_slice(src_row);
     }
     DynamicImage::ImageRgb8(canvas)
 }
@@ -943,20 +946,30 @@ pub fn preprocess_smolvlm2(img: &DynamicImage) -> FocrResult<Smolvlm2Preprocesse
     let frame_len = 3 * side * side;
     let mut frames = vec![0.0f32; n_frames * frame_len];
 
-    // The exact numpy rescale→normalize chain (f64 mul, f32 cast, f32 affine).
-    let norm = |px: u8| -> f32 {
-        let r = (f64::from(px) * (1.0 / 255.0)) as f32;
+    // Precompute the exact 256-entry numpy rescale->normalize LUT (f64 mul, f32 cast, f32 affine).
+    let norm_lut: [f32; 256] = std::array::from_fn(|px| {
+        let r = (f64::from(px as u8) * (1.0 / 255.0)) as f32;
         (r - 0.5) / 0.5
-    };
+    });
+    let plane_len = side * side;
     let mut write_frame = |idx: usize, tile: &image::RgbImage, ox: u32, oy: u32| {
         let dst = &mut frames[idx * frame_len..(idx + 1) * frame_len];
+        let (r_plane, rest) = dst.split_at_mut(plane_len);
+        let (g_plane, b_plane) = rest.split_at_mut(plane_len);
+        let tile_raw = tile.as_raw();
+        let tile_stride = (tile.width() as usize) * 3;
+        let ox_bytes = (ox as usize) * 3;
         for y in 0..side {
-            for x in 0..side {
-                let px = tile.get_pixel(ox + x as u32, oy + y as u32).0;
-                let s = y * side + x;
-                dst[s] = norm(px[0]);
-                dst[side * side + s] = norm(px[1]);
-                dst[2 * side * side + s] = norm(px[2]);
+            let row_start = (oy as usize + y) * tile_stride + ox_bytes;
+            let row_rgb = &tile_raw[row_start..row_start + side * 3];
+            let dst_off = y * side;
+            let r_row = &mut r_plane[dst_off..dst_off + side];
+            let g_row = &mut g_plane[dst_off..dst_off + side];
+            let b_row = &mut b_plane[dst_off..dst_off + side];
+            for (x, px) in row_rgb.as_chunks::<3>().0.iter().enumerate() {
+                r_row[x] = norm_lut[usize::from(px[0])];
+                g_row[x] = norm_lut[usize::from(px[1])];
+                b_row[x] = norm_lut[usize::from(px[2])];
             }
         }
     };
@@ -999,15 +1012,14 @@ pub fn onechart_view_tensor(img: &DynamicImage) -> crate::native_engine::tensor:
     let rgb = resample_exact(img, GOT_SIZE, GOT_SIZE).to_rgb8();
     let side = GOT_SIZE as usize;
     let n = side * side;
+    let lut: [f32; 256] = std::array::from_fn(|v| f32::from(v as u8) / 255.0);
     let mut data = vec![0.0f32; 3 * n];
-    for y in 0..side {
-        for x in 0..side {
-            let px = rgb.get_pixel(x as u32, y as u32).0;
-            let s = y * side + x;
-            for c in 0..3 {
-                data[c * n + s] = f32::from(px[c]) / 255.0;
-            }
-        }
+    let (r_plane, rest) = data.split_at_mut(n);
+    let (g_plane, b_plane) = rest.split_at_mut(n);
+    for (s, px) in rgb.as_raw().as_chunks::<3>().0.iter().enumerate() {
+        r_plane[s] = lut[usize::from(px[0])];
+        g_plane[s] = lut[usize::from(px[1])];
+        b_plane[s] = lut[usize::from(px[2])];
     }
     crate::native_engine::tensor::Mat::from_vec(3, n, data)
 }
@@ -1036,16 +1048,19 @@ pub fn got_view_tensor(img: &DynamicImage) -> crate::native_engine::tensor::Mat 
     let rgb = resample_exact(img, GOT_SIZE, GOT_SIZE).to_rgb8();
     let side = GOT_SIZE as usize;
     let n = side * side;
+    let lut_r: [f32; 256] =
+        std::array::from_fn(|v| (f32::from(v as u8) / 255.0 - CLIP_MEAN[0]) / CLIP_STD[0]);
+    let lut_g: [f32; 256] =
+        std::array::from_fn(|v| (f32::from(v as u8) / 255.0 - CLIP_MEAN[1]) / CLIP_STD[1]);
+    let lut_b: [f32; 256] =
+        std::array::from_fn(|v| (f32::from(v as u8) / 255.0 - CLIP_MEAN[2]) / CLIP_STD[2]);
     let mut data = vec![0.0f32; 3 * n];
-    for y in 0..side {
-        for x in 0..side {
-            let px = rgb.get_pixel(x as u32, y as u32).0;
-            let s = y * side + x;
-            for c in 0..3 {
-                let v = f32::from(px[c]) / 255.0;
-                data[c * n + s] = (v - CLIP_MEAN[c]) / CLIP_STD[c];
-            }
-        }
+    let (r_plane, rest) = data.split_at_mut(n);
+    let (g_plane, b_plane) = rest.split_at_mut(n);
+    for (s, px) in rgb.as_raw().as_chunks::<3>().0.iter().enumerate() {
+        r_plane[s] = lut_r[usize::from(px[0])];
+        g_plane[s] = lut_g[usize::from(px[1])];
+        b_plane[s] = lut_b[usize::from(px[2])];
     }
     crate::native_engine::tensor::Mat::from_vec(3, n, data)
 }
@@ -1055,16 +1070,19 @@ fn view_tensor(img: &DynamicImage) -> ViewTensor {
     let (w, h) = rgb.dimensions();
     let (wi, hi) = (w as usize, h as usize);
     let n = wi * hi;
+    let lut_r: [f32; 256] =
+        std::array::from_fn(|v| (f32::from(v as u8) / 255.0 - IMAGE_MEAN[0]) / IMAGE_STD[0]);
+    let lut_g: [f32; 256] =
+        std::array::from_fn(|v| (f32::from(v as u8) / 255.0 - IMAGE_MEAN[1]) / IMAGE_STD[1]);
+    let lut_b: [f32; 256] =
+        std::array::from_fn(|v| (f32::from(v as u8) / 255.0 - IMAGE_MEAN[2]) / IMAGE_STD[2]);
     let mut data = vec![0.0f32; 3 * n];
-    for y in 0..hi {
-        for x in 0..wi {
-            let px = rgb.get_pixel(x as u32, y as u32).0;
-            let s = y * wi + x;
-            for c in 0..3 {
-                let v = f32::from(px[c]) / 255.0;
-                data[c * n + s] = (v - IMAGE_MEAN[c]) / IMAGE_STD[c];
-            }
-        }
+    let (r_plane, rest) = data.split_at_mut(n);
+    let (g_plane, b_plane) = rest.split_at_mut(n);
+    for (s, px) in rgb.as_raw().as_chunks::<3>().0.iter().enumerate() {
+        r_plane[s] = lut_r[usize::from(px[0])];
+        g_plane[s] = lut_g[usize::from(px[1])];
+        b_plane[s] = lut_b[usize::from(px[2])];
     }
     ViewTensor {
         pixels: crate::native_engine::tensor::Mat::from_vec(3, n, data),
@@ -2104,8 +2122,8 @@ mod tests {
                 // Big-endian TIFF with one SHORT Orientation (0x0112) entry.
                 encoder
                     .set_exif_metadata(vec![
-                        b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, tag, 0,
-                        0, 0, 0, 0, 0,
+                        b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, tag, 0, 0,
+                        0, 0, 0, 0,
                     ])
                     .unwrap();
             }
