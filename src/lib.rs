@@ -30,6 +30,7 @@ pub mod conformance;
 pub mod dist;
 #[cfg(feature = "native")]
 pub mod doctor;
+pub mod encoder_state;
 pub mod error;
 pub mod native_engine;
 #[cfg(feature = "native")]
