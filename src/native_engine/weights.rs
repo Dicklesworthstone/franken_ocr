@@ -430,6 +430,8 @@ impl std::fmt::Debug for SegmentBytes {
 enum Backing {
     /// Fully-owned bytes (`std::fs::read` / in-memory blobs).
     Owned(Vec<u8>),
+    /// Immutable caller-supplied shared read-only bytes (zero-copy across leases).
+    Shared(std::sync::Arc<[u8]>),
     /// Read-only file mapping.
     #[cfg(feature = "mmap")]
     Mapped(memmap2::Mmap),
@@ -450,6 +452,7 @@ impl Backing {
     fn len(&self) -> u64 {
         match self {
             Backing::Owned(v) => v.len() as u64,
+            Backing::Shared(b) => b.len() as u64,
             #[cfg(feature = "mmap")]
             Backing::Mapped(m) => m.len() as u64,
             Backing::Segmented { len, .. } => *len,
@@ -458,15 +461,15 @@ impl Backing {
 
     /// Resolve `[start, start + len)` to `(segment index, offset within that
     /// segment)`, or `None` if the range runs past the blob **or straddles a
-    /// segment boundary**. Owned/Mapped blobs are one segment (index 0), so the
-    /// native path is a pure bounds check.
+    /// segment boundary**. Owned/Shared/Mapped blobs are one segment (index 0),
+    /// so the native path is a pure bounds check.
     fn locate(&self, start: u64, len: usize) -> Option<(usize, usize)> {
         let end = start.checked_add(len as u64)?;
         if end > self.len() {
             return None;
         }
         match self {
-            Backing::Owned(_) => Some((0, usize::try_from(start).ok()?)),
+            Backing::Owned(_) | Backing::Shared(_) => Some((0, usize::try_from(start).ok()?)),
             #[cfg(feature = "mmap")]
             Backing::Mapped(_) => Some((0, usize::try_from(start).ok()?)),
             Backing::Segmented { segments, .. } => {
@@ -487,12 +490,16 @@ impl Backing {
         }
     }
 
-    /// The bytes of segment `idx` (index 0 is the whole blob for Owned/Mapped).
+    /// The bytes of segment `idx` (index 0 is the whole blob for Owned/Shared/Mapped).
     fn segment_bytes(&self, idx: usize) -> &[u8] {
         match self {
             Backing::Owned(v) => {
                 debug_assert_eq!(idx, 0);
                 v
+            }
+            Backing::Shared(b) => {
+                debug_assert_eq!(idx, 0);
+                b
             }
             #[cfg(feature = "mmap")]
             Backing::Mapped(m) => {
@@ -515,6 +522,7 @@ impl std::fmt::Debug for Backing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Backing::Owned(v) => write!(f, "Backing::Owned({} bytes)", v.len()),
+            Backing::Shared(b) => write!(f, "Backing::Shared({} bytes)", b.len()),
             #[cfg(feature = "mmap")]
             Backing::Mapped(m) => write!(f, "Backing::Mapped({} bytes)", m.len()),
             Backing::Segmented { segments, len, .. } => write!(
@@ -1052,6 +1060,83 @@ impl Weights {
         Self::from_backing(Backing::Owned(bytes))
     }
 
+    /// Parse + index an immutable caller-owned shared byte slice without copying
+    /// the backing buffer across leases.
+    ///
+    /// # Errors
+    /// [`FocrError::FormatMismatch`] on any structural problem.
+    pub fn from_shared_bytes(bytes: std::sync::Arc<[u8]>) -> FocrResult<Self> {
+        Self::from_backing(Backing::Shared(bytes))
+    }
+
+    /// Load an immutable read-only file explicitly under caller-authorized
+    /// read-only mapping policy (without consulting ambient `FOCR_MMAP`).
+    ///
+    /// When the `mmap` feature is enabled, the file descriptor is mapped
+    /// read-only via the audited [`mmap_island::map_readonly`] boundary without
+    /// silently falling back to an owned copy if mapping is refused. When
+    /// `mmap` is disabled at compile time, falls back to an immutable shared
+    /// read-only byte buffer.
+    ///
+    /// # Errors
+    /// [`FocrError::ModelNotFound`] if the file cannot be opened read-only, or
+    /// [`FocrError::FormatMismatch`] on structural or mapping failure.
+    pub fn load_read_only_mapped(path: &Path) -> FocrResult<Self> {
+        let file = std::fs::File::open(path).map_err(|e| {
+            FocrError::ModelNotFound(format!("cannot read weights at {}: {e}", path.display()))
+        })?;
+        #[cfg(feature = "mmap")]
+        {
+            let map = mmap_island::map_readonly(&file).map_err(|e| {
+                FocrError::FormatMismatch(format!(
+                    "read-only mapping failed for {}: {e}",
+                    path.display()
+                ))
+            })?;
+            Self::from_backing(Backing::Mapped(map))
+        }
+        #[cfg(not(feature = "mmap"))]
+        {
+            let mut buf = Vec::new();
+            let mut reader = file;
+            reader.read_to_end(&mut buf).map_err(|e| {
+                FocrError::ModelNotFound(format!("cannot read weights at {}: {e}", path.display()))
+            })?;
+            Self::from_shared_bytes(std::sync::Arc::from(buf))
+        }
+    }
+
+    /// Total logical byte length of the backing artifact.
+    #[must_use]
+    pub fn backing_len(&self) -> u64 {
+        self.bytes.len()
+    }
+
+    /// Whether this [`Weights`] instance uses a read-only shared or memory-mapped
+    /// backing (as opposed to an unshared private owned copy).
+    #[must_use]
+    pub fn is_shared_or_mapped_backing(&self) -> bool {
+        match &*self.bytes {
+            Backing::Shared(_) => true,
+            #[cfg(feature = "mmap")]
+            Backing::Mapped(_) => true,
+            Backing::Owned(_) | Backing::Segmented { .. } => false,
+        }
+    }
+
+    /// Stable pointer identity of the underlying read-only byte buffer (used by
+    /// shared-store tests to verify zero-copy sharing across overlapping leases).
+    #[must_use]
+    pub fn backing_ptr_addr(&self) -> usize {
+        self.bytes.segment_bytes(0).as_ptr() as usize
+    }
+
+    /// Public SHA-256 hex digest of the loaded artifact bytes.
+    #[must_use]
+    pub fn artifact_digest_sha256(&self) -> &str {
+        self.artifact_sha256()
+    }
+
     /// Parse + index a blob that arrived as SEGMENTS — the wasm32 path
     /// (bd-syf2), where no single `Vec<u8>` may exceed `isize::MAX` = 2 GiB so
     /// a 3 GB artifact must live in several buffers.
@@ -1120,7 +1205,7 @@ impl Weights {
                             .iter()
                             .all(|segment| matches!(segment.bytes, SegmentBytes::Mapped(_)))
                 }
-                Backing::Owned(_) => false,
+                Backing::Owned(_) | Backing::Shared(_) => false,
             }
         }
         #[cfg(not(feature = "mmap"))]

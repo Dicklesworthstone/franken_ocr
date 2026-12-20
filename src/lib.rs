@@ -48,6 +48,7 @@ pub mod quant;
 pub mod resident;
 #[cfg(feature = "native")]
 pub mod robot;
+pub mod shared_store;
 pub mod simd;
 #[cfg(feature = "storage")]
 pub mod storage;
