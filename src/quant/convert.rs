@@ -82,6 +82,10 @@ pub enum ConvertQuant {
     /// stages. Only defined for the default (Unlimited-OCR) arch and the
     /// generic `arch_target`.
     Int4,
+    /// Lossless high-precision passthrough (`f32` / `bf16` / `f16` verbatim)
+    /// for architectures that define an `"f32"` reference recipe (`tromr`,
+    /// `trocr`, `pix2tex`).
+    F32,
 }
 
 /// SHA-256 of the raw input shard bytes, as the 32-byte digest the `.focrq`
@@ -154,12 +158,31 @@ pub fn is_decoder_int8_tensor_for(name: &str, arch: &dyn ModelArch) -> bool {
             || rest.ends_with(".fc1.weight")
             || rest.ends_with(".fc2.weight");
     }
-    // Seq2SeqDense (TrOMR): the 40 decoder GEMMs (`to_{q,k,v}`/`to_out.0`
-    // per attn sublayer, `net.0.proj`/`net.3` per ff, 8.4 M params) are the
-    // int8 set — enabled by the bd-av64.12 measurement (see the bead: the
-    // corpus gate + goldens arbitrate losslessness; the encoder and every
-    // norm/embedding stay high-precision per the quant doctrine).
+    // Seq2SeqDense family: per-architecture decoder GEMM leaf names (the vision
+    // tower, norms, embeddings, and output heads stay high-precision per quant
+    // doctrine).
     if arch.decoder() == crate::native_engine::model_arch::Decoder::Seq2SeqDense {
+        if arch.id() == "trocr" {
+            return rest.ends_with(".self_attn.q_proj.weight")
+                || rest.ends_with(".self_attn.k_proj.weight")
+                || rest.ends_with(".self_attn.v_proj.weight")
+                || rest.ends_with(".self_attn.out_proj.weight")
+                || rest.ends_with(".encoder_attn.q_proj.weight")
+                || rest.ends_with(".encoder_attn.k_proj.weight")
+                || rest.ends_with(".encoder_attn.v_proj.weight")
+                || rest.ends_with(".encoder_attn.out_proj.weight")
+                || rest.ends_with(".fc1.weight")
+                || rest.ends_with(".fc2.weight");
+        }
+        if arch.id() == "pix2tex" {
+            return rest.ends_with(".to_q.weight")
+                || rest.ends_with(".to_k.weight")
+                || rest.ends_with(".to_v.weight")
+                || rest.ends_with(".to_out.0.weight")
+                || rest.ends_with(".net.0.proj.weight")
+                || rest.ends_with(".net.2.weight");
+        }
+        // TrOMR: 40 decoder GEMMs (`to_{q,k,v}`/`to_out.0`, `net.0.proj`/`net.3`).
         return rest.ends_with(".to_q.weight")
             || rest.ends_with(".to_k.weight")
             || rest.ends_with(".to_v.weight")
@@ -197,8 +220,22 @@ pub fn stamped_quant_recipe(arch: &dyn ModelArch, quant: ConvertQuant) -> Option
     match (arch.unlimited_variant()?, quant) {
         (_, ConvertQuant::Int8) => arch.required_quant_recipe("int8"),
         (UnlimitedVariant::V1Rswa, ConvertQuant::Int4) => Some(UNLIMITED_OCR_WASM_INT4_RECIPE_ID),
-        (UnlimitedVariant::V2SrSwa, ConvertQuant::Int4) => None,
+        (UnlimitedVariant::V2SrSwa, ConvertQuant::Int4) | (_, ConvertQuant::F32) => None,
     }
+}
+
+/// Refuse `--quant f32` for an `arch` without an `"f32"` reference recipe.
+///
+/// # Errors
+/// [`FocrError::NotImplemented`] when `arch.required_quant_recipe("f32")` is `None`.
+pub fn ensure_f32_recipe(arch: &dyn ModelArch) -> FocrResult<()> {
+    if arch.required_quant_recipe("f32").is_some() {
+        return Ok(());
+    }
+    Err(FocrError::NotImplemented(format!(
+        "focr convert --quant f32 has no reference recipe for --model-id {:?} (use --quant int8)",
+        arch.id()
+    )))
 }
 
 /// Refuse `--quant int4` for an `arch` without a certified int4 recipe: only
@@ -284,12 +321,18 @@ pub fn safetensors_to_focrq_calibrated(
     if quant == ConvertQuant::Int4 {
         return Ok(prepare_wasm_int4(weights, arch_target, source_sha256, arch, calib)?.build());
     }
+    if quant == ConvertQuant::F32 {
+        ensure_f32_recipe(arch)?;
+        let mut conversion = Int8Conversion::new_f32(arch, arch_target);
+        conversion.add_shard(weights)?;
+        return conversion.finish(source_sha256, None);
+    }
     let mut conversion = Int8Conversion::new(arch, arch_target);
     conversion.add_shard(weights)?;
     conversion.finish(source_sha256, None)
 }
 
-/// The conservative int8 conversion, fed one source shard at a time (U2-A3):
+/// The conservative int8 (or lossless f32) conversion, fed one source shard at a time (U2-A3):
 /// `focr convert` streams a sharded checkpoint through it shard by shard, and
 /// [`safetensors_to_focrq`] feeds a whole checkpoint as its only shard.
 ///
@@ -299,6 +342,7 @@ pub fn safetensors_to_focrq_calibrated(
 pub struct Int8Conversion<'a> {
     arch: &'a dyn ModelArch,
     arch_target: u8,
+    quantize_decoder: bool,
     builder: FocrqBuilder,
     /// The `lm_head.weight` and `embed_tokens` fingerprints, when the arch's tie
     /// claim must be checked against the bytes. They may live in different
@@ -318,11 +362,26 @@ impl<'a> Int8Conversion<'a> {
     /// Start an int8 artifact for `arch`, packed for `arch_target`.
     #[must_use]
     pub fn new(arch: &'a dyn ModelArch, arch_target: u8) -> Self {
+        Self::new_with_mode(arch, arch_target, true)
+    }
+
+    /// Start a lossless high-precision (`--quant f32`) artifact for `arch`.
+    #[must_use]
+    pub fn new_f32(arch: &'a dyn ModelArch, arch_target: u8) -> Self {
+        Self::new_with_mode(arch, arch_target, false)
+    }
+
+    fn new_with_mode(arch: &'a dyn ModelArch, arch_target: u8, quantize_decoder: bool) -> Self {
         let mut builder = FocrqBuilder::new()
             .with_arch_target(arch_target)
             .with_model_id(arch.id())
             .with_license_notice(arch.license_notice());
-        if let Some(recipe) = stamped_quant_recipe(arch, ConvertQuant::Int8) {
+        let mode = if quantize_decoder {
+            ConvertQuant::Int8
+        } else {
+            ConvertQuant::F32
+        };
+        if let Some(recipe) = stamped_quant_recipe(arch, mode) {
             builder =
                 builder.with_packing_manifest_json(format!(r#"{{"quant_recipe":"{recipe}"}}"#));
         }
@@ -336,6 +395,7 @@ impl<'a> Int8Conversion<'a> {
         Self {
             arch,
             arch_target,
+            quantize_decoder,
             builder,
             tie_check,
         }
@@ -378,7 +438,7 @@ impl<'a> Int8Conversion<'a> {
             if omit_lm_head && name == "lm_head.weight" {
                 continue;
             }
-            if is_decoder_int8_tensor_for(name, self.arch) {
+            if self.quantize_decoder && is_decoder_int8_tensor_for(name, self.arch) {
                 quantize_decoder_tensor(&mut self.builder, weights, name, self.arch_target)?;
             } else {
                 if self.arch.unlimited_variant().is_some()
@@ -2421,6 +2481,64 @@ mod tests {
             "decoder.net.attn_layers.layers.2.1.net.0.proj.bias",
         ] {
             assert!(!is_decoder_int8_tensor_for(name, tromr), "{name} stays HP");
+        }
+    }
+
+    #[test]
+    fn trocr_and_pix2tex_classifiers_mark_exact_decoder_gemms() {
+        let trocr = crate::native_engine::model_arch::arch_by_id("trocr").unwrap();
+        for name in [
+            "decoder.model.decoder.layers.0.self_attn.q_proj.weight",
+            "decoder.model.decoder.layers.0.self_attn.k_proj.weight",
+            "decoder.model.decoder.layers.0.self_attn.v_proj.weight",
+            "decoder.model.decoder.layers.0.self_attn.out_proj.weight",
+            "decoder.model.decoder.layers.0.encoder_attn.q_proj.weight",
+            "decoder.model.decoder.layers.0.encoder_attn.k_proj.weight",
+            "decoder.model.decoder.layers.0.encoder_attn.v_proj.weight",
+            "decoder.model.decoder.layers.0.encoder_attn.out_proj.weight",
+            "decoder.model.decoder.layers.0.fc1.weight",
+            "decoder.model.decoder.layers.0.fc2.weight",
+        ] {
+            assert!(is_decoder_int8_tensor_for(name, trocr), "{name} is int8");
+        }
+        for name in [
+            "decoder.model.decoder.embed_tokens.weight",
+            "decoder.model.decoder.embed_positions.weight",
+            "decoder.model.decoder.layernorm_embedding.weight",
+            "decoder.model.decoder.layers.0.self_attn_layer_norm.weight",
+            "decoder.model.decoder.layers.0.fc1.bias",
+            "encoder.embeddings.patch_embeddings.projection.weight",
+            "encoder.encoder.layer.0.attention.attention.query.weight",
+            "encoder.encoder.layer.0.intermediate.dense.weight",
+        ] {
+            assert!(!is_decoder_int8_tensor_for(name, trocr), "{name} stays HP");
+        }
+
+        let pix2tex = crate::native_engine::model_arch::arch_by_id("pix2tex").unwrap();
+        for name in [
+            "decoder.net.attn_layers.layers.0.1.to_q.weight",
+            "decoder.net.attn_layers.layers.0.1.to_k.weight",
+            "decoder.net.attn_layers.layers.0.1.to_v.weight",
+            "decoder.net.attn_layers.layers.1.1.to_out.0.weight",
+            "decoder.net.attn_layers.layers.2.1.net.0.proj.weight",
+            "decoder.net.attn_layers.layers.2.1.net.2.weight",
+        ] {
+            assert!(is_decoder_int8_tensor_for(name, pix2tex), "{name} is int8");
+        }
+        for name in [
+            "decoder.net.token_emb.weight",
+            "decoder.net.pos_emb.emb.weight",
+            "decoder.net.to_logits.weight",
+            "decoder.net.attn_layers.layers.0.0.weight",
+            "decoder.net.attn_layers.layers.1.1.to_out.0.bias",
+            "decoder.net.attn_layers.layers.2.1.net.3.weight",
+            "encoder.patch_embed.backbone.stem.conv.weight",
+            "encoder.blocks.0.attn.qkv.weight",
+        ] {
+            assert!(
+                !is_decoder_int8_tensor_for(name, pix2tex),
+                "{name} stays HP"
+            );
         }
     }
 

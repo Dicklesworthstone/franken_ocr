@@ -314,21 +314,21 @@ fn all_five_model_selections_and_normalization_routes_preserve_private_vs_shared
     let cancel = CancelToken::new();
     let page = pinned_document_page();
 
-    // Planned / unknown models are explicitly refused.
-    assert!(matches!(
-        OcrModelSelection::from_arch_id("trocr"),
-        Err(SharedStoreError::UnsupportedModel { .. })
-    ));
-    assert!(matches!(
-        OcrModelSelection::from_arch_id("pix2tex"),
-        Err(SharedStoreError::UnsupportedModel { .. })
-    ));
+    // Unknown models are explicitly refused; TrOCR and pix2tex are now ready.
+    assert_eq!(
+        OcrModelSelection::from_arch_id("trocr").expect("trocr ready"),
+        OcrModelSelection::TrOcr
+    );
+    assert_eq!(
+        OcrModelSelection::from_arch_id("pix2tex").expect("pix2tex ready"),
+        OcrModelSelection::Pix2Tex
+    );
     assert!(matches!(
         OcrModelSelection::from_arch_id("nonexistent-model"),
         Err(SharedStoreError::UnsupportedModel { .. })
     ));
 
-    // All 6 implemented selections (the 5 distinct families including Unlimited-OCR v1 & v2).
+    // All 8 implemented selections (including Unlimited-OCR v1/v2, TrOCR, pix2tex).
     for selection in OcrModelSelection::ALL_IMPLEMENTED {
         assert_eq!(
             OcrModelSelection::from_arch_id(selection.arch_id()).expect("implemented arch"),

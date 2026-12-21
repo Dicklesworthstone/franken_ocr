@@ -80,6 +80,21 @@ pub mod special_opt {
     pub const NUMBER: u32 = 50_268;
 }
 
+/// TrOCR / RoBERTa special-token ids — pinned to `microsoft/trocr-base-handwritten`
+/// (`vocab.json` + `merges.txt`, `config.json`, `generation_config.json`).
+pub mod special_roberta {
+    /// `<s>` (BOS).
+    pub const BOS: u32 = 0;
+    /// `<pad>` (PAD).
+    pub const PAD: u32 = 1;
+    /// `</s>` (EOS AND `decoder_start_token_id` in `microsoft/trocr-base-handwritten`).
+    pub const EOS: u32 = 2;
+    /// `<unk>` (UNK).
+    pub const UNK: u32 = 3;
+    /// `<mask>` (RoBERTa mask token, when present in full vocab).
+    pub const MASK: u32 = 50_264;
+}
+
 /// Hardcoded special-token ids ([SPEC-014/019]). These are pinned by the model
 /// runtime (`modeling_unlimitedocr.py`) and cross-checked against
 /// `tokenizer.json .added_tokens`; the loader asserts the loaded table agrees.
@@ -495,6 +510,68 @@ impl Tokenizer {
         Ok(tk)
     }
 
+    /// Load the TrOCR / RoBERTa slow-tokenizer file pair from `dir`:
+    /// `vocab.json` (token→id) and `merges.txt` (space-joined BPE merges).
+    ///
+    /// # Errors
+    /// [`FocrError::ModelNotFound`] if either sidecar is missing or unreadable;
+    /// [`FocrError::FormatMismatch`] on parse failure or missing/mismatched
+    /// RoBERTa special-token ids (`<s>=0`, `<pad>=1`, `</s>=2`).
+    pub fn from_roberta_dir(dir: &Path) -> FocrResult<Self> {
+        let read = |name: &str| -> FocrResult<Vec<u8>> {
+            std::fs::read(dir.join(name)).map_err(|e| {
+                FocrError::ModelNotFound(format!(
+                    "TrOCR tokenizer sidecar {} not found at {}: {e}",
+                    name,
+                    dir.display()
+                ))
+            })
+        };
+        Self::from_roberta_files(&read("vocab.json")?, &read("merges.txt")?)
+    }
+
+    /// [`Tokenizer::from_roberta_dir`] over in-memory bytes.
+    ///
+    /// # Errors
+    /// [`FocrError::FormatMismatch`] on parse failure or missing/mismatched
+    /// RoBERTa control-token ids (`<s>=0`, `<pad>=1`, `</s>=2`).
+    pub fn from_roberta_files(vocab_json: &[u8], merges_txt: &[u8]) -> FocrResult<Self> {
+        let mut tk = Self::from_opt_files(vocab_json, merges_txt, b"{}")?;
+        for (surface, want) in [
+            ("<s>", special_roberta::BOS),
+            ("<pad>", special_roberta::PAD),
+            ("</s>", special_roberta::EOS),
+        ] {
+            match tk.vocab.get(surface).copied() {
+                Some(got) if got == want => {}
+                Some(got) => {
+                    return Err(FocrError::FormatMismatch(format!(
+                        "TrOCR RoBERTa vocab.json maps {surface:?} to {got}, expected {want}"
+                    )));
+                }
+                None => {
+                    return Err(FocrError::FormatMismatch(format!(
+                        "TrOCR RoBERTa vocab.json is missing required control token {surface:?} (id {want})"
+                    )));
+                }
+            }
+        }
+        if let Some(&mask_id) = tk.vocab.get("<mask>")
+            && !tk.added_by_content.contains_key("<mask>")
+        {
+            tk.added_by_content.insert("<mask>".to_string(), mask_id);
+            tk.special_ids.insert(mask_id);
+            tk.added.push(AddedToken {
+                content: "<mask>".to_string(),
+                id: mask_id,
+                special: true,
+            });
+            tk.added
+                .sort_by(|a, b| b.content.len().cmp(&a.content.len()).then(a.id.cmp(&b.id)));
+        }
+        Ok(tk)
+    }
+
     /// Cross-check the pinned special-token ids against the loaded added-token
     /// table (per scheme: OQ-16 §6 for Baidu, spec §5 for SmolLM2, the
     /// OneChart census §4/§7 for OPT). A disagreement means the wrong
@@ -685,6 +762,25 @@ impl Tokenizer {
     /// See [`Tokenizer::decode`].
     pub fn decode_skip_special(&self, ids: &[u32]) -> FocrResult<String> {
         self.decode_inner(ids, true)
+    }
+
+    /// Decode, skipping special tokens and replacing any incomplete trailing
+    /// UTF-8 byte sequence with U+FFFD (matching HuggingFace `RobertaTokenizer`
+    /// `batch_decode(..., skip_special_tokens=True)`), while still failing on
+    /// unknown token ids.
+    ///
+    /// # Errors
+    /// [`FocrError::FormatMismatch`] if an id is unknown or contains a
+    /// non-byte-level symbol.
+    pub fn decode_skip_special_lossy(&self, ids: &[u32]) -> FocrResult<String> {
+        let mut bytes: Vec<u8> = Vec::new();
+        for &id in ids {
+            if self.special_ids.contains(&id) {
+                continue;
+            }
+            self.token_bytes(id, &mut bytes)?;
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn decode_inner(&self, ids: &[u32], skip_special: bool) -> FocrResult<String> {

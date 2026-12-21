@@ -79,10 +79,19 @@ fn lanczos_filter(x: f64) -> f64 {
     }
 }
 
+/// Pillow's `bilinear_filter` (`Resample.c`: tent filter, `{bilinear_filter,
+/// 1.0}`).
+fn bilinear_filter(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1.0 { 1.0 - x } else { 0.0 }
+}
+
 /// A Pillow resample filter: the `(filter fn, support)` pair from
 /// `Resample.c`'s filter table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PilFilter {
+    /// `{bilinear_filter, 1.0}` — the TrOCR / pix2tex oracle resample.
+    Bilinear,
     /// `{bicubic_filter, 2.0}` — the Baidu/GOT oracle resample (DISC-001).
     Bicubic,
     /// `{lanczos_filter, 3.0}` — the SmolVLM2 oracle resample.
@@ -92,6 +101,7 @@ enum PilFilter {
 impl PilFilter {
     fn support(self) -> f64 {
         match self {
+            PilFilter::Bilinear => 1.0,
             PilFilter::Bicubic => 2.0,
             PilFilter::Lanczos => 3.0,
         }
@@ -99,6 +109,7 @@ impl PilFilter {
 
     fn eval(self, x: f64) -> f64 {
         match self {
+            PilFilter::Bilinear => bilinear_filter(x),
             PilFilter::Bicubic => bicubic_filter(x),
             PilFilter::Lanczos => lanczos_filter(x),
         }
@@ -289,6 +300,17 @@ fn resample_vertical(src: &RgbImage, out_h: u32, filter: PilFilter) -> RgbImage 
 #[must_use]
 pub fn resize_bicubic(src: &RgbImage, out_w: u32, out_h: u32) -> RgbImage {
     resize_with(src, out_w, out_h, PilFilter::Bicubic)
+}
+
+/// Resize `src` to `out_w × out_h` exactly as Pillow's
+/// `Image.resize((out_w, out_h), Image.Resampling.BILINEAR)` does on an RGB
+/// image — the TrOCR (`resample: 2`) and pix2tex resample.
+///
+/// # Panics
+/// If `out_w` or `out_h` is 0 (Pillow raises `ValueError`).
+#[must_use]
+pub fn resize_bilinear(src: &RgbImage, out_w: u32, out_h: u32) -> RgbImage {
+    resize_with(src, out_w, out_h, PilFilter::Bilinear)
 }
 
 /// Resize `src` to `out_w × out_h` exactly as Pillow's

@@ -33,6 +33,7 @@ pub mod model_arch;
 pub mod moe;
 pub mod nn;
 pub mod onechart;
+pub mod pix2tex;
 pub mod postprocess;
 pub mod progress;
 pub mod rswa;
@@ -43,6 +44,7 @@ pub(crate) mod spec;
 pub mod srswa;
 pub mod tensor;
 pub mod token_compress;
+pub mod trocr;
 pub mod tromr;
 pub(crate) mod unlimited_ocr_census;
 pub mod vision_bridge;
@@ -262,6 +264,47 @@ where
 /// orchestration, the per-stage error mapping, and the **sequential** decode loop
 /// (doctrine #5: no nested runtime, no rayon under a lock — one forward at a
 /// time, fanning out across cores inside the kernels).
+/// Environment variable capping per-forward temporary scratch allocations
+/// (in bytes) for architectures that enforce explicit scratch budgets (`trocr`,
+/// `pix2tex`). Unset or `0` leaves the scratch budget unbounded.
+pub const SCRATCH_BUDGET_ENV: &str = "FOCR_SCRATCH_BUDGET_BYTES";
+
+static SCRATCH_BUDGET_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Programmatically configure a scratch-buffer byte ceiling for inference
+/// stages that check [`check_scratch_budget`]. Passing `None` (or `Some(0)`)
+/// clears the in-process override so [`SCRATCH_BUDGET_ENV`] applies.
+pub fn set_scratch_budget_bytes(limit: Option<usize>) {
+    SCRATCH_BUDGET_OVERRIDE.store(limit.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Effective scratch-buffer byte ceiling (`None` when unbounded).
+#[must_use]
+pub fn scratch_budget_bytes() -> Option<usize> {
+    let override_val = SCRATCH_BUDGET_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst);
+    if override_val > 0 {
+        return Some(override_val);
+    }
+    std::env::var(SCRATCH_BUDGET_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+}
+
+/// Fail closed with [`FocrError::Timeout`] when `required_bytes` exceeds the
+/// active scratch budget (if any).
+pub(crate) fn check_scratch_budget(stage: &str, required_bytes: usize) -> FocrResult<()> {
+    if let Some(limit) = scratch_budget_bytes()
+        && required_bytes > limit
+    {
+        return Err(FocrError::Timeout(format!(
+            "{stage}: required scratch {required_bytes} bytes exceeds scratch budget {limit} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// In-memory tokenizer sidecar payloads for byte-loaded models
 /// ([`OcrModel::from_weights`]). On the filesystem route these files resolve
 /// beside the model artifact; a byte-loaded model (the browser/wasm path, or an
@@ -272,7 +315,7 @@ where
 /// sidecar, at first tokenizer use.
 #[derive(Default)]
 pub struct SidecarBundle {
-    /// `tokenizer.json` bytes (the Unlimited-OCR / GOT-fallback BPE).
+    /// `tokenizer.json` bytes (the Unlimited-OCR / SmolVLM2 / pix2tex BPE).
     pub tokenizer_json: Option<Vec<u8>>,
     /// `qwen.tiktoken` bytes (the GOT-OCR2 tokenizer).
     pub qwen_tiktoken: Option<Vec<u8>>,
@@ -285,6 +328,10 @@ pub struct SidecarBundle {
     /// needs its own slot; every other arch uses `tokenizer_json` or
     /// `qwen_tiktoken`.
     pub opt_triple: Option<[Vec<u8>; 3]>,
+    /// TrOCR RoBERTa slow-tokenizer file pair `[vocab.json, merges.txt]`.
+    pub roberta_pair: Option<[Vec<u8>; 2]>,
+    /// pix2tex `tokenizer.json` bytes (falls back to `tokenizer_json` if unset).
+    pub pix2tex_tokenizer_json: Option<Vec<u8>>,
 }
 
 pub struct OcrModel {
@@ -340,6 +387,11 @@ pub struct OcrModel {
     /// Lazily-hydrated SmolVLM2 model-constant tensors (same idiom; only
     /// populated for the `smolvlm2` arch).
     smol_statics: FallibleOnce<smolvlm2::SmolStatics>,
+    /// Lazily-hydrated TrOCR encoder + decoder weights (only populated for `trocr`).
+    trocr_statics: FallibleOnce<trocr::TrocrStatics>,
+    /// Lazily-hydrated pix2tex ResNetV2+ViT encoder + x-transformers decoder weights
+    /// (only populated for `pix2tex`).
+    pix2tex_statics: FallibleOnce<pix2tex::Pix2TexStatics>,
     /// Lazily-loaded, then reused BPE tokenizer. The `tokenizer.json` is ~9.9 MB;
     /// parsing it once and caching it on the model amortizes that across every
     /// page of a multi-page document (e.g. a PDF) instead of re-reading and
@@ -350,6 +402,8 @@ pub struct OcrModel {
     /// [`Self::tokenizer`] above.
     got_tokenizer: FallibleOnce<crate::tokenizer::tiktoken::Tiktoken>,
     tromr_tokenizer: FallibleOnce<crate::tokenizer::music::MusicTokenizer>,
+    /// Lazily-loaded pix2tex BPE tokenizer (from `tokenizer.json` beside the model).
+    pix2tex_tokenizer: FallibleOnce<pix2tex::Pix2TexTokenizer>,
     /// Staff-level metadata from the most recent TrOMR full-page forward
     /// (bd-av64.2 observability): recognized staves' indices + bboxes and the
     /// per-staff skips. A side-channel rather than a widened forward return:
@@ -4202,7 +4256,7 @@ fn check_entmax_domain(arch: &dyn model_arch::ModelArch) -> FocrResult<()> {
 fn note_experimental(arch: &dyn model_arch::ModelArch) {
     if arch.maturity() == model_arch::Maturity::Experimental {
         crate::progress::stderr_message(format_args!(
-            "[focr] note: {} is experimental: not yet certified against its reference",
+            "[focr] note: {} is experimental (local conversion; not yet published in focr pull manifest)",
             arch.id()
         ));
     }
@@ -4218,6 +4272,8 @@ enum ForwardRoute {
     SmolVlm2,
     OneChart,
     Tromr,
+    Trocr,
+    Pix2Tex,
 }
 
 /// Route `arch`'s single-image forward: exhaustive over the decoder family
@@ -4240,6 +4296,8 @@ fn forward_route(arch: &dyn model_arch::ModelArch) -> FocrResult<ForwardRoute> {
         (Decoder::LlamaDense, None) if arch.id() == "smolvlm2" => Some(ForwardRoute::SmolVlm2),
         (Decoder::OptDense, None) if arch.id() == "onechart" => Some(ForwardRoute::OneChart),
         (Decoder::Seq2SeqDense, None) if arch.id() == "tromr" => Some(ForwardRoute::Tromr),
+        (Decoder::Seq2SeqDense, None) if arch.id() == "trocr" => Some(ForwardRoute::Trocr),
+        (Decoder::Seq2SeqDense, None) if arch.id() == "pix2tex" => Some(ForwardRoute::Pix2Tex),
         (
             Decoder::DeepSeekV2MoeRswa
             | Decoder::DeepSeekV2MoeSrSwa
@@ -4857,6 +4915,8 @@ fn inspect_tokenizer_health(arch: &dyn model_arch::ModelArch, health: &mut Model
     let names: &[&str] = match arch.tokenizer() {
         TokenizerKind::Qwen2Bpe => &["qwen.tiktoken"],
         TokenizerKind::Gpt2Bpe => &["vocab.json", "merges.txt", "added_tokens.json"],
+        TokenizerKind::RobertaBpe => &["vocab.json", "merges.txt"],
+        TokenizerKind::Pix2TexBpe => &["tokenizer.json"],
         TokenizerKind::MusicVocab => &[
             "tokenizer_rhythm.json",
             "tokenizer_pitch.json",
@@ -4912,6 +4972,12 @@ fn inspect_tokenizer_health(arch: &dyn model_arch::ModelArch, health: &mut Model
         TokenizerKind::Gpt2Bpe => {
             crate::tokenizer::Tokenizer::from_opt_files(&contents[0], &contents[1], &contents[2])
                 .map(|_| ())
+        }
+        TokenizerKind::RobertaBpe => {
+            crate::tokenizer::Tokenizer::from_roberta_files(&contents[0], &contents[1]).map(|_| ())
+        }
+        TokenizerKind::Pix2TexBpe => {
+            pix2tex::Pix2TexTokenizer::from_json_bytes(&contents[0]).map(|_| ())
         }
         TokenizerKind::MusicVocab => {
             let text = contents
@@ -5416,9 +5482,12 @@ impl OcrModel {
             got_statics: FallibleOnce::new(),
             onechart_statics: FallibleOnce::new(),
             smol_statics: FallibleOnce::new(),
+            trocr_statics: FallibleOnce::new(),
+            pix2tex_statics: FallibleOnce::new(),
             tokenizer: FallibleOnce::prefilled(tokenizer),
             got_tokenizer: FallibleOnce::new(),
             tromr_tokenizer: FallibleOnce::new(),
+            pix2tex_tokenizer: FallibleOnce::new(),
             music_meta: std::sync::Mutex::new(None),
             chart_meta: std::sync::Mutex::new(None),
             last_decode: std::sync::Mutex::new(None),
@@ -5498,6 +5567,12 @@ impl OcrModel {
             ForwardRoute::Tromr => {
                 return self.forward_tromr(&preprocess::decode_path(image_path)?);
             }
+            ForwardRoute::Trocr => {
+                return self.forward_trocr(&preprocess::decode_path(image_path)?);
+            }
+            ForwardRoute::Pix2Tex => {
+                return self.forward_pix2tex(&preprocess::decode_path(image_path)?);
+            }
             ForwardRoute::UnlimitedV1 | ForwardRoute::UnlimitedV2 => {}
         }
         let t = Instant::now();
@@ -5529,6 +5604,8 @@ impl OcrModel {
             ForwardRoute::SmolVlm2 => return self.forward_smolvlm2(&img),
             ForwardRoute::OneChart => return self.forward_onechart(&img),
             ForwardRoute::Tromr => return self.forward_tromr(&img),
+            ForwardRoute::Trocr => return self.forward_trocr(&img),
+            ForwardRoute::Pix2Tex => return self.forward_pix2tex(&img),
             ForwardRoute::UnlimitedV1 | ForwardRoute::UnlimitedV2 => {}
         }
         let t = Instant::now();
@@ -5783,6 +5860,111 @@ impl OcrModel {
             }
             let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
             crate::tokenizer::music::MusicTokenizer::from_dir(dir)
+        })
+    }
+
+    /// The TrOCR handwriting forward path: Pillow-exact bilinear 384² preprocess
+    /// → ViT encoder → O(n) KV-cached RoBERTa/BART greedy decode → RoBERTa BPE
+    /// detokenize.
+    fn forward_trocr(&self, img: &image::DynamicImage) -> FocrResult<(String, u32, u32)> {
+        use image::GenericImageView;
+        if let Ok(mut slot) = self.last_decode.lock() {
+            *slot = None;
+        }
+        let t = Instant::now();
+        let (w, h) = img.dimensions();
+        let tk = self.tokenizer()?;
+        let statics = self.trocr_statics()?;
+        let res = trocr::recognize_with_ids(statics, tk, img, self.decode_params.max_length)?;
+        timing_log(&format!(
+            "trocr forward {:.2}s ({} tokens, hit_eos={})",
+            t.elapsed().as_secs_f64(),
+            res.token_ids.len(),
+            res.hit_eos
+        ));
+        if let Ok(mut slot) = self.last_decode.lock() {
+            let hit_eos = res.hit_eos;
+            *slot = Some(DecodeReport {
+                ids: res.token_ids,
+                finish_reason: if hit_eos {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::Length
+                },
+                cap: (!hit_eos).then_some(LengthCap::MaxLength),
+                pages: None,
+                max_length: res.max_new_tokens,
+                max_positions: statics.cfg.max_positions,
+                decodes: 1,
+                length_stops: usize::from(!hit_eos),
+                runaway_stops: 0,
+                document: None,
+                admission_warnings: Vec::new(),
+            });
+        }
+        Ok((res.text, w, h))
+    }
+
+    /// The pix2tex mathematical-formula forward path: alpha-aware grayscale +
+    /// contrast stretch + tight crop + div-32 pad → StdConv2dSame ResNetV2 +
+    /// HybridViT encoder → O(n) KV-cached x-transformers greedy decode →
+    /// LaTeX post-process.
+    fn forward_pix2tex(&self, img: &image::DynamicImage) -> FocrResult<(String, u32, u32)> {
+        use image::GenericImageView;
+        if let Ok(mut slot) = self.last_decode.lock() {
+            *slot = None;
+        }
+        let t = Instant::now();
+        let (w, h) = img.dimensions();
+        let tk = self.pix2tex_tokenizer()?;
+        let statics = self.pix2tex_statics()?;
+        let res = pix2tex::recognize_with_ids(statics, tk, img, self.decode_params.max_length)?;
+        timing_log(&format!(
+            "pix2tex forward {:.2}s ({} tokens, hit_eos={})",
+            t.elapsed().as_secs_f64(),
+            res.token_ids.len(),
+            res.hit_eos
+        ));
+        if let Ok(mut slot) = self.last_decode.lock() {
+            let hit_eos = res.hit_eos;
+            *slot = Some(DecodeReport {
+                ids: res.token_ids,
+                finish_reason: if hit_eos {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::Length
+                },
+                cap: (!hit_eos).then_some(LengthCap::MaxLength),
+                pages: None,
+                max_length: res.max_new_tokens,
+                max_positions: statics.cfg.max_seq_len,
+                decodes: 1,
+                length_stops: usize::from(!hit_eos),
+                runaway_stops: 0,
+                document: None,
+                admission_warnings: Vec::new(),
+            });
+        }
+        Ok((res.latex, w, h))
+    }
+
+    fn pix2tex_tokenizer(&self) -> FocrResult<&pix2tex::Pix2TexTokenizer> {
+        self.pix2tex_tokenizer.get_or_try_init(|| {
+            if let Some(bytes) = self
+                .sidecars
+                .pix2tex_tokenizer_json
+                .as_deref()
+                .or(self.sidecars.tokenizer_json.as_deref())
+            {
+                return pix2tex::Pix2TexTokenizer::from_json_bytes(bytes);
+            }
+            if self.path == Path::new("<in-memory>") {
+                return Err(FocrError::ModelNotFound(
+                    "in-memory pix2tex model is missing required tokenizer.json sidecar".into(),
+                ));
+            }
+            let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+            pix2tex::Pix2TexTokenizer::from_dir(dir)
         })
     }
 
@@ -7708,6 +7890,30 @@ impl OcrModel {
                     .map(|(r, (iw, ih))| Self::finalize_document(&r.json_text, iw, ih))
                     .collect()
             }
+            "trocr" => {
+                let rows = trocr::recognize_batch(
+                    self.trocr_statics()?,
+                    self.tokenizer()?,
+                    &refs,
+                    max_new,
+                )?;
+                rows.into_iter()
+                    .zip(dims)
+                    .map(|(r, (iw, ih))| Self::finalize_document(&r.text, iw, ih))
+                    .collect()
+            }
+            "pix2tex" => {
+                let rows = pix2tex::recognize_batch(
+                    self.pix2tex_statics()?,
+                    self.pix2tex_tokenizer()?,
+                    &refs,
+                    max_new,
+                )?;
+                rows.into_iter()
+                    .zip(dims)
+                    .map(|(r, (iw, ih))| Self::finalize_document(&r.latex, iw, ih))
+                    .collect()
+            }
             _ => {
                 let mut docs = Vec::with_capacity(imgs.len());
                 for img in imgs {
@@ -8085,6 +8291,16 @@ impl OcrModel {
             .get_or_try_init(|| smolvlm2::hydrate_statics(&self.weights, stream_vision_tower()))
     }
 
+    fn trocr_statics(&self) -> FocrResult<&trocr::TrocrStatics> {
+        self.trocr_statics
+            .get_or_try_init(|| trocr::hydrate_statics(&self.weights))
+    }
+
+    fn pix2tex_statics(&self) -> FocrResult<&pix2tex::Pix2TexStatics> {
+        self.pix2tex_statics
+            .get_or_try_init(|| pix2tex::hydrate_statics(&self.weights))
+    }
+
     /// Connector + int8 prefill for ONE page whose vision features are ALREADY
     /// computed (stage 3 of the spine; stages 1–2 preprocess and run the tower,
     /// batched across pages by default per bd-1azu.10). Followed by the int8
@@ -8138,11 +8354,22 @@ impl OcrModel {
             if let Some([vocab, merges, added]) = &self.sidecars.opt_triple {
                 return crate::tokenizer::Tokenizer::from_opt_files(vocab, merges, added);
             }
+            if let Some([vocab, merges]) = &self.sidecars.roberta_pair {
+                return crate::tokenizer::Tokenizer::from_roberta_files(vocab, merges);
+            }
             // The tokenizer ships beside the weights; OneChart uses the OPT
-            // slow-tokenizer triple instead of tokenizer.json (D9).
+            // slow-tokenizer triple and TrOCR uses the RoBERTa vocab+merges pair.
             let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
             if self.arch().id() == "onechart" {
                 return crate::tokenizer::Tokenizer::from_opt_dir(dir);
+            }
+            if self.arch().id() == "trocr" {
+                if self.path == Path::new("<in-memory>") {
+                    return Err(FocrError::ModelNotFound(
+                        "in-memory TrOCR model is missing required roberta_pair [vocab.json, merges.txt] sidecar".into(),
+                    ));
+                }
+                return crate::tokenizer::Tokenizer::from_roberta_dir(dir);
             }
             // A sidecar absent at open (or a byte-loaded model's) is verified
             // here, on first use, by the same check the open runs.
@@ -12290,6 +12517,8 @@ mod tests {
                         "smolvlm2" => Some(ForwardRoute::SmolVlm2),
                         "onechart" => Some(ForwardRoute::OneChart),
                         "tromr" => Some(ForwardRoute::Tromr),
+                        "trocr" => Some(ForwardRoute::Trocr),
+                        "pix2tex" => Some(ForwardRoute::Pix2Tex),
                         _ => None,
                     };
                     match expected {

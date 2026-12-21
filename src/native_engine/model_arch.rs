@@ -66,9 +66,13 @@ pub enum TokenizerKind {
     /// OPT / GPT-2 byte-level BPE over `vocab.json`+`merges.txt` (OneChart —
     /// D-census §7: NOT tiktoken, NOT Qwen). [planned: D9]
     Gpt2Bpe,
-    /// A music-symbol vocabulary (Polyphonic-TrOMR). [planned: A6/E6]
+    /// A music-symbol vocabulary (Polyphonic-TrOMR).
     MusicVocab,
-    /// SentencePiece / BART (TrOCR, pix2tex). [planned: A6/F]
+    /// RoBERTa byte-level BPE over `vocab.json`+`merges.txt` (TrOCR).
+    RobertaBpe,
+    /// HuggingFace `tokenizers` BPE `tokenizer.json` with `[PAD]/[BOS]/[EOS]` (pix2tex).
+    Pix2TexBpe,
+    /// SentencePiece / BART (retained for legacy/future descriptors).
     SentencePiece,
 }
 
@@ -154,7 +158,8 @@ pub enum PageSplit {
 pub enum Maturity {
     /// Registered as a roadmap target; every inference path refuses it.
     Planned,
-    /// Runs, with a caveat: not yet certified against its reference.
+    /// Runs from a local conversion (`implemented() == true`), before release
+    /// artifacts are published in the `focr pull` manifest.
     Experimental,
     /// Runs and is certified.
     Ready,
@@ -242,6 +247,14 @@ pub const ONECHART_INT8_RECIPE: &str = "onechart-decoder-int8-lmhead-omitted-tie
 pub const TROMR_INT8_RECIPE: &str = "tromr-decoder-int8-v1";
 /// Exact recipe for the published TrOMR f32 reference artifact.
 pub const TROMR_F32_RECIPE: &str = "tromr-f32-v1";
+/// Exact recipe for TrOCR decoder-int8 artifacts (`microsoft/trocr-base-handwritten`).
+pub const TROCR_INT8_RECIPE: &str = "trocr-decoder-int8-v1";
+/// Exact recipe for TrOCR f32 reference artifacts (`microsoft/trocr-base-handwritten`).
+pub const TROCR_F32_RECIPE: &str = "trocr-f32-v1";
+/// Exact recipe for pix2tex decoder-int8 artifacts (`lukas-blecher/LaTeX-OCR v0.0.1`).
+pub const PIX2TEX_INT8_RECIPE: &str = "pix2tex-decoder-int8-v1";
+/// Exact recipe for pix2tex f32 reference artifacts (`lukas-blecher/LaTeX-OCR v0.0.1`).
+pub const PIX2TEX_F32_RECIPE: &str = "pix2tex-f32-v1";
 
 /// SHA-256 of the Baidu Unlimited-OCR v1 `tokenizer.json` (9,979,544 bytes),
 /// the one sidecar every shipped v1 install carries (`models/manifest*.json`,
@@ -583,17 +596,6 @@ pub struct PlannedArch {
     quant_recipes: &'static [(&'static str, &'static str)],
 }
 
-/// A not-yet-determined greedy contract for a planned model whose config has not
-/// been censused (temperature 0 = greedy; the rest zeroed).
-const PLACEHOLDER_CONTRACT: DecodeContract = DecodeContract {
-    temperature: 0.0,
-    eos_token_id: 0,
-    no_repeat_ngram_size: 0,
-    ngram_window: 0,
-    ngram_domain: NgramDomain::PromptAndGenerated,
-    pages: None,
-};
-
 impl ModelArch for PlannedArch {
     fn id(&self) -> &'static str {
         self.id
@@ -808,41 +810,67 @@ static TROMR: PlannedArch = PlannedArch {
     maturity: Maturity::Ready,
     quant_recipes: &[("int8", TROMR_INT8_RECIPE), ("f32", TROMR_F32_RECIPE)],
 };
+// TrOCR (`microsoft/trocr-base-handwritten`, MIT) — censused against the real
+// 478-tensor F32 checkpoint: ViT-base@384² encoder (12L, 768, 12×64, bias-free
+// QKV, pre-LN 1e-12) + TrOCRForCausalLM decoder (12L, 1024, 16×64, post-LN 1e-5,
+// cross-attn 768→1024, offset-2 learned positions, tied `embed_tokens` head).
 static TROCR: PlannedArch = PlannedArch {
     id: "trocr",
-    display_name: "TrOCR",
-    license_notice: "TrOCR (Microsoft) - MIT",
+    display_name: "TrOCR-base-handwritten",
+    license_notice: "TrOCR (Microsoft, trocr-base-handwritten) - MIT",
     default_artifact_basename: "trocr.focrq",
     vision_encoder: VisionEncoder::BeitVit,
     decoder: Decoder::Seq2SeqDense,
-    tokenizer: TokenizerKind::SentencePiece,
-    decode_contract: PLACEHOLDER_CONTRACT,
+    tokenizer: TokenizerKind::RobertaBpe,
+    decode_contract: DecodeContract {
+        temperature: 0.0,
+        eos_token_id: crate::tokenizer::special_roberta::EOS,
+        no_repeat_ngram_size: 0,
+        ngram_window: 0,
+        ngram_domain: NgramDomain::PromptAndGenerated,
+        pages: None,
+    },
     tasks: &[Task::Handwriting],
-    tie_word_embeddings: false, // placeholder until censused (sub-epic F)
-    vision_tower_prefix: "model.sam_model", // BeiT/ResNet; placeholder
-    decoder_layers_prefix: "model.layers.", // placeholder until censused (sub-epic F)
-    lm_head_stored_int8: true,  // placeholder until censused (sub-epic F)
-    embed_tokens_name: "model.embed_tokens.weight",
-    maturity: Maturity::Planned,
-    quant_recipes: &[],
+    // `microsoft/trocr-base-handwritten` ties output logits to `embed_tokens`
+    // (no separate `lm_head.weight` or `decoder.output_projection.weight`).
+    tie_word_embeddings: true,
+    vision_tower_prefix: "encoder.",
+    decoder_layers_prefix: "decoder.model.decoder.layers.",
+    lm_head_stored_int8: false,
+    embed_tokens_name: "decoder.model.decoder.embed_tokens.weight",
+    maturity: Maturity::Experimental,
+    quant_recipes: &[("int8", TROCR_INT8_RECIPE), ("f32", TROCR_F32_RECIPE)],
 };
+// pix2tex (`lukas-blecher/LaTeX-OCR v0.0.1`, MIT) — censused against the real
+// `weights.pth` + `tokenizer.json`: StdConv2dSame ResNetV2 [2,3,7] + HybridViT
+// encoder (4L, dim 256, 8×32, 12×42 crop-indexed positions, pre-LN 1e-6) +
+// x-transformers decoder (4L, dim 256, inner 512, 8×64, biased GLU on_attn,
+// GEGLU net.0.proj/net.2, untied `to_logits` [8000, 256]).
 static PIX2TEX: PlannedArch = PlannedArch {
     id: "pix2tex",
     display_name: "pix2tex (LaTeX-OCR)",
-    license_notice: "pix2tex / LaTeX-OCR - MIT",
+    license_notice: "pix2tex / LaTeX-OCR (lukas-blecher) - MIT",
     default_artifact_basename: "pix2tex.focrq",
     vision_encoder: VisionEncoder::ResNetVit,
     decoder: Decoder::Seq2SeqDense,
-    tokenizer: TokenizerKind::SentencePiece,
-    decode_contract: PLACEHOLDER_CONTRACT,
+    tokenizer: TokenizerKind::Pix2TexBpe,
+    decode_contract: DecodeContract {
+        temperature: 0.0,
+        eos_token_id: super::pix2tex::EOS_TOKEN_ID,
+        no_repeat_ngram_size: 0,
+        ngram_window: 0,
+        ngram_domain: NgramDomain::PromptAndGenerated,
+        pages: None,
+    },
     tasks: &[Task::Formula],
-    tie_word_embeddings: false, // placeholder until censused (sub-epic F)
-    vision_tower_prefix: "model.sam_model", // BeiT/ResNet; placeholder
-    decoder_layers_prefix: "model.layers.", // placeholder until censused (sub-epic F)
-    lm_head_stored_int8: true,  // placeholder until censused (sub-epic F)
-    embed_tokens_name: "model.embed_tokens.weight",
-    maturity: Maturity::Planned,
-    quant_recipes: &[],
+    // Untied `decoder.net.to_logits.{weight,bias}` stays high-precision.
+    tie_word_embeddings: false,
+    vision_tower_prefix: "encoder.",
+    decoder_layers_prefix: "decoder.net.attn_layers.layers.",
+    lm_head_stored_int8: false,
+    embed_tokens_name: "decoder.net.token_emb.weight",
+    maturity: Maturity::Experimental,
+    quant_recipes: &[("int8", PIX2TEX_INT8_RECIPE), ("f32", PIX2TEX_F32_RECIPE)],
 };
 
 /// The model registry, in priority order (the default first, then its successor
@@ -955,22 +983,23 @@ mod tests {
             [
                 "got-ocr2",
                 "onechart",
+                "pix2tex",
                 "smolvlm2",
+                "trocr",
                 "tromr",
                 "unlimited-ocr",
                 UNLIMITED_OCR_V2_ID
             ]
         );
-        // Every model that runs is Ready (v2 since U2-E4 published its
-        // certified artifact), and the remaining descriptors are Planned;
-        // `implemented()` is exactly "not Planned" for each.
+        // Published pull-manifest models are Ready; locally converted models
+        // (`trocr`, `pix2tex`) are Experimental (`implemented() == true`).
         for a in archs {
             let want = match a.id() {
-                "trocr" | "pix2tex" => Maturity::Planned,
+                "trocr" | "pix2tex" => Maturity::Experimental,
                 _ => Maturity::Ready,
             };
             assert_eq!(a.maturity(), want, "{}", a.id());
-            assert_eq!(a.implemented(), want != Maturity::Planned, "{}", a.id());
+            assert!(a.implemented(), "{}", a.id());
         }
         // Every registered id is unique (a registry invariant the zoo relies on).
         let mut ids: Vec<&str> = archs.iter().map(|a| a.id()).collect();
@@ -1221,12 +1250,59 @@ mod tests {
     /// head is pinned separately in `lookup_and_default_resolve`.
     #[test]
     fn arch_namespace_defaults_are_the_historical_layout() {
-        for id in ["got-ocr2", "trocr", "pix2tex"] {
-            let a = arch_by_id(id).expect("registered");
-            assert_eq!(a.decoder_layers_prefix(), "model.layers.", "{id}");
-            assert!(a.lm_head_stored_int8(), "{id}");
-            assert_eq!(a.embed_tokens_name(), "model.embed_tokens.weight", "{id}");
-        }
+        let a = arch_by_id("got-ocr2").expect("registered");
+        assert_eq!(a.decoder_layers_prefix(), "model.layers.");
+        assert!(a.lm_head_stored_int8());
+        assert_eq!(a.embed_tokens_name(), "model.embed_tokens.weight");
+    }
+
+    #[test]
+    fn trocr_descriptor_matches_the_census() {
+        let a = arch_by_id("trocr").expect("trocr registered");
+        assert!(a.implemented());
+        assert_eq!(a.maturity(), Maturity::Experimental);
+        assert_eq!(a.vision_encoder(), VisionEncoder::BeitVit);
+        assert_eq!(a.decoder(), Decoder::Seq2SeqDense);
+        assert_eq!(a.tokenizer(), TokenizerKind::RobertaBpe);
+        assert_eq!(a.tasks(), &[Task::Handwriting]);
+        assert!(a.license_notice().contains("MIT"));
+        let c = a.decode_contract();
+        assert_eq!(c.temperature, 0.0);
+        assert_eq!(c.eos_token_id, 2);
+        assert_eq!(c.no_repeat_ngram_size, 0);
+        assert!(a.tie_word_embeddings());
+        assert!(!a.lm_head_stored_int8());
+        assert_eq!(a.vision_tower_prefix(), "encoder.");
+        assert_eq!(a.decoder_layers_prefix(), "decoder.model.decoder.layers.");
+        assert_eq!(
+            a.embed_tokens_name(),
+            "decoder.model.decoder.embed_tokens.weight"
+        );
+        assert_eq!(a.required_quant_recipe("int8"), Some(TROCR_INT8_RECIPE));
+        assert_eq!(a.required_quant_recipe("f32"), Some(TROCR_F32_RECIPE));
+    }
+
+    #[test]
+    fn pix2tex_descriptor_matches_the_census() {
+        let a = arch_by_id("pix2tex").expect("pix2tex registered");
+        assert!(a.implemented());
+        assert_eq!(a.maturity(), Maturity::Experimental);
+        assert_eq!(a.vision_encoder(), VisionEncoder::ResNetVit);
+        assert_eq!(a.decoder(), Decoder::Seq2SeqDense);
+        assert_eq!(a.tokenizer(), TokenizerKind::Pix2TexBpe);
+        assert_eq!(a.tasks(), &[Task::Formula]);
+        assert!(a.license_notice().contains("MIT"));
+        let c = a.decode_contract();
+        assert_eq!(c.temperature, 0.0);
+        assert_eq!(c.eos_token_id, 2);
+        assert_eq!(c.no_repeat_ngram_size, 0);
+        assert!(!a.tie_word_embeddings());
+        assert!(!a.lm_head_stored_int8());
+        assert_eq!(a.vision_tower_prefix(), "encoder.");
+        assert_eq!(a.decoder_layers_prefix(), "decoder.net.attn_layers.layers.");
+        assert_eq!(a.embed_tokens_name(), "decoder.net.token_emb.weight");
+        assert_eq!(a.required_quant_recipe("int8"), Some(PIX2TEX_INT8_RECIPE));
+        assert_eq!(a.required_quant_recipe("f32"), Some(PIX2TEX_F32_RECIPE));
     }
 
     /// The OneChart descriptor matches the census (docs/zoo/onechart-spec.md,

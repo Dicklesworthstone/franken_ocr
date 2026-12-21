@@ -1920,6 +1920,34 @@ pub fn run_model_preprocess(
                 active_elements: pixels.len(),
             })
         }
+        OcrModelSelection::TrOcr => {
+            let side = crate::native_engine::trocr::DEFAULT_IMG_SIZE;
+            let pixels = crate::native_engine::trocr::preprocess_image(img, side)
+                .map_err(|e| CoordinatorError::Preprocess(e.to_string()))?;
+            let (digest, mean) = hash_f32s(&pixels);
+            Ok(PreprocessedTensorSummary {
+                shape: (1, 3, side, side),
+                tensor_sha256: digest,
+                mean_luma_milli: mean,
+                active_elements: pixels.len(),
+            })
+        }
+        OcrModelSelection::Pix2Tex => {
+            let prep = crate::native_engine::pix2tex::preprocess_image(
+                img,
+                crate::native_engine::pix2tex::DEFAULT_MAX_H,
+                crate::native_engine::pix2tex::DEFAULT_MAX_W,
+                crate::native_engine::pix2tex::DEFAULT_PATCH_SIZE,
+            )
+            .map_err(|e| CoordinatorError::Preprocess(e.to_string()))?;
+            let (digest, mean) = hash_f32s(&prep.pixels);
+            Ok(PreprocessedTensorSummary {
+                shape: (1, 1, prep.height, prep.width),
+                tensor_sha256: digest,
+                mean_luma_milli: mean,
+                active_elements: prep.pixels.len(),
+            })
+        }
     }
 }
 

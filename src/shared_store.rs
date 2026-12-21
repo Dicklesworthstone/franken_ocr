@@ -53,11 +53,15 @@ pub enum OcrModelSelection {
     OneChart,
     /// Polyphonic-TrOMR (`tromr`).
     TrOmr,
+    /// TrOCR handwriting (`trocr`).
+    TrOcr,
+    /// pix2tex formula LaTeX-OCR (`pix2tex`).
+    Pix2Tex,
 }
 
 impl OcrModelSelection {
     /// The canonical five model selections (v1 default for Unlimited-OCR plus
-    /// the four ready specialist models).
+    /// the four original ready specialist models).
     pub const FIVE_SELECTIONS: [Self; 5] = [
         Self::UnlimitedOcr { v2: false },
         Self::GotOcr2,
@@ -66,19 +70,22 @@ impl OcrModelSelection {
         Self::TrOmr,
     ];
 
-    /// All six implemented model selections (including Unlimited-OCR-2).
-    pub const ALL_IMPLEMENTED: [Self; 6] = [
+    /// All eight implemented model selections (including Unlimited-OCR-2,
+    /// TrOCR, and pix2tex).
+    pub const ALL_IMPLEMENTED: [Self; 8] = [
         Self::UnlimitedOcr { v2: false },
         Self::UnlimitedOcr { v2: true },
         Self::GotOcr2,
         Self::SmolVlm2,
         Self::OneChart,
         Self::TrOmr,
+        Self::TrOcr,
+        Self::Pix2Tex,
     ];
 
     /// Resolve a registered architecture id to an implemented selection.
     ///
-    /// Planned (`trocr`, `pix2tex`) and unknown ids are explicitly refused.
+    /// Unknown or `Planned` ids are explicitly refused.
     ///
     /// # Errors
     /// Returns [`SharedStoreError::UnsupportedModel`] for unknown or planned
@@ -91,6 +98,8 @@ impl OcrModelSelection {
             "smolvlm2" => Self::SmolVlm2,
             "onechart" => Self::OneChart,
             "tromr" => Self::TrOmr,
+            "trocr" => Self::TrOcr,
+            "pix2tex" => Self::Pix2Tex,
             other => {
                 let reason = match model_arch::arch_by_id(other) {
                     Some(arch) if arch.maturity() == Maturity::Planned => {
@@ -123,6 +132,8 @@ impl OcrModelSelection {
             Self::SmolVlm2 => "smolvlm2",
             Self::OneChart => "onechart",
             Self::TrOmr => "tromr",
+            Self::TrOcr => "trocr",
+            Self::Pix2Tex => "pix2tex",
         }
     }
 
@@ -143,6 +154,8 @@ impl OcrModelSelection {
             Self::SmolVlm2 => ImageNormalizationRoute::SmolVlm2Siglip512,
             Self::OneChart => ImageNormalizationRoute::OneChartSquash1024,
             Self::TrOmr => ImageNormalizationRoute::TrOmrStaffGrayscale,
+            Self::TrOcr => ImageNormalizationRoute::TrOcrBilinear384,
+            Self::Pix2Tex => ImageNormalizationRoute::Pix2TexFormulaGrayscale,
         }
     }
 }
@@ -162,6 +175,10 @@ pub enum ImageNormalizationRoute {
     OneChartSquash1024,
     /// Polyphonic-TrOMR staff height-128 grayscale normalization.
     TrOmrStaffGrayscale,
+    /// TrOCR 384x384 Pillow-bilinear RGB `[-1, 1]` normalization.
+    TrOcrBilinear384,
+    /// pix2tex formula tight-crop div-32 grayscale normalization.
+    Pix2TexFormulaGrayscale,
 }
 
 impl ImageNormalizationRoute {
@@ -175,6 +192,8 @@ impl ImageNormalizationRoute {
             Self::SmolVlm2Siglip512 => "smolvlm2-siglip-512",
             Self::OneChartSquash1024 => "onechart-squash-1024",
             Self::TrOmrStaffGrayscale => "tromr-staff-grayscale",
+            Self::TrOcrBilinear384 => "trocr-bilinear-384",
+            Self::Pix2TexFormulaGrayscale => "pix2tex-formula-grayscale",
         }
     }
 }
@@ -1664,6 +1683,25 @@ fn run_bound_normalization(
                 .map_err(|e| SharedStoreError::NormalizationFailed(e.to_string()))?;
             let height = pixels.len().checked_div(width).unwrap_or(0);
             Ok(((1, 1, height, width), sha256_f32_slice(&pixels)))
+        }
+        OcrModelSelection::TrOcr => {
+            let side = crate::native_engine::trocr::DEFAULT_IMG_SIZE;
+            let pixels = crate::native_engine::trocr::preprocess_image(img, side)
+                .map_err(|e| SharedStoreError::NormalizationFailed(e.to_string()))?;
+            Ok(((1, 3, side, side), sha256_f32_slice(&pixels)))
+        }
+        OcrModelSelection::Pix2Tex => {
+            let prep = crate::native_engine::pix2tex::preprocess_image(
+                img,
+                crate::native_engine::pix2tex::DEFAULT_MAX_H,
+                crate::native_engine::pix2tex::DEFAULT_MAX_W,
+                crate::native_engine::pix2tex::DEFAULT_PATCH_SIZE,
+            )
+            .map_err(|e| SharedStoreError::NormalizationFailed(e.to_string()))?;
+            Ok((
+                (1, 1, prep.height, prep.width),
+                sha256_f32_slice(&prep.pixels),
+            ))
         }
     }
 }

@@ -872,6 +872,29 @@ fn validate_task_selection(task: OcrTask, model_spec: Option<&Path>) -> FocrResu
                 .into(),
         ));
     }
+    if task == OcrTask::Handwriting && model_spec_is_knowably_not_trocr(model_spec) {
+        return Err(FocrError::Usage(
+            "--task handwriting needs the trocr model, but this run would use a different \
+             model. Re-run with `--model trocr.focrq` (see `focr models`)"
+                .into(),
+        ));
+    }
+    if task == OcrTask::Formula {
+        // Formula is served by TWO lanes: pix2tex (LaTeX-OCR specialist) and
+        // got-ocr2 (math format mode). Reject when the model is knowably NEITHER.
+        if model_spec_is_knowably_not_got(model_spec)
+            && model_spec_is_knowably_not_pix2tex(model_spec)
+        {
+            return Err(FocrError::Usage(
+                "--task formula needs the pix2tex (LaTeX-OCR) or got-ocr2 (format mode) \
+                 model, but this run would use a different model. Run `focr pull got-ocr2` \
+                 and pass `--model got-ocr2.int8.focrq`, or pass a locally converted \
+                 `--model pix2tex.focrq` (see `focr models`)"
+                    .into(),
+            ));
+        }
+        return Ok(());
+    }
     if task == OcrTask::Music {
         // Music is served by TWO lanes: tromr (native OMR -> MusicXML, the
         // specialist) and got-ocr2 (sheet-music format mode). Reject only
@@ -908,12 +931,12 @@ fn task_models(task: OcrTask) -> Option<&'static [&'static str]> {
         OcrTask::Ocr => None,
         OcrTask::Describe => Some(&["smolvlm2"]),
         OcrTask::ChartData => Some(&["onechart"]),
+        OcrTask::Handwriting => Some(&["trocr"]),
+        OcrTask::Formula => Some(&["pix2tex", "got-ocr2"]),
         OcrTask::Music => Some(&["tromr", "got-ocr2"]),
-        OcrTask::Formula
-        | OcrTask::Tables
-        | OcrTask::Chart
-        | OcrTask::Molecular
-        | OcrTask::Geometry => Some(&["got-ocr2"]),
+        OcrTask::Tables | OcrTask::Chart | OcrTask::Molecular | OcrTask::Geometry => {
+            Some(&["got-ocr2"])
+        }
     }
 }
 
@@ -948,7 +971,12 @@ fn model_spec_is_knowably_not_onechart(spec: Option<&Path>) -> bool {
     };
     let name = name.to_string_lossy().to_ascii_lowercase();
     !name.contains("onechart")
-        && (name.contains("unlimited") || name.contains("got") || name.contains("smolvlm"))
+        && (name.contains("unlimited")
+            || name.contains("got")
+            || name.contains("smolvlm")
+            || name.contains("trocr")
+            || name.contains("pix2tex")
+            || name.contains("tromr"))
 }
 
 /// True when the model spec is KNOWABLY not a tromr artifact (mirrors
@@ -965,7 +993,45 @@ fn model_spec_is_knowably_not_tromr(spec: Option<&Path>) -> bool {
         && (name.contains("unlimited")
             || name.contains("got")
             || name.contains("smolvlm")
-            || name.contains("onechart"))
+            || name.contains("onechart")
+            || name.contains("trocr")
+            || name.contains("pix2tex"))
+}
+
+/// True when the model spec is KNOWABLY not a trocr artifact.
+fn model_spec_is_knowably_not_trocr(spec: Option<&Path>) -> bool {
+    let Some(path) = spec else {
+        return true;
+    };
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    !name.contains("trocr")
+        && (name.contains("unlimited")
+            || name.contains("got")
+            || name.contains("smolvlm")
+            || name.contains("onechart")
+            || name.contains("tromr")
+            || name.contains("pix2tex"))
+}
+
+/// True when the model spec is KNOWABLY not a pix2tex artifact.
+fn model_spec_is_knowably_not_pix2tex(spec: Option<&Path>) -> bool {
+    let Some(path) = spec else {
+        return true;
+    };
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    !name.contains("pix2tex")
+        && (name.contains("unlimited")
+            || name.contains("got")
+            || name.contains("smolvlm")
+            || name.contains("onechart")
+            || name.contains("tromr")
+            || name.contains("trocr"))
 }
 
 fn model_spec_is_knowably_not_smolvlm2(spec: Option<&Path>) -> bool {
@@ -976,12 +1042,16 @@ fn model_spec_is_knowably_not_smolvlm2(spec: Option<&Path>) -> bool {
         return false;
     };
     let name = name.to_string_lossy().to_ascii_lowercase();
-    !name.contains("smolvlm") && (name.contains("unlimited") || name.contains("got"))
+    !name.contains("smolvlm")
+        && (name.contains("unlimited")
+            || name.contains("got")
+            || name.contains("trocr")
+            || name.contains("pix2tex"))
 }
 
 /// True when the model spec is KNOWABLY not a got-ocr2 artifact: no spec at all
 /// (the default resolution is always unlimited-ocr) or a file name carrying
-/// `unlimited`. A name carrying `got` — or naming neither family — passes.
+/// another non-GOT family. A name carrying `got` — or naming no family — passes.
 fn model_spec_is_knowably_not_got(spec: Option<&Path>) -> bool {
     let Some(path) = spec else {
         return true;
@@ -990,7 +1060,8 @@ fn model_spec_is_knowably_not_got(spec: Option<&Path>) -> bool {
         return false;
     };
     let name = name.to_string_lossy().to_ascii_lowercase();
-    name.contains("unlimited") && !name.contains("got")
+    !name.contains("got")
+        && (name.contains("unlimited") || name.contains("trocr") || name.contains("pix2tex"))
 }
 
 /// How `--resume` continues an interrupted document (U2-D4).
@@ -1101,7 +1172,8 @@ impl OcrEmission {
 pub enum OcrTask {
     /// Plain document text → markdown (the default; today's behavior).
     Ocr,
-    /// Math / formulas → LaTeX (got-ocr2; implies `--format`).
+    /// Math / formulas → LaTeX (pix2tex LaTeX-OCR specialist, or got-ocr2 with
+    /// implied `--format`).
     Formula,
     /// Tables → structured markdown (got-ocr2; implies `--format`).
     Tables,
@@ -1120,6 +1192,8 @@ pub enum OcrTask {
     /// (onechart; needs `--model onechart.int8.focrq`). Distinct from
     /// `chart`, which is GOT-OCR2's format-mode rendering.
     ChartData,
+    /// Handwriting recognition (trocr; needs `--model trocr.focrq`).
+    Handwriting,
 }
 
 impl OcrTask {
@@ -1159,6 +1233,7 @@ impl std::fmt::Display for OcrTask {
             Self::Music => "music",
             Self::Describe => "describe",
             Self::ChartData => "chart-data",
+            Self::Handwriting => "handwriting",
         })
     }
 }
@@ -1342,6 +1417,7 @@ pub enum RobotCmd {
 pub enum QuantTarget {
     Int8,
     Int4,
+    F32,
 }
 
 impl QuantTarget {
@@ -1349,6 +1425,7 @@ impl QuantTarget {
         match self {
             Self::Int8 => "int8",
             Self::Int4 => "int4",
+            Self::F32 => "f32",
         }
     }
 }
@@ -5776,12 +5853,15 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
     let convert_quant = match args.quant {
         QuantTarget::Int8 => quant::convert::ConvertQuant::Int8,
         QuantTarget::Int4 => quant::convert::ConvertQuant::Int4,
+        QuantTarget::F32 => quant::convert::ConvertQuant::F32,
     };
-    // An explicit `--model-id` without an int4 recipe is refused before any
-    // header is read.
-    let int4_refusal = |arch: &dyn native_engine::model_arch::ModelArch| -> FocrResult<()> {
-        if convert_quant == quant::convert::ConvertQuant::Int4 {
-            quant::convert::ensure_int4_recipe(arch)?;
+    // An explicit `--model-id` without the requested recipe is refused before
+    // any header is read.
+    let quant_recipe_guard = |arch: &dyn native_engine::model_arch::ModelArch| -> FocrResult<()> {
+        match convert_quant {
+            quant::convert::ConvertQuant::Int4 => quant::convert::ensure_int4_recipe(arch)?,
+            quant::convert::ConvertQuant::F32 => quant::convert::ensure_f32_recipe(arch)?,
+            quant::convert::ConvertQuant::Int8 => {}
         }
         Ok(())
     };
@@ -5793,7 +5873,7 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
                     "unknown --model-id {id:?} (see `focr models` for the registry)"
                 ))
             })?;
-            int4_refusal(arch)?;
+            quant_recipe_guard(arch)?;
             Some(arch)
         }
     };
@@ -5806,7 +5886,7 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
     let (headers, prefixes) = native_engine::read_source_headers(&source)?;
     let arch = native_engine::conversion_arch(explicit, &headers)?;
     if explicit.is_none() {
-        int4_refusal(arch)?;
+        quant_recipe_guard(arch)?;
     }
     let census = arch.tensor_census();
     if let Some(census) = census {
@@ -5845,8 +5925,17 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
     // in the same pass, check it against the arch's pin, convert its tensors,
     // and drop it before the next one is read.
     let omit_lm_head = arch.tie_word_embeddings();
-    let mut int8 = (convert_quant == quant::convert::ConvertQuant::Int8)
-        .then(|| quant::convert::Int8Conversion::new(arch, args.arch.packing_byte()));
+    let mut int8 = match convert_quant {
+        quant::convert::ConvertQuant::Int8 => Some(quant::convert::Int8Conversion::new(
+            arch,
+            args.arch.packing_byte(),
+        )),
+        quant::convert::ConvertQuant::F32 => Some(quant::convert::Int8Conversion::new_f32(
+            arch,
+            args.arch.packing_byte(),
+        )),
+        quant::convert::ConvertQuant::Int4 => None,
+    };
     let mut int4_builder = None;
     let mut digests = Vec::with_capacity(shard_count);
     let mut tensor_count = 0usize;
@@ -5881,6 +5970,7 @@ fn run_convert(args: &ConvertArgs) -> FocrResult<()> {
                     .filter(|name| !(omit_lm_head && *name == "lm_head.weight"))
                     .count();
             }
+            quant::convert::ConvertQuant::F32 => {}
             quant::convert::ConvertQuant::Int4 => {
                 for name in weights.names() {
                     match quant::recipe::classify_wasm_experts_int4(name) {
@@ -6204,7 +6294,9 @@ fn run_models(args: &ModelsArgs) -> FocrResult<()> {
             "guidance": {
                 "unlimited-ocr": "default runtime; FAST plain-text OCR; `focr pull` installs the conservative exact-recipe int8 artifact",
                 "unlimited-ocr-2": "best for documents and long documents: Baidu's long-document successor (SR-SWA); `focr pull unlimited-ocr-2` installs its certified int8 artifact, then `--model unlimited-ocr-2` reads single pages and documents of any length (`--multi-page`, in windows of 10 pages); `--model <dir>` also runs a raw checkpoint; unlimited-ocr stays the default until unlimited-ocr-2 passes its default gates",
-                "got-ocr2": "specialized structured output the default can't produce — math (LaTeX), tables, charts, molecular (SMILES), geometry, sheet music; heavier per page, use when you need FORMAT not plain text; shorthand: `focr ocr --task formula|tables|chart|molecular|geometry|music` (implies `--format`)"
+                "got-ocr2": "specialized structured output the default can't produce — math (LaTeX), tables, charts, molecular (SMILES), geometry, sheet music; heavier per page, use when you need FORMAT not plain text; shorthand: `focr ocr --task formula|tables|chart|molecular|geometry|music` (implies `--format`)",
+                "trocr": "handwriting recognition (microsoft/trocr-base-handwritten, MIT); convert locally with `focr convert --model-id trocr --quant int8|f32` beside `vocab.json` + `merges.txt`, then run `focr ocr --task handwriting --model trocr.focrq`",
+                "pix2tex": "specialized mathematical formula → LaTeX recognition (lukas-blecher/LaTeX-OCR v0.0.1, MIT); convert locally with `focr convert --model-id pix2tex --quant int8|f32` beside `tokenizer.json`, then run `focr ocr --task formula --model pix2tex.focrq`"
             },
         }));
     } else {
