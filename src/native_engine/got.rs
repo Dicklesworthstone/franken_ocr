@@ -114,6 +114,18 @@ pub struct GotStatics {
     /// The SAM tensor-name prefix, kept so the streamed arm can re-read blocks
     /// without every caller threading it back down.
     pub prefix: String,
+    /// Lazily-hydrated dense decoder layers + quantized `lm_head`, shared across
+    /// warm pages and batches without duplicating `embed`.
+    decode_core: super::FallibleOnce<decoder_qwen2::DenseDecoderCore>,
+}
+
+impl GotStatics {
+    fn decode_core(&self, weights: &Weights) -> FocrResult<&decoder_qwen2::DenseDecoderCore> {
+        self.decode_core.get_or_try_init(|| {
+            let cfg = DecoderConfig::got_ocr2();
+            decoder_qwen2::DenseDecoderCore::build(weights, &cfg, &self.embed)
+        })
+    }
 }
 
 /// Hydrate a [`GotStatics`] from the artifact (`prefix` names the SAM tower,
@@ -143,6 +155,7 @@ pub fn hydrate_statics(
         )?,
         embed: weights.mat("model.embed_tokens.weight")?,
         prefix: prefix.to_string(),
+        decode_core: super::FallibleOnce::new(),
     };
     super::timing_log(&format!(
         "  got.hydrate({}) {:.2}s",
@@ -291,11 +304,12 @@ pub fn recognize(
     let mut cfg = DecoderConfig::got_ocr2();
     cfg.no_repeat_ngram_size = no_repeat_ngram_override(cfg.no_repeat_ngram_size);
     // The O(n)-per-token KV-cache decode (B9): one seeding prefill then a full-causal
-    // decode step per token, all int8 GEMMs through the n-parallel `gemv`.
-    let ids = decoder_qwen2::generate_greedy_kvcache_with_table(
-        weights,
+    // decode step per token, reusing the cached dense decoder core across warm pages.
+    let core = statics.decode_core(weights)?;
+    let ids = decoder_qwen2::generate_greedy_kvcache_cached(
+        core,
+        &statics.embed,
         &cfg,
-        Some(&statics.embed),
         &inputs_embeds,
         max_new,
         EOS_ID,
@@ -347,10 +361,11 @@ pub fn recognize_batch(
     let mut cfg = DecoderConfig::got_ocr2();
     cfg.no_repeat_ngram_size = no_repeat_ngram_override(cfg.no_repeat_ngram_size);
     let caps = vec![max_new; embeds_list.len()];
-    let id_streams = decoder_qwen2::generate_greedy_batched_with_table(
-        weights,
+    let core = statics.decode_core(weights)?;
+    let id_streams = decoder_qwen2::generate_greedy_batched_cached(
+        core,
+        &statics.embed,
         &cfg,
-        Some(&statics.embed),
         &embeds_list,
         &caps,
         EOS_ID,

@@ -192,10 +192,19 @@ impl Linear {
         }
         let mut y = nn::matmul(x, &self.wt)?;
         if !self.b.is_empty() {
-            for r in 0..y.rows {
-                let row = y.row_mut(r);
-                for (c, v) in row.iter_mut().enumerate() {
-                    *v += self.b[c];
+            if y.data.len() >= 32_768 && y.cols > 0 {
+                let bias = &self.b;
+                y.data.par_chunks_mut(y.cols).for_each(|row| {
+                    for (v, &b) in row.iter_mut().zip(bias.iter()) {
+                        *v += b;
+                    }
+                });
+            } else {
+                for r in 0..y.rows {
+                    let row = y.row_mut(r);
+                    for (c, v) in row.iter_mut().enumerate() {
+                        *v += self.b[c];
+                    }
                 }
             }
         }
@@ -1041,6 +1050,12 @@ fn block_forward_impl(
         attention_windowed(&blk.attn, &normed, gh, gw, blk.window)?
     } else if low_mem {
         attention_global_bounded(&blk.attn, &normed, gh, gw)?
+    } else if gh.saturating_mul(gw) >= 1024 {
+        // Bounded slabbed global attention avoids the ~805 MiB 12×[4096,4096]
+        // transient logits spike on desktop too while keeping per-slab logits
+        // L2/L3-cache-resident and fanning (head, slab) across all CPU cores
+        // (bit-identical to `attention`, gated by `bounded_global_attention_is_bit_identical`).
+        attention_global_bounded_parallel(&blk.attn, &normed, gh, gw, GLOBAL_ATTN_DESKTOP_SLAB)?
     } else {
         attention(&blk.attn, &normed, gh, gw, None)?
     };
@@ -1053,9 +1068,8 @@ fn block_forward_impl(
 
     // residual 1: x = shortcut + attn
     let mut h1 = x.clone();
-    for (a, b) in h1.data.iter_mut().zip(attn_out.data.iter()) {
-        *a += *b;
-    }
+    add_assign_slice(&mut h1.data, &attn_out.data);
+    drop(attn_out);
 
     // residual 2: x = h1 + mlp(norm2(h1))
     let tm = Instant::now();
@@ -1064,6 +1078,7 @@ fn block_forward_impl(
         mlp_row_chunked(blk, &normed2)?
     } else {
         let mut hidden = blk.lin1.apply(&normed2)?;
+        drop(normed2);
         nn::gelu(&mut hidden);
         blk.lin2.apply(&hidden)?
     };
@@ -1072,9 +1087,7 @@ fn block_forward_impl(
         tm.elapsed().as_secs_f64()
     ));
     ensure_same_shape("vision_sam block mlp residual", &mlp, &h1)?;
-    for (a, b) in h1.data.iter_mut().zip(mlp.data.iter()) {
-        *a += *b;
-    }
+    add_assign_slice(&mut h1.data, &mlp.data);
     Ok(h1)
 }
 
@@ -1166,6 +1179,14 @@ fn block_forward_batched(blk: &BlockP, x: &Mat, gh: usize, gw: usize, v: usize) 
         let normed_view = Mat::from_vec(n, dim, normed.data[base..base + row_span].to_vec());
         let av = if blk.window > 0 {
             attention_windowed(&blk.attn, &normed_view, gh, gw, blk.window)?
+        } else if gh.saturating_mul(gw) >= 1024 {
+            attention_global_bounded_parallel(
+                &blk.attn,
+                &normed_view,
+                gh,
+                gw,
+                GLOBAL_ATTN_DESKTOP_SLAB,
+            )?
         } else {
             attention(&blk.attn, &normed_view, gh, gw, None)?
         };
@@ -1180,19 +1201,17 @@ fn block_forward_batched(blk: &BlockP, x: &Mat, gh: usize, gw: usize, v: usize) 
 
     // residual 1: x = shortcut + attn (element-wise over the stack).
     let mut h1 = x.clone();
-    for (a, b) in h1.data.iter_mut().zip(attn_data.iter()) {
-        *a += *b;
-    }
+    add_assign_slice(&mut h1.data, &attn_data);
+    drop(attn_data);
 
     // residual 2: x = h1 + mlp(norm2(h1)), all batched over the stack.
     let normed2 = layer_norm_rows(&h1, &blk.norm2)?;
     let mut mlp = blk.lin1.apply(&normed2)?;
+    drop(normed2);
     nn::gelu(&mut mlp);
     let mlp = blk.lin2.apply(&mlp)?;
     ensure_same_shape("vision_sam block_forward_batched mlp residual", &mlp, &h1)?;
-    for (a, b) in h1.data.iter_mut().zip(mlp.data.iter()) {
-        *a += *b;
-    }
+    add_assign_slice(&mut h1.data, &mlp.data);
     Ok(h1)
 }
 
@@ -1436,6 +1455,28 @@ fn attention(
 /// the GEMM/softmax kernels rows in the thousands of elements.
 const GLOBAL_ATTN_QUERY_SLAB: usize = 128;
 
+/// Desktop query slab for `(head, slab)` parallel global attention: `64 × 4096 × 4 = 1 MiB`
+/// per active worker thread (so even 32–64 threads cap transient logits at `<= 64 MiB`
+/// vs `~805 MiB` unslabbed, while exposing `12 × 64 = 768` cache-resident rayon tasks).
+const GLOBAL_ATTN_DESKTOP_SLAB: usize = 64;
+
+fn add_assign_slice(dst: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    if dst.len() >= 32_768 {
+        dst.par_chunks_mut(16_384)
+            .zip(src.par_chunks(16_384))
+            .for_each(|(a_chunk, b_chunk)| {
+                for (a, &b) in a_chunk.iter_mut().zip(b_chunk.iter()) {
+                    *a += b;
+                }
+            });
+    } else {
+        for (a, &b) in dst.iter_mut().zip(src.iter()) {
+            *a += b;
+        }
+    }
+}
+
 /// Bounded-scratch global attention (bd-4l71 wasm-lane residency): identical
 /// math to [`attention`] with the per-head logits computed in CONTIGUOUS
 /// query-row slabs. Each query row's logits, bias adds, softmax, and `·V`
@@ -1444,15 +1485,37 @@ const GLOBAL_ATTN_QUERY_SLAB: usize = 128;
 /// only changes how rows are grouped into kernel calls. Bit-identity is gated
 /// by `bounded_global_attention_is_bit_identical`.
 fn attention_global_bounded(p: &AttnP, x: &Mat, gh: usize, gw: usize) -> FocrResult<Mat> {
-    attention_global_bounded_with(p, x, gh, gw, GLOBAL_ATTN_QUERY_SLAB)
+    attention_global_bounded_impl(p, x, gh, gw, GLOBAL_ATTN_QUERY_SLAB, false)
 }
 
+fn attention_global_bounded_parallel(
+    p: &AttnP,
+    x: &Mat,
+    gh: usize,
+    gw: usize,
+    slab: usize,
+) -> FocrResult<Mat> {
+    attention_global_bounded_impl(p, x, gh, gw, slab, true)
+}
+
+#[cfg(test)]
 fn attention_global_bounded_with(
     p: &AttnP,
     x: &Mat,
     gh: usize,
     gw: usize,
     slab: usize,
+) -> FocrResult<Mat> {
+    attention_global_bounded_impl(p, x, gh, gw, slab, false)
+}
+
+fn attention_global_bounded_impl(
+    p: &AttnP,
+    x: &Mat,
+    gh: usize,
+    gw: usize,
+    slab: usize,
+    parallel_slabs: bool,
 ) -> FocrResult<Mat> {
     let n = gh * gw;
     if x.rows != n {
@@ -1532,11 +1595,7 @@ fn attention_global_bounded_with(
             let kt_mat = Mat::from_vec(hd, n, transpose_contiguous_stores(kh, n, hd));
             let vh_mat = Mat::from_vec(n, hd, vh.to_vec());
 
-            // Query slabs: rows [q0, q0+qc) of the logits, biased/softmaxed/
-            // reduced exactly as in `attention` (global row index i = q0 + li).
-            let mut q0 = 0usize;
-            while q0 < n {
-                let qc = slab.min(n - q0);
+            let run_slab = |q0: usize, qc: usize, dst: &mut [f32]| -> FocrResult<()> {
                 let qb_mat = Mat::from_vec(qc, hd, qh[q0 * hd..(q0 + qc) * hd].to_vec());
                 let mut lm = nn::matmul(&qb_mat, &kt_mat)?;
                 for li in 0..qc {
@@ -1553,8 +1612,28 @@ fn attention_global_bounded_with(
                 }
                 nn::softmax_rows(&mut lm)?;
                 let slab_out = nn::matmul(&lm, &vh_mat)?;
-                out_chunk[q0 * hd..(q0 + qc) * hd].copy_from_slice(&slab_out.data);
-                q0 += qc;
+                dst.copy_from_slice(&slab_out.data);
+                Ok(())
+            };
+
+            // Query slabs: rows [q0, q0+qc) of the logits, biased/softmaxed/
+            // reduced exactly as in `attention` (global row index i = q0 + li).
+            if parallel_slabs && n > slab {
+                out_chunk
+                    .par_chunks_mut(slab * hd)
+                    .enumerate()
+                    .try_for_each(|(slab_idx, dst)| {
+                        let q0 = slab_idx * slab;
+                        let qc = dst.len() / hd;
+                        run_slab(q0, qc, dst)
+                    })?;
+            } else {
+                let mut q0 = 0usize;
+                while q0 < n {
+                    let qc = slab.min(n - q0);
+                    run_slab(q0, qc, &mut out_chunk[q0 * hd..(q0 + qc) * hd])?;
+                    q0 += qc;
+                }
             }
             Ok(())
         })?;
@@ -1972,6 +2051,14 @@ fn nhwc_rows_to_nchw(x: &Mat, ch: usize, gh: usize, gw: usize) -> Vec<f32> {
 /// Transpose a `[rows, cols]` row-major matrix to `[cols, rows]`.
 fn transpose(m: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * cols];
+    if rows.saturating_mul(cols) >= 65_536 && cols >= 64 {
+        out.par_chunks_mut(rows).enumerate().for_each(|(c, dst)| {
+            for (r, slot) in dst.iter_mut().enumerate() {
+                *slot = m[r * cols + c];
+            }
+        });
+        return out;
+    }
     for c in 0..cols {
         let dst = &mut out[c * rows..(c + 1) * rows];
         for (r, slot) in dst.iter_mut().enumerate() {
@@ -2712,6 +2799,17 @@ mod tests {
                         .collect::<Vec<u32>>(),
                     full.data.iter().map(|f| f.to_bits()).collect::<Vec<u32>>(),
                     "grid {grid} slab {slab}: bounded global attention must be bit-identical"
+                );
+                let bounded_par = attention_global_bounded_parallel(&attn, &x, grid, grid, slab)?;
+                assert_eq!(bounded_par.shape(), full.shape());
+                assert_eq!(
+                    bounded_par
+                        .data
+                        .iter()
+                        .map(|f| f.to_bits())
+                        .collect::<Vec<u32>>(),
+                    full.data.iter().map(|f| f.to_bits()).collect::<Vec<u32>>(),
+                    "grid {grid} slab {slab}: parallel bounded global attention must be bit-identical"
                 );
             }
             assert!(full.data.iter().any(|&v| v != 0.0));

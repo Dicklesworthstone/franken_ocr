@@ -138,6 +138,24 @@ pub fn matmul(a: &Mat, b: &Mat) -> FocrResult<Mat> {
 /// Panics if `w.len() != out * in_` (propagated from the kernel's assertion).
 #[must_use]
 pub fn quantize_int8(w: &[f32], out: usize, in_: usize) -> QInt8 {
+    use rayon::prelude::*;
+
+    if out >= 256 && out.saturating_mul(in_) >= 65_536 && w.len() == out.saturating_mul(in_) {
+        const CHUNK_ROWS: usize = 64;
+        let mut qw = vec![0i8; w.len()];
+        let mut scales = vec![0.0f32; out];
+        qw.par_chunks_mut(CHUNK_ROWS * in_)
+            .zip(scales.par_chunks_mut(CHUNK_ROWS))
+            .zip(w.par_chunks(CHUNK_ROWS * in_))
+            .for_each(|((dst_q, dst_s), src)| {
+                let rows = dst_s.len();
+                let (chunk_q, chunk_s) =
+                    ft_kernel_cpu::quantize_per_output_channel_i8(src, rows, in_);
+                dst_q.copy_from_slice(&chunk_q);
+                dst_s.copy_from_slice(&chunk_s);
+            });
+        return QInt8::new(qw, scales, out, in_);
+    }
     let (qw, scales) = ft_kernel_cpu::quantize_per_output_channel_i8(w, out, in_);
     QInt8::new(qw, scales, out, in_)
 }
@@ -174,12 +192,19 @@ pub fn linear_int8_dynamic(x: &Mat, w: &QInt8, bias: Option<&[f32]>) -> FocrResu
         )));
     }
     let (m, k, n) = (x.rows, x.cols, w.n);
+    if m == 1 && k >= 64 && n >= 64 && w.layout == WeightLayout::RowMajor {
+        let (xq, a_scale) = super::decoder::quantize_row_i8_te(&x.data);
+        let data = super::decoder::gemv_i8_bias_prequant(&xq, a_scale, w, bias);
+        return Ok(Mat::from_vec(1, n, data));
+    }
     let use_x86_tiles = m >= 2
         && k >= 64
         && n >= 4
         && matches!(
             crate::simd::detected_tier(),
-            crate::simd::IsaTier::Avx2 | crate::simd::IsaTier::AvxVnni
+            crate::simd::IsaTier::Avx2
+                | crate::simd::IsaTier::AvxVnni
+                | crate::simd::IsaTier::Avx512Vnni
         );
     if w.layout == WeightLayout::SmmlaPanels || use_x86_tiles {
         return Ok(Mat::from_vec(m, n, linear_int8_tiled(x, w, bias)));
@@ -505,6 +530,21 @@ pub fn layer_norm(
             x.cols
         )));
     }
+    if x.rows >= 256 && x.data.len() >= 32_768 && x.cols > 0 {
+        use rayon::prelude::*;
+        const CHUNK_ROWS: usize = 64;
+        let cols = x.cols;
+        let mut data = vec![0.0f32; x.data.len()];
+        data.par_chunks_mut(CHUNK_ROWS * cols)
+            .zip(x.data.par_chunks(CHUNK_ROWS * cols))
+            .for_each(|(dst, src)| {
+                let rows = src.len() / cols;
+                let chunk =
+                    ft_kernel_cpu::layer_norm_forward_f32(src, weight, bias, rows, cols, eps);
+                dst.copy_from_slice(&chunk);
+            });
+        return Ok(Mat::from_vec(x.rows, x.cols, data));
+    }
     let data = ft_kernel_cpu::layer_norm_forward_f32(&x.data, weight, bias, x.rows, x.cols, eps);
     Ok(Mat::from_vec(x.rows, x.cols, data))
 }
@@ -543,6 +583,31 @@ pub fn softmax_rows(x: &mut Mat) -> FocrResult<()> {
     if x.cols == 0 || x.rows == 0 {
         return Ok(());
     }
+    if x.rows >= 64 && x.data.len() >= 32_768 {
+        use rayon::prelude::*;
+        const CHUNK_ROWS: usize = 16;
+        let cols = x.cols;
+        let mut out = vec![0.0f32; x.data.len()];
+        out.par_chunks_mut(CHUNK_ROWS * cols)
+            .zip(x.data.par_chunks(CHUNK_ROWS * cols))
+            .try_for_each(|(dst, src)| -> FocrResult<()> {
+                let rows = src.len() / cols;
+                let meta = meta_2d(rows, cols);
+                let chunk = ft_kernel_cpu::softmax_dim_tensor_contiguous_f32(src, &meta, 1)
+                    .map_err(kernel_err)?;
+                if chunk.len() != dst.len() {
+                    return Err(FocrError::Other(anyhow::anyhow!(
+                        "softmax_rows: kernel chunk output len {} != input len {}",
+                        chunk.len(),
+                        dst.len()
+                    )));
+                }
+                dst.copy_from_slice(&chunk);
+                Ok(())
+            })?;
+        install_softmax_output(x, out, softmax_copy_enabled());
+        return Ok(());
+    }
     let meta = meta_2d(x.rows, x.cols);
     let out =
         ft_kernel_cpu::softmax_dim_tensor_contiguous_f32(&x.data, &meta, 1).map_err(kernel_err)?;
@@ -565,6 +630,17 @@ pub fn softmax_rows(x: &mut Mat) -> FocrResult<()> {
 /// "silu"`). Tight scalar loop — LLVM autovectorizes; hand-wide SIMD measured
 /// slower (plan §9, doctrine #3).
 pub fn silu(x: &mut Mat) {
+    use rayon::prelude::*;
+
+    if x.data.len() >= 32_768 {
+        x.data.par_chunks_mut(16_384).for_each(|chunk| {
+            for v in chunk {
+                let s = *v;
+                *v = s / (1.0 + (-s).exp());
+            }
+        });
+        return;
+    }
     for v in &mut x.data {
         let s = *v;
         *v = s / (1.0 + (-s).exp());
@@ -580,7 +656,18 @@ pub fn silu(x: &mut Mat) {
 /// kept scalar so LLVM can vectorize the surrounding arithmetic. (A poly-erf
 /// fast path is a later, parity-gated lever; plan §9.)
 pub fn gelu(x: &mut Mat) {
+    use rayon::prelude::*;
+
     const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    if x.data.len() >= 32_768 {
+        x.data.par_chunks_mut(16_384).for_each(|chunk| {
+            for v in chunk {
+                let xf = f64::from(*v);
+                *v = (0.5 * xf * (1.0 + erf_f64(xf * INV_SQRT2))) as f32;
+            }
+        });
+        return;
+    }
     for v in &mut x.data {
         let xf = f64::from(*v);
         *v = (0.5 * xf * (1.0 + erf_f64(xf * INV_SQRT2))) as f32;
@@ -594,6 +681,17 @@ pub fn gelu(x: &mut Mat) {
 /// SiLU — a frequent source of silent vision divergence, so it is its own named
 /// op. Tight scalar loop (plan §5.2, bd-1gv.9).
 pub fn quick_gelu(x: &mut Mat) {
+    use rayon::prelude::*;
+
+    if x.data.len() >= 32_768 {
+        x.data.par_chunks_mut(16_384).for_each(|chunk| {
+            for v in chunk {
+                let s = *v;
+                *v = s / (1.0 + (-1.702 * s).exp());
+            }
+        });
+        return;
+    }
     for v in &mut x.data {
         let s = *v;
         *v = s / (1.0 + (-1.702 * s).exp());
@@ -618,6 +716,16 @@ pub fn quick_gelu_scalar(x: f32) -> f32 {
 /// seam parity gate (vision_siglip.rs) measures the residual ULP drift against
 /// the oracle floor.
 pub fn gelu_tanh(x: &mut Mat) {
+    use rayon::prelude::*;
+
+    if x.data.len() >= 32_768 {
+        x.data.par_chunks_mut(16_384).for_each(|chunk| {
+            for v in chunk {
+                *v = gelu_tanh_scalar(*v);
+            }
+        });
+        return;
+    }
     for v in &mut x.data {
         *v = gelu_tanh_scalar(*v);
     }
@@ -1477,5 +1585,134 @@ mod tests {
             resize_bicubic_aa(&[], usize::MAX, 2, 1, 1, 1),
             "overflows usize",
         );
+    }
+
+    #[test]
+    fn parallel_nn_kernels_are_bit_identical_to_serial_reference() -> FocrResult<()> {
+        // 1. Parallel quantize_int8 (out >= 256, out*in >= 65_536)
+        let (out, in_) = (320usize, 256usize);
+        let weights: Vec<f32> = (0..out * in_)
+            .map(|i| (((i * 73 + 19) % 199) as f32 - 99.0) * 0.013)
+            .collect();
+        let par_q = quantize_int8(&weights, out, in_);
+        let (ref_qw, ref_scales) =
+            ft_kernel_cpu::quantize_per_output_channel_i8(&weights, out, in_);
+        assert_eq!(
+            &*par_q.w,
+            &ref_qw[..],
+            "parallel quantize_int8 weights bit-exact"
+        );
+        assert_eq!(
+            bits(&par_q.scales),
+            bits(&ref_scales),
+            "parallel quantize_int8 scales bit-exact"
+        );
+
+        // 2. m=1 linear_int8_dynamic (parallel SIMD GEMV route) vs ft_kernel_cpu
+        let x_vec: Vec<f32> = (0..in_)
+            .map(|i| (((i * 41 + 7) % 101) as f32 - 50.0) * 0.031)
+            .collect();
+        let bias: Vec<f32> = (0..out).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
+        let x1 = Mat::from_vec(1, in_, x_vec.clone());
+        let got_m1 = linear_int8_dynamic(&x1, &par_q, Some(&bias))?;
+        let ref_m1 = ft_kernel_cpu::linear_int8_dynamic_f32(
+            &x_vec,
+            1,
+            in_,
+            &par_q.w,
+            &par_q.scales,
+            out,
+            Some(&bias),
+        );
+        assert_eq!(
+            bits(&got_m1.data),
+            bits(&ref_m1),
+            "m=1 linear_int8_dynamic must be bit-identical to ft_kernel_cpu"
+        );
+
+        // 3. Parallel layer_norm (rows >= 256, len >= 32_768)
+        let (rows, cols) = (260usize, 192usize);
+        let ln_in: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 29 + 3) % 131) as f32 - 65.0) * 0.02)
+            .collect();
+        let ln_w: Vec<f32> = (0..cols).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
+        let ln_b: Vec<f32> = (0..cols).map(|i| ((i % 9) as f32 - 4.0) * 0.01).collect();
+        let par_ln = layer_norm(
+            &Mat::from_vec(rows, cols, ln_in.clone()),
+            Some(&ln_w),
+            Some(&ln_b),
+            1e-6,
+        )?;
+        let ref_ln = ft_kernel_cpu::layer_norm_forward_f32(
+            &ln_in,
+            Some(&ln_w),
+            Some(&ln_b),
+            rows,
+            cols,
+            1e-6,
+        );
+        assert_eq!(
+            bits(&par_ln.data),
+            bits(&ref_ln),
+            "parallel layer_norm bit-exact"
+        );
+
+        // 4. Parallel softmax_rows (rows >= 64, len >= 32_768)
+        let (srows, scols) = (72usize, 512usize);
+        let sm_in: Vec<f32> = (0..srows * scols)
+            .map(|i| (((i * 17 + 11) % 89) as f32 - 44.0) * 0.05)
+            .collect();
+        let mut par_sm = Mat::from_vec(srows, scols, sm_in.clone());
+        softmax_rows(&mut par_sm)?;
+        let ref_sm =
+            ft_kernel_cpu::softmax_dim_tensor_contiguous_f32(&sm_in, &meta_2d(srows, scols), 1)
+                .map_err(kernel_err)?;
+        assert_eq!(
+            bits(&par_sm.data),
+            bits(&ref_sm),
+            "parallel softmax_rows bit-exact"
+        );
+
+        // 5. Parallel elementwise activations (gelu, silu, quick_gelu, gelu_tanh)
+        let act_in: Vec<f32> = (0..40_960usize)
+            .map(|i| (((i * 31 + 5) % 197) as f32 - 98.0) * 0.04)
+            .collect();
+        const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+        let mut g = Mat::from_vec(160, 256, act_in.clone());
+        gelu(&mut g);
+        let ref_g: Vec<f32> = act_in
+            .iter()
+            .map(|&v| {
+                let xf = f64::from(v);
+                (0.5 * xf * (1.0 + erf_f64(xf * INV_SQRT2))) as f32
+            })
+            .collect();
+        assert_eq!(bits(&g.data), bits(&ref_g), "parallel gelu bit-exact");
+
+        let mut s = Mat::from_vec(160, 256, act_in.clone());
+        silu(&mut s);
+        let ref_s: Vec<f32> = act_in.iter().map(|&v| v / (1.0 + (-v).exp())).collect();
+        assert_eq!(bits(&s.data), bits(&ref_s), "parallel silu bit-exact");
+
+        let mut qg = Mat::from_vec(160, 256, act_in.clone());
+        quick_gelu(&mut qg);
+        let ref_qg: Vec<f32> = act_in.iter().map(|&v| quick_gelu_scalar(v)).collect();
+        assert_eq!(
+            bits(&qg.data),
+            bits(&ref_qg),
+            "parallel quick_gelu bit-exact"
+        );
+
+        let mut gt = Mat::from_vec(160, 256, act_in.clone());
+        gelu_tanh(&mut gt);
+        let ref_gt: Vec<f32> = act_in.iter().map(|&v| gelu_tanh_scalar(v)).collect();
+        assert_eq!(
+            bits(&gt.data),
+            bits(&ref_gt),
+            "parallel gelu_tanh bit-exact"
+        );
+
+        Ok(())
     }
 }

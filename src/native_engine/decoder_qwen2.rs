@@ -795,7 +795,16 @@ fn decode_attn_head(
     let kv_dim = cache.kv_dim;
     let kv_lane = (h / kv_group) * head_dim;
     let qh = &q_row[h * head_dim..h * head_dim + head_dim];
-    let mut scores = vec![0.0f32; n_kv];
+    // Stack buffer eliminates per-head heap allocation on typical OCR pages
+    // (`n_kv <= 1024`) while falling back seamlessly for long contexts.
+    let mut stack_scores = [0.0f32; 1024];
+    let mut heap_scores = Vec::new();
+    let scores: &mut [f32] = if n_kv <= stack_scores.len() {
+        &mut stack_scores[..n_kv]
+    } else {
+        heap_scores.resize(n_kv, 0.0f32);
+        &mut heap_scores
+    };
     // scores[r] = scale · (q_h · k[r, kv head h/kv_group]); track the max for a
     // stable softmax.
     let mut smax = f32::NEG_INFINITY;
@@ -808,7 +817,7 @@ fn decode_attn_head(
     }
     // softmax over the cached positions.
     let mut denom = 0.0f32;
-    for s in &mut scores {
+    for s in scores.iter_mut() {
         *s = (*s - smax).exp();
         denom += *s;
     }
@@ -850,8 +859,9 @@ struct GotLayerW {
 /// ReLU pair (Opt).
 enum MlpW {
     SwiGlu {
-        gate: QInt8,
-        up: QInt8,
+        /// Fused `gate | up` (`[2 * inter, hidden]`) so prefill and decode issue
+        /// one dispatch over the shared normalized activation instead of two.
+        gate_up: QInt8,
         down: QInt8,
     },
     ReluFc {
@@ -1011,6 +1021,30 @@ fn family_norm(x: &Mat, w: &[f32], b: Option<&[f32]>, eps: f32) -> FocrResult<Ma
     }
 }
 
+/// Concatenate two `[n, k]` int8 panels + scales (e.g. SwiGLU `gate | up`) into
+/// one `[a.n + b.n, k]` [`QInt8`] — bit-identical per output channel, halving
+/// per-layer GEMM/GEMV dispatch overhead.
+fn concat_pair(a: &QInt8, b: &QInt8) -> QInt8 {
+    let n = a.n + b.n;
+    let mut w = Vec::with_capacity(a.w.len() + b.w.len());
+    w.extend_from_slice(&a.w);
+    w.extend_from_slice(&b.w);
+    let mut scales = Vec::with_capacity(n);
+    scales.extend_from_slice(&a.scales);
+    scales.extend_from_slice(&b.scales);
+    if a.layout == WeightLayout::SmmlaPanels
+        && b.layout == WeightLayout::SmmlaPanels
+        && a.n.is_multiple_of(2)
+    {
+        return QInt8::new_smmla_panels(w, scales, n, a.k);
+    }
+    debug_assert!(
+        a.layout == WeightLayout::RowMajor && b.layout == WeightLayout::RowMajor,
+        "concat_pair: mixed or odd-row packed layouts are unreachable from the loader"
+    );
+    QInt8::new(w, scales, n, a.k)
+}
+
 /// Concatenate the row-major q/k/v `[d, h]` int8 panels + scales into one
 /// `[3·d, h]` [`QInt8`] — bit-identical per-output-channel to the three separate
 /// GEMMs (each output channel keeps its own scale), but one dispatch.
@@ -1046,17 +1080,16 @@ fn concat_qkv(q: &QInt8, k: &QInt8, v: &QInt8) -> QInt8 {
     QInt8::new(w, scales, n, q.k)
 }
 
-/// The whole GOT decoder's decode-time weights (pre-loaded once for a generation).
-struct GotDecodeWeights<'a> {
+/// Reusable hydrated dense-decoder weight core (fused QKV/MLP layers + quantized
+/// or pretransposed `lm_head`) built once per loaded model and shared across warm
+/// pages/batches without duplicating the tied `[vocab, hidden]` embedding table.
+pub(super) struct DenseDecoderCore {
     layers: Vec<GotLayerW>,
     final_norm: Vec<f32>,
     /// Model-level LayerNorm bias — `Some` for the Opt family only.
     final_norm_bias: Option<Vec<f32>>,
     /// Learned absolute positions `([rows, hidden] table, offset)` — Opt.
     embed_positions: Option<(Vec<f32>, usize)>,
-    /// `embed_tokens` `[vocab, hidden]`, row-major — the per-token embed lookup
-    /// (also the lm_head SOURCE when the arch ties them; see `untied_head`).
-    embed: Cow<'a, [f32]>,
     /// The UNTIED lm_head `[vocab, hidden]` when `cfg.lm_head` names one
     /// (SmolVLM2); `None` = tied (the head reads `embed`). LOAD-BEARING for the
     /// int8 lever: the top-K f32 refine must recompute against THIS matrix —
@@ -1068,15 +1101,92 @@ struct GotDecodeWeights<'a> {
     /// token, which was 95% of decode wall-clock) or its int8 quantization
     /// ([`got_int8_lmhead_enabled`]). Built ONCE. See [`got_lm_head`].
     lm_head: LmHead,
+}
+
+enum CoreBacking<'a> {
+    Owned(DenseDecoderCore),
+    Borrowed(&'a DenseDecoderCore),
+}
+
+impl std::ops::Deref for CoreBacking<'_> {
+    type Target = DenseDecoderCore;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(core) => core,
+            Self::Borrowed(core) => core,
+        }
+    }
+}
+
+#[cfg(test)]
+impl CoreBacking<'_> {
+    fn as_owned_mut(&mut self) -> &mut DenseDecoderCore {
+        match self {
+            Self::Owned(core) => core,
+            Self::Borrowed(_) => panic!("expected owned CoreBacking in test"),
+        }
+    }
+}
+
+/// The whole GOT decoder's decode-time weights (either owned per call or
+/// borrowing a cached [`DenseDecoderCore`] across warm pages/batches).
+struct GotDecodeWeights<'a> {
+    core: CoreBacking<'a>,
+    /// `embed_tokens` `[vocab, hidden]`, row-major — the per-token embed lookup
+    /// (also the lm_head SOURCE when the arch ties them; see `untied_head`).
+    embed: Cow<'a, [f32]>,
     cfg: DecoderConfig,
 }
 
+impl std::ops::Deref for GotDecodeWeights<'_> {
+    type Target = DenseDecoderCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl DenseDecoderCore {
+    pub(super) fn build(weights: &Weights, cfg: &DecoderConfig, table: &Mat) -> FocrResult<Self> {
+        let built = GotDecodeWeights::build(weights, cfg, Some(table))?;
+        match built.core {
+            CoreBacking::Owned(core) => Ok(core),
+            CoreBacking::Borrowed(_) => unreachable!("GotDecodeWeights::build returns owned core"),
+        }
+    }
+}
+
 impl<'a> GotDecodeWeights<'a> {
+    fn from_cached(
+        core: &'a DenseDecoderCore,
+        embed: &'a Mat,
+        cfg: DecoderConfig,
+    ) -> FocrResult<Self> {
+        cfg.validate_gqa()?;
+        let hidden = cfg.hidden_size;
+        if embed.shape() != (cfg.vocab_size, hidden)
+            || cfg.vocab_size.checked_mul(hidden) != Some(embed.data.len())
+        {
+            return Err(FocrError::FormatMismatch(format!(
+                "decoder embedding table has shape {:?} with {} elements, expected [{}, {hidden}]",
+                embed.shape(),
+                embed.data.len(),
+                cfg.vocab_size
+            )));
+        }
+        Ok(Self {
+            core: CoreBacking::Borrowed(core),
+            embed: Cow::Borrowed(embed.data.as_slice()),
+            cfg,
+        })
+    }
+
     /// The lm_head SOURCE matrix `[vocab, hidden]`: the arch's untied head when
     /// it stores one, else the tied embed table. The int8 lever's exact-f32
     /// refine MUST read this (never `embed` directly).
     fn head_matrix(&self) -> &[f32] {
-        self.untied_head.as_deref().unwrap_or(&self.embed)
+        self.core.untied_head.as_deref().unwrap_or(&self.embed)
     }
 
     fn build(weights: &Weights, cfg: &DecoderConfig, table: Option<&'a Mat>) -> FocrResult<Self> {
@@ -1132,22 +1242,28 @@ impl<'a> GotDecodeWeights<'a> {
                 o: attn("o_proj", hidden, q_dim)?,
                 o_bias: None,
                 ln_bias: None,
-                mlp: MlpW::SwiGlu {
-                    gate: decoder::quant_oc_loaded(
+                mlp: {
+                    let gate = decoder::quant_oc_loaded(
                         weights,
                         &format!("{p}.mlp.gate_proj.weight"),
                         inter,
-                    )?,
-                    up: decoder::quant_oc_loaded(
+                    )?;
+                    let up = decoder::quant_oc_loaded(
                         weights,
                         &format!("{p}.mlp.up_proj.weight"),
                         inter,
-                    )?,
-                    down: decoder::quant_oc_loaded(
-                        weights,
-                        &format!("{p}.mlp.down_proj.weight"),
-                        hidden,
-                    )?,
+                    )?;
+                    let gate_up = concat_pair(&gate, &up);
+                    drop(gate);
+                    drop(up);
+                    MlpW::SwiGlu {
+                        gate_up,
+                        down: decoder::quant_oc_loaded(
+                            weights,
+                            &format!("{p}.mlp.down_proj.weight"),
+                            hidden,
+                        )?,
+                    }
                 },
             });
         }
@@ -1220,13 +1336,15 @@ impl<'a> GotDecodeWeights<'a> {
             LmHead::F32(Mat::from_vec(hidden, vocab, wt))
         };
         Ok(Self {
-            layers,
-            final_norm: weights.vec(cfg.final_norm)?,
-            final_norm_bias,
-            embed_positions,
+            core: CoreBacking::Owned(DenseDecoderCore {
+                layers,
+                final_norm: weights.vec(cfg.final_norm)?,
+                final_norm_bias,
+                embed_positions,
+                untied_head,
+                lm_head,
+            }),
             embed,
-            untied_head,
-            lm_head,
             cfg: *cfg,
         })
     }
@@ -1383,7 +1501,20 @@ fn forward_prefill_seed(
         let ln2_b = cl.ln_bias.as_ref().map(|(_, b)| b.as_slice());
         let normed2 = family_norm(&h, &cl.post_attn_ln, ln2_b, eps)?;
         let mlp = match &cl.mlp {
-            MlpW::SwiGlu { gate, up, down } => decoder::expert_mlp_i8(&normed2, gate, up, down)?,
+            MlpW::SwiGlu { gate_up, down } => {
+                let inter = cfg.intermediate_size;
+                let gu = nn::linear_int8_dynamic(&normed2, gate_up, None)?;
+                let mut act = vec![0.0f32; normed2.rows * inter];
+                for r in 0..normed2.rows {
+                    let row = gu.row(r);
+                    let dst = &mut act[r * inter..(r + 1) * inter];
+                    for c in 0..inter {
+                        let s = row[c];
+                        dst[c] = (s / (1.0 + (-s).exp())) * row[inter + c];
+                    }
+                }
+                nn::linear_int8_dynamic(&Mat::from_vec(normed2.rows, inter, act), down, None)?
+            }
             MlpW::ReluFc {
                 fc1,
                 fc1_b,
@@ -1509,18 +1640,16 @@ fn qwen2_decode_step(
         let normed2 = family_norm(&h, &cl.post_attn_ln, ln2_b, eps)?;
         let (xq2, a2) = decoder::quantize_row_i8_te(&normed2.data);
         let mlp_out = match &cl.mlp {
-            MlpW::SwiGlu { gate, up, down } => {
-                let mut g = Mat::from_vec(
-                    1,
-                    cfg.intermediate_size,
-                    decoder::gemv_i8_bias_prequant(&xq2, a2, gate, None),
-                );
-                let u = decoder::gemv_i8_bias_prequant(&xq2, a2, up, None);
-                nn::silu(&mut g);
-                for (gv, &uv) in g.data.iter_mut().zip(u.iter()) {
-                    *gv *= uv;
-                }
-                let (xq3, a3) = decoder::quantize_row_i8_te(&g.data);
+            MlpW::SwiGlu { gate_up, down } => {
+                let inter = cfg.intermediate_size;
+                let gu = decoder::gemv_i8_bias_prequant(&xq2, a2, gate_up, None);
+                let (gate_slice, up_slice) = gu.split_at(inter);
+                let act: Vec<f32> = gate_slice
+                    .iter()
+                    .zip(up_slice.iter())
+                    .map(|(&s, &u)| (s / (1.0 + (-s).exp())) * u)
+                    .collect();
+                let (xq3, a3) = decoder::quantize_row_i8_te(&act);
                 decoder::gemv_i8_bias_prequant(&xq3, a3, down, None)
             }
             MlpW::ReluFc {
@@ -1678,14 +1807,14 @@ fn qwen2_batched_decode_step(
             .map(|(q, a)| (q.as_slice(), *a))
             .collect();
         let mlp_out: Vec<Vec<f32>> = match &cl.mlp {
-            MlpW::SwiGlu { gate, up, down } => {
-                let g_rows = decoder::gemm_i8_bias_prequant_batched(&mlp_rows, gate, None);
-                let u_rows = decoder::gemm_i8_bias_prequant_batched(&mlp_rows, up, None);
+            MlpW::SwiGlu { gate_up, down } => {
+                let inter = cfg.intermediate_size;
+                let gu_rows = decoder::gemm_i8_bias_prequant_batched(&mlp_rows, gate_up, None);
                 let mut act_prequant: Vec<(Vec<i8>, f32)> = Vec::with_capacity(b);
-                for (g_row, u_row) in g_rows.into_iter().zip(&u_rows) {
-                    let mut g = Mat::from_vec(1, cfg.intermediate_size, g_row);
+                for gu_row in gu_rows {
+                    let mut g = Mat::from_vec(1, inter, gu_row[..inter].to_vec());
                     nn::silu(&mut g);
-                    for (gv, &uv) in g.data.iter_mut().zip(u_row.iter()) {
+                    for (gv, &uv) in g.data.iter_mut().zip(&gu_row[inter..]) {
                         *gv *= uv;
                     }
                     act_prequant.push(decoder::quantize_row_i8_te(&g.data));
@@ -1864,6 +1993,31 @@ pub(super) fn generate_greedy_batched_with_table(
     generate_greedy_batched_with(&w, inputs_embeds, caps, eos)
 }
 
+pub(super) fn generate_greedy_batched_cached(
+    core: &DenseDecoderCore,
+    embed: &Mat,
+    cfg: &DecoderConfig,
+    inputs_embeds: &[Mat],
+    caps: &[usize],
+    eos: u32,
+) -> FocrResult<Vec<Vec<u32>>> {
+    if inputs_embeds.is_empty() {
+        return Ok(Vec::new());
+    }
+    if caps.len() != inputs_embeds.len() {
+        return Err(FocrError::Usage(format!(
+            "dense batch needs one token cap per page, got {} caps for {} pages",
+            caps.len(),
+            inputs_embeds.len()
+        )));
+    }
+    if caps.iter().all(|&c| c == 0) {
+        return Ok(vec![Vec::new(); inputs_embeds.len()]);
+    }
+    let w = GotDecodeWeights::from_cached(core, embed, *cfg)?;
+    generate_greedy_batched_with(&w, inputs_embeds, caps, eos)
+}
+
 /// [`generate_greedy_batched`] over PRE-BUILT decode weights — the testable
 /// seam (the in-module gate drives synthetic weights through it).
 fn generate_greedy_batched_with(
@@ -1982,6 +2136,21 @@ pub(super) fn generate_greedy_kvcache_with_table(
         return Ok(Vec::new());
     }
     let w = GotDecodeWeights::build(weights, cfg, table)?;
+    generate_greedy_kvcache_with(&w, inputs_embeds, max_new, eos)
+}
+
+pub(super) fn generate_greedy_kvcache_cached(
+    core: &DenseDecoderCore,
+    embed: &Mat,
+    cfg: &DecoderConfig,
+    inputs_embeds: &Mat,
+    max_new: usize,
+    eos: u32,
+) -> FocrResult<Vec<u32>> {
+    if max_new == 0 {
+        return Ok(Vec::new());
+    }
+    let w = GotDecodeWeights::from_cached(core, embed, *cfg)?;
     generate_greedy_kvcache_with(&w, inputs_embeds, max_new, eos)
 }
 
@@ -2250,9 +2419,10 @@ mod tests {
                             fc2_b: (0..hidden).map(|i| det_f32(i + seed + 10) * 0.05).collect(),
                         }
                     } else {
+                        let gate = synth_q(inter, hidden, seed + 7);
+                        let up = synth_q(inter, hidden, seed + 8);
                         MlpW::SwiGlu {
-                            gate: synth_q(inter, hidden, seed + 7),
-                            up: synth_q(inter, hidden, seed + 8),
+                            gate_up: concat_pair(&gate, &up),
                             down: synth_q(hidden, inter, seed + 9),
                         }
                     },
@@ -2270,20 +2440,23 @@ mod tests {
             }
         }
         GotDecodeWeights {
-            layers,
-            final_norm: (0..hidden).map(|i| 1.0 + det_f32(i + 999) * 0.01).collect(),
-            final_norm_bias: opt.then(|| (0..hidden).map(|i| det_f32(i + 998) * 0.02).collect()),
-            embed_positions: opt.then(|| {
-                (
-                    (0..64 * hidden)
-                        .map(|i| det_f32(i + 424_242) * 0.03)
-                        .collect(),
-                    2,
-                )
+            core: CoreBacking::Owned(DenseDecoderCore {
+                layers,
+                final_norm: (0..hidden).map(|i| 1.0 + det_f32(i + 999) * 0.01).collect(),
+                final_norm_bias: opt
+                    .then(|| (0..hidden).map(|i| det_f32(i + 998) * 0.02).collect()),
+                embed_positions: opt.then(|| {
+                    (
+                        (0..64 * hidden)
+                            .map(|i| det_f32(i + 424_242) * 0.03)
+                            .collect(),
+                        2,
+                    )
+                }),
+                untied_head: None,
+                lm_head: LmHead::F32(Mat::from_vec(hidden, vocab, head_t)),
             }),
             embed: Cow::Owned(embed),
-            untied_head: None,
-            lm_head: LmHead::F32(Mat::from_vec(hidden, vocab, head_t)),
             cfg: DecoderConfig {
                 family,
                 embed_positions: opt.then_some(("t", 2)),
@@ -2608,7 +2781,7 @@ mod tests {
         let hidden = w.cfg.hidden_size;
         let full = Mat::from_vec(4, hidden, vec![0.25; 4 * hidden]);
         let short = Mat::from_vec(3, hidden, vec![-0.25; 3 * hidden]);
-        let (positions, offset) = w.embed_positions.as_mut().unwrap();
+        let (positions, offset) = w.core.as_owned_mut().embed_positions.as_mut().unwrap();
         positions.truncate((full.rows + *offset) * hidden);
         // Both prompts can emit their final token from already-computed
         // logits. Computing a further hidden would exceed the learned table.
@@ -2744,17 +2917,56 @@ mod tests {
     #[test]
     fn head_matrix_prefers_the_untied_head() {
         let mk = |untied: Option<Vec<f32>>| GotDecodeWeights {
-            layers: Vec::new(),
-            final_norm: Vec::new(),
-            final_norm_bias: None,
-            embed_positions: None,
+            core: CoreBacking::Owned(DenseDecoderCore {
+                layers: Vec::new(),
+                final_norm: Vec::new(),
+                final_norm_bias: None,
+                embed_positions: None,
+                untied_head: untied,
+                lm_head: LmHead::F32(Mat::from_vec(1, 1, vec![0.0])),
+            }),
             embed: Cow::Owned(vec![1.0]),
-            untied_head: untied,
-            lm_head: LmHead::F32(Mat::from_vec(1, 1, vec![0.0])),
             cfg: DecoderConfig::smolvlm2(),
         };
         assert_eq!(mk(Some(vec![2.0])).head_matrix(), &[2.0][..]);
         assert_eq!(mk(None).head_matrix(), &[1.0][..]);
+    }
+
+    #[test]
+    fn fused_gate_up_swiglu_matches_unfused_expert_mlp_i8_bit_for_bit() {
+        let (rows, hidden, inter) = (5usize, 64usize, 96usize);
+        let x = Mat::from_vec(
+            rows,
+            hidden,
+            (0..rows * hidden).map(|i| det_f32(i + 17) * 0.4).collect(),
+        );
+        let gate = synth_q(inter, hidden, 101);
+        let up = synth_q(inter, hidden, 202);
+        let down = synth_q(hidden, inter, 303);
+        let expected = decoder::expert_mlp_i8(&x, &gate, &up, &down).expect("unfused");
+
+        let gate_up = concat_pair(&gate, &up);
+        let gu = nn::linear_int8_dynamic(&x, &gate_up, None).expect("fused gate_up");
+        let mut act = vec![0.0f32; rows * inter];
+        for r in 0..rows {
+            let row = gu.row(r);
+            let dst = &mut act[r * inter..(r + 1) * inter];
+            for c in 0..inter {
+                let s = row[c];
+                dst[c] = (s / (1.0 + (-s).exp())) * row[inter + c];
+            }
+        }
+        let actual =
+            nn::linear_int8_dynamic(&Mat::from_vec(rows, inter, act), &down, None).expect("down");
+        assert_eq!(
+            actual.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected
+                .data
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "fused gate_up SwiGLU must be bit-identical to unfused expert_mlp_i8"
+        );
     }
 
     /// **C5 — the SmolVLM2 decoder parity gate vs the torch oracle** (mirrors

@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,7 @@ use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::native_engine::{LayoutSpan, RecognizedDocument};
+use crate::native_engine::{LayoutSpan, OcrModel, RecognizedDocument};
 use crate::preprocess::{self, PreprocessMode, PreprocessProfile};
 use crate::shared_store::{
     AdmittedModelLease, BindRequest, CancelToken, MappingPolicy, MemoryBudget, ModelArtifactSet,
@@ -463,6 +464,251 @@ pub trait PageInferenceExecutor: Send + Sync {
         started_at: Instant,
         observer: Option<&StageObserver>,
     ) -> Result<Vec<(LayoutSpan, String)>, CoordinatorError>;
+
+    /// Image-aware inference entrypoint receiving the decoded [`DynamicImage`]
+    /// from Stage 2 so live neural-weight executors can run real `.focrq`
+    /// models without re-decoding the input bytes. Defaults to [`Self::infer_page`].
+    ///
+    /// # Errors
+    /// As [`Self::infer_page`].
+    #[allow(clippy::too_many_arguments)]
+    fn infer_page_with_image(
+        &self,
+        _image: &DynamicImage,
+        selection: OcrModelSelection,
+        lease: &AdmittedModelLease,
+        layout: &LayoutExtraction,
+        preprocessed: &PreprocessedTensorSummary,
+        page_id: &str,
+        cancel: &CancelToken,
+        deadline_at: Instant,
+        effective_deadline_ms: u64,
+        started_at: Instant,
+        observer: Option<&StageObserver>,
+    ) -> Result<Vec<(LayoutSpan, String)>, CoordinatorError> {
+        self.infer_page(
+            selection,
+            lease,
+            layout,
+            preprocessed,
+            page_id,
+            cancel,
+            deadline_at,
+            effective_deadline_ms,
+            started_at,
+            observer,
+        )
+    }
+
+    /// Invoked outside the coordinator mutex whenever `selection` is evicted
+    /// from residency (LRU eviction or `reconnect_with_limits` tightening),
+    /// allowing live executors to drop hydrated neural handles immediately.
+    fn on_model_evicted(&self, _selection: OcrModelSelection) {}
+}
+
+/// Live neural-weight [`PageInferenceExecutor`] backed by real [`OcrModel`]
+/// handles hydrated on demand (singleflight-deduplicated) and physically dropped
+/// whenever [`ResidentCoordinator`] evicts a model under tight residency caps or
+/// `reconnect_with_limits` tightening. Serializes heavy neural forwards through
+/// a dedicated gate so concurrent workers never oversubscribe the shared rayon
+/// kernel pool while still overlapping queue/decode/layout/preprocess stages.
+pub struct LiveModelInferenceExecutor {
+    model_paths: BTreeMap<OcrModelSelection, PathBuf>,
+    loaded: Mutex<BTreeMap<OcrModelSelection, Arc<OcrModel>>>,
+    load_gate: Mutex<()>,
+    forward_gate: Mutex<()>,
+}
+
+impl LiveModelInferenceExecutor {
+    /// Construct a live executor mapping each registered [`OcrModelSelection`]
+    /// to its real on-disk `.focrq` checkpoint path.
+    #[must_use]
+    pub fn new(model_paths: BTreeMap<OcrModelSelection, PathBuf>) -> Self {
+        Self {
+            model_paths,
+            loaded: Mutex::new(BTreeMap::new()),
+            load_gate: Mutex::new(()),
+            forward_gate: Mutex::new(()),
+        }
+    }
+
+    /// Number of currently hydrated [`OcrModel`] handles retained in memory.
+    #[must_use]
+    pub fn resident_handle_count(&self) -> usize {
+        self.loaded.lock().expect("live executor lock").len()
+    }
+
+    /// Whether `selection` currently holds a live hydrated [`OcrModel`] handle.
+    #[must_use]
+    pub fn contains_model(&self, selection: OcrModelSelection) -> bool {
+        self.loaded
+            .lock()
+            .expect("live executor lock")
+            .contains_key(&selection)
+    }
+
+    fn get_or_load_model(
+        &self,
+        selection: OcrModelSelection,
+    ) -> Result<Arc<OcrModel>, CoordinatorError> {
+        if let Some(existing) = self
+            .loaded
+            .lock()
+            .expect("live executor lock")
+            .get(&selection)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let _load_guard = self.load_gate.lock().expect("live executor load gate");
+        if let Some(existing) = self
+            .loaded
+            .lock()
+            .expect("live executor lock")
+            .get(&selection)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let path = self.model_paths.get(&selection).ok_or_else(|| {
+            CoordinatorError::Inference(format!(
+                "live executor has no artifact path configured for {}",
+                selection.arch_id()
+            ))
+        })?;
+        let loaded = OcrModel::load(path).map_err(|e| {
+            CoordinatorError::Inference(format!(
+                "failed to load {} from {}: {e}",
+                selection.arch_id(),
+                path.display()
+            ))
+        })?;
+        let mut guard = self.loaded.lock().expect("live executor lock");
+        let entry = guard
+            .entry(selection)
+            .or_insert_with(|| Arc::clone(&loaded));
+        Ok(Arc::clone(entry))
+    }
+}
+
+impl PageInferenceExecutor for LiveModelInferenceExecutor {
+    fn infer_page(
+        &self,
+        selection: OcrModelSelection,
+        _lease: &AdmittedModelLease,
+        _layout: &LayoutExtraction,
+        _preprocessed: &PreprocessedTensorSummary,
+        _page_id: &str,
+        _cancel: &CancelToken,
+        _deadline_at: Instant,
+        _effective_deadline_ms: u64,
+        _started_at: Instant,
+        _observer: Option<&StageObserver>,
+    ) -> Result<Vec<(LayoutSpan, String)>, CoordinatorError> {
+        Err(CoordinatorError::Inference(format!(
+            "LiveModelInferenceExecutor({}) requires decoded DynamicImage via infer_page_with_image",
+            selection.arch_id()
+        )))
+    }
+
+    fn infer_page_with_image(
+        &self,
+        image: &DynamicImage,
+        selection: OcrModelSelection,
+        _lease: &AdmittedModelLease,
+        layout: &LayoutExtraction,
+        _preprocessed: &PreprocessedTensorSummary,
+        _page_id: &str,
+        cancel: &CancelToken,
+        deadline_at: Instant,
+        effective_deadline_ms: u64,
+        started_at: Instant,
+        observer: Option<&StageObserver>,
+    ) -> Result<Vec<(LayoutSpan, String)>, CoordinatorError> {
+        if let Some(obs) = observer {
+            obs(OcrStage::Inference, 0, 2);
+        }
+        check_cancel_and_deadline(
+            OcrStage::Inference,
+            cancel,
+            deadline_at,
+            effective_deadline_ms,
+            started_at,
+        )?;
+        let model = self.get_or_load_model(selection)?;
+        if let Some(obs) = observer {
+            obs(OcrStage::Inference, 1, 2);
+        }
+        check_cancel_and_deadline(
+            OcrStage::Inference,
+            cancel,
+            deadline_at,
+            effective_deadline_ms,
+            started_at,
+        )?;
+        let _fwd_guard = self
+            .forward_gate
+            .lock()
+            .expect("live executor forward gate");
+        check_cancel_and_deadline(
+            OcrStage::Inference,
+            cancel,
+            deadline_at,
+            effective_deadline_ms,
+            started_at,
+        )?;
+        let doc = model
+            .recognize_dynamic_with_layout(image.clone())
+            .map_err(|e| match e {
+                crate::FocrError::Cancelled => CoordinatorError::Cancelled {
+                    stage: OcrStage::Inference,
+                    partial_discarded: true,
+                },
+                other => CoordinatorError::Inference(other.to_string()),
+            })?;
+        drop(_fwd_guard);
+        check_cancel_and_deadline(
+            OcrStage::Inference,
+            cancel,
+            deadline_at,
+            effective_deadline_ms,
+            started_at,
+        )?;
+        if doc.layout.is_empty() {
+            let bbox = [
+                0,
+                0,
+                i64::from(layout.image_width),
+                i64::from(layout.image_height),
+            ];
+            let span = LayoutSpan {
+                label: "text".to_owned(),
+                boxes: vec![bbox],
+                boxes_norm_1000: vec![[0, 0, 1000, 1000]],
+                text: Some(doc.markdown.clone()),
+                level: None,
+            };
+            Ok(vec![(span, doc.markdown)])
+        } else {
+            Ok(doc
+                .layout
+                .into_iter()
+                .map(|span| {
+                    let text = span.text.clone().unwrap_or_else(|| doc.markdown.clone());
+                    (span, text)
+                })
+                .collect())
+        }
+    }
+
+    fn on_model_evicted(&self, selection: OcrModelSelection) {
+        let evicted = self
+            .loaded
+            .lock()
+            .expect("live executor lock")
+            .remove(&selection);
+        drop(evicted);
+    }
 }
 
 /// Deterministic reference inference executor driving verified model leases
@@ -886,6 +1132,9 @@ impl ResidentCoordinator {
             (receipt, dropped_leases)
         };
         drop(dropped_leases);
+        for evicted in &receipt.evicted_models {
+            self.executor.on_model_evicted(*evicted);
+        }
         Ok(receipt)
     }
 
@@ -1086,7 +1335,8 @@ impl ResidentCoordinator {
 
         // ── Stage 5: Inference ────────────────────────────────────────────
         let inference_started = Instant::now();
-        let region_outputs = self.executor.infer_page(
+        let region_outputs = self.executor.infer_page_with_image(
+            &img,
             executed_model,
             lease,
             &layout,
@@ -1362,7 +1612,7 @@ impl ResidentCoordinator {
         CoordinatorError,
     > {
         let mut waited_on_singleflight = false;
-        let (profile, required_bytes, dropped_evicted) = {
+        let (profile, required_bytes, evicted_ids, dropped_evicted) = {
             let mut inner = self.state.0.lock().expect("coordinator lock");
             loop {
                 check_cancel_and_deadline(
@@ -1425,6 +1675,7 @@ impl ResidentCoordinator {
                 // request that cannot fit even after reclaiming every idle slot.
                 let required = profile.total_resident_bytes();
                 let cap = inner.limits.max_resident_bytes;
+                let mut evicted_ids = Vec::new();
                 let mut dropped_leases = Vec::new();
                 if inner.resident_and_reserved_bytes().saturating_add(required) > cap {
                     let pinned = inner.pinned_bytes();
@@ -1432,7 +1683,8 @@ impl ResidentCoordinator {
                         == EvictionPolicy::LruEvictIdle
                         && pinned.saturating_add(required) <= cap;
                     if can_fit_after_idle_eviction {
-                        let (_, leases) = inner.evict_idle_for_budget(required, cap);
+                        let (ids, leases) = inner.evict_idle_for_budget(required, cap);
+                        evicted_ids = ids;
                         dropped_leases = leases;
                     }
                     if inner.resident_and_reserved_bytes().saturating_add(required) > cap {
@@ -1440,6 +1692,9 @@ impl ResidentCoordinator {
                         inner.refusals += 1;
                         drop(inner);
                         drop(dropped_leases);
+                        for evicted in &evicted_ids {
+                            self.executor.on_model_evicted(*evicted);
+                        }
                         return Err(CoordinatorError::ResidencyBudgetExceeded {
                             requested_model: model.arch_id(),
                             required_bytes: required,
@@ -1458,13 +1713,16 @@ impl ResidentCoordinator {
                     },
                 );
                 inner.update_peak_resident();
-                break (profile, required, dropped_leases);
+                break (profile, required, evicted_ids, dropped_leases);
             }
         };
 
-        // Drop evicted leases outside the lock so SharedModelStoreDriver releases
-        // resident bytes BEFORE binding the new model.
+        // Drop evicted leases and notify executor outside the lock so real
+        // hydrated models and resident bytes are freed BEFORE binding the new model.
         drop(dropped_evicted);
+        for evicted in &evicted_ids {
+            self.executor.on_model_evicted(*evicted);
+        }
 
         let load_guard = LoadingSlotGuard {
             state: Arc::clone(&self.state),

@@ -247,6 +247,7 @@ fn daemon_config_rejects_zero_max_resident_models() {
         default_model_root: None,
         unix_socket: None,
         max_resident_models: 0,
+        max_resident_bytes: None,
     })
     .expect_err("zero max_resident_models must be refused");
     assert!(matches!(err, FocrError::Usage(_)));

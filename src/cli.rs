@@ -222,6 +222,9 @@ pub struct ResidentDaemonArgs {
     /// Maximum number of hydrated models kept warm simultaneously in the daemon LRU cache.
     #[arg(long, default_value_t = 1)]
     pub max_resident_models: usize,
+    /// Optional hard ceiling on total resident model bytes held simultaneously in the Unix-socket daemon LRU cache.
+    #[arg(long)]
+    pub max_resident_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1560,6 +1563,7 @@ pub fn run(cli: Cli) -> FocrResult<()> {
                 default_model_root: args.model_root,
                 unix_socket,
                 max_resident_models: args.max_resident_models,
+                max_resident_bytes: args.max_resident_bytes,
             })
         }
     }

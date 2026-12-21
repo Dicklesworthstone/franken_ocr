@@ -1203,3 +1203,734 @@ fn cancel_during_every_expensive_stage_and_reconnect_with_smaller_limits() {
         end_snap.reconnect_count,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 4: Unix-socket daemon byte-budget LRU eviction & oversized refusal
+// ---------------------------------------------------------------------------
+
+#[cfg(all(unix, feature = "native"))]
+#[test]
+fn unix_daemon_byte_budget_lru_eviction_and_oversized_refusal() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use franken_ocr::native_engine::RecognizedDocument;
+    use franken_ocr::resident::{
+        ResidentModelCache, ResidentWorkerBackend, serve_unix_socket_with_limits,
+        try_recognize_unix,
+    };
+
+    // 1. Direct ResidentModelCache byte-cap unit proof.
+    let mut cache: ResidentModelCache<&'static str> =
+        ResidentModelCache::with_limits(4, Some(1000 * MIB));
+    let m_got = Path::new("/virtual/got-ocr2.int8.focrq");
+    let m_pix = Path::new("/virtual/pix2tex.int8.focrq");
+    let m_trocr = Path::new("/virtual/trocr.int8.focrq");
+    let m_huge = Path::new("/virtual/huge-2gb.focrq");
+
+    let (_, hit) = cache
+        .get_or_load_with_bytes(m_got, "fp", 814 * MIB, |_| Ok("got"))
+        .expect("got fits in 1000 MiB");
+    assert!(!hit);
+    let (_, hit) = cache
+        .get_or_load_with_bytes(m_pix, "fp", 77 * MIB, |_| Ok("pix"))
+        .expect("got + pix (891 MiB) fits in 1000 MiB");
+    assert!(!hit);
+    assert_eq!(cache.stats().resident_count, 2);
+    assert_eq!(cache.stats().resident_bytes, 891 * MIB);
+    assert_eq!(cache.stats().evictions, 0);
+
+    // Oversized single model (> 1000 MiB) is refused WITHOUT evicting warm models.
+    let refused = cache.get_or_load_with_bytes(m_huge, "fp", 1500 * MIB, |_| Ok("huge"));
+    assert!(refused.is_err(), "model larger than cap must be refused");
+    assert_eq!(cache.stats().refusals, 1);
+    assert_eq!(cache.stats().resident_count, 2);
+    assert_eq!(cache.stats().evictions, 0);
+
+    // Loading trocr (749 MiB) evicts LRU got (814 MiB), keeping pix (77 MiB) + trocr (749 MiB) = 826 MiB.
+    let (_, hit) = cache
+        .get_or_load_with_bytes(m_trocr, "fp", 749 * MIB, |_| Ok("trocr"))
+        .expect("evicting got makes room for trocr");
+    assert!(!hit);
+    assert_eq!(cache.stats().resident_count, 2);
+    assert_eq!(cache.stats().resident_bytes, 826 * MIB);
+    assert_eq!(cache.stats().evictions, 1);
+    let (_, hit) = cache
+        .get_or_load_with_bytes(m_pix, "fp", 77 * MIB, |_| Ok("pix"))
+        .expect("pix must remain warm");
+    assert!(hit, "pix must stay warm after LRU eviction of got");
+
+    // 2. End-to-end 0600 Unix-socket daemon enforcing max_resident_bytes over wire.
+    struct SizedMockBackend {
+        sizes: BTreeMap<PathBuf, u64>,
+    }
+
+    impl ResidentWorkerBackend for SizedMockBackend {
+        type Handle = String;
+
+        fn hydrate(&self, model_root: &Path) -> franken_ocr::FocrResult<Self::Handle> {
+            Ok(model_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_owned())
+        }
+
+        fn recognize_image(
+            &self,
+            handle: &Self::Handle,
+            _model_root: &Path,
+            img: DynamicImage,
+        ) -> franken_ocr::FocrResult<RecognizedDocument> {
+            Ok(RecognizedDocument {
+                markdown: format!("{handle}:{}x{}", img.width(), img.height()),
+                raw: String::new(),
+                layout: Vec::new(),
+            })
+        }
+
+        fn recognize_regions_batch(
+            &self,
+            handle: &Self::Handle,
+            model_root: &Path,
+            crops: Vec<DynamicImage>,
+        ) -> franken_ocr::FocrResult<Vec<RecognizedDocument>> {
+            crops
+                .into_iter()
+                .map(|c| self.recognize_image(handle, model_root, c))
+                .collect()
+        }
+
+        fn model_id(&self, handle: &Self::Handle, _model_root: &Path) -> String {
+            handle.clone()
+        }
+
+        fn estimate_resident_bytes(&self, model_root: &Path) -> u64 {
+            self.sizes.get(model_root).copied().unwrap_or(0)
+        }
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let sock = std::env::temp_dir().join(format!(
+        "focr-audit22-bytes-{}-{ts}.sock",
+        std::process::id()
+    ));
+    let mut sizes = BTreeMap::new();
+    sizes.insert(m_got.to_path_buf(), 814 * MIB);
+    sizes.insert(m_pix.to_path_buf(), 77 * MIB);
+    sizes.insert(m_trocr.to_path_buf(), 749 * MIB);
+    sizes.insert(m_huge.to_path_buf(), 1500 * MIB);
+
+    let backend = Arc::new(SizedMockBackend { sizes });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_sock = sock.clone();
+    let srv_shutdown = Arc::clone(&shutdown);
+    let handle = std::thread::spawn(move || {
+        serve_unix_socket_with_limits(
+            &srv_sock,
+            None,
+            4,
+            Some(1000 * MIB),
+            Duration::from_secs(10),
+            srv_shutdown,
+            backend,
+        )
+    });
+
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sock.exists(), "unix socket should bind");
+
+    let img_bytes = encode_png(&RgbImage::from_pixel(64, 32, Rgb([240, 240, 240])));
+    let r1 = try_recognize_unix(&sock, m_got, &img_bytes, serde_json::json!({})).expect("got");
+    assert!(!r1.warm_model_hit);
+    assert_eq!(r1.resident_bytes, 814 * MIB);
+
+    let r2 = try_recognize_unix(&sock, m_pix, &img_bytes, serde_json::json!({})).expect("pix");
+    assert!(!r2.warm_model_hit);
+    assert_eq!(r2.resident_models, 2);
+    assert_eq!(r2.resident_bytes, 891 * MIB);
+
+    // Oversized model is rejected cleanly over the wire without evicting warm models.
+    let r_huge = try_recognize_unix(&sock, m_huge, &img_bytes, serde_json::json!({}));
+    assert!(r_huge.is_err(), "oversized model must be refused over wire");
+
+    // Loading trocr evicts LRU got and leaves pix + trocr resident inside 1000 MiB.
+    let r3 = try_recognize_unix(&sock, m_trocr, &img_bytes, serde_json::json!({})).expect("trocr");
+    assert!(!r3.warm_model_hit);
+    assert_eq!(r3.resident_models, 2);
+    assert_eq!(r3.resident_bytes, 826 * MIB);
+    assert_eq!(r3.cache_evictions, 1);
+    assert_eq!(r3.cache_refusals, 1);
+
+    let r4 = try_recognize_unix(&sock, m_pix, &img_bytes, serde_json::json!({})).expect("pix warm");
+    assert!(r4.warm_model_hit, "pix must remain warm");
+
+    shutdown.store(true, Ordering::Release);
+    let final_stats = handle.join().expect("server thread").expect("server exit");
+    assert_eq!(final_stats.loads, 3);
+    assert_eq!(final_stats.warm_hits, 1);
+    assert_eq!(final_stats.evictions, 1);
+    assert_eq!(final_stats.refusals, 1);
+    assert!(final_stats.peak_resident_bytes <= 1000 * MIB);
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Coordinator eviction callback drops executor handles on LRU & reconnect
+// ---------------------------------------------------------------------------
+
+#[test]
+fn coordinator_eviction_hook_drops_executor_resident_handles_on_lru_and_reconnect() {
+    use std::sync::Mutex;
+
+    use franken_ocr::native_engine::LayoutSpan;
+    use franken_ocr::resident_coordinator::{
+        LayoutExtraction, PageInferenceExecutor, PreprocessedTensorSummary,
+    };
+    use franken_ocr::shared_store::AdmittedModelLease;
+
+    struct TrackingExecutor {
+        inner: DeterministicReferenceExecutor,
+        evicted: Mutex<Vec<OcrModelSelection>>,
+    }
+
+    impl PageInferenceExecutor for TrackingExecutor {
+        fn infer_page(
+            &self,
+            selection: OcrModelSelection,
+            lease: &AdmittedModelLease,
+            layout: &LayoutExtraction,
+            preprocessed: &PreprocessedTensorSummary,
+            page_id: &str,
+            cancel: &CancelToken,
+            deadline_at: Instant,
+            effective_deadline_ms: u64,
+            started_at: Instant,
+            observer: Option<&StageObserver>,
+        ) -> Result<Vec<(LayoutSpan, String)>, CoordinatorError> {
+            self.inner.infer_page(
+                selection,
+                lease,
+                layout,
+                preprocessed,
+                page_id,
+                cancel,
+                deadline_at,
+                effective_deadline_ms,
+                started_at,
+                observer,
+            )
+        }
+
+        fn on_model_evicted(&self, selection: OcrModelSelection) {
+            self.evicted.lock().expect("evicted lock").push(selection);
+        }
+    }
+
+    let store = Arc::new(InMemoryModelStore::new(ModelStoreIdentity {
+        store_id: "audit22-eviction-hook-store".into(),
+        generation: 1,
+    }));
+
+    let driver = Arc::new(SharedModelStoreDriver::new(
+        Arc::clone(&store) as Arc<dyn SharedModelStore>,
+        Arc::new(PolicyAdmissionController::default()),
+    ));
+    let exec = Arc::new(TrackingExecutor {
+        inner: DeterministicReferenceExecutor::default(),
+        evicted: Mutex::new(Vec::new()),
+    });
+    let coordinator = ResidentCoordinator::with_executor(
+        driver,
+        CoordinatorLimits {
+            max_resident_bytes: 170 * MIB,
+            max_page_cache_bytes: 2 * MIB,
+            max_concurrent_workers: 2,
+            max_request_deadline_ms: 10_000,
+            eviction_policy: EvictionPolicy::LruEvictIdle,
+        },
+        Arc::clone(&exec) as Arc<dyn PageInferenceExecutor>,
+    )
+    .expect("valid limits");
+    register_profile(
+        &store,
+        &coordinator,
+        OcrModelSelection::GotOcr2,
+        None,
+        120 * MIB,
+        Duration::ZERO,
+    );
+    register_profile(
+        &store,
+        &coordinator,
+        OcrModelSelection::Pix2Tex,
+        None,
+        40 * MIB,
+        Duration::ZERO,
+    );
+    register_profile(
+        &store,
+        &coordinator,
+        OcrModelSelection::TrOcr,
+        None,
+        110 * MIB,
+        Duration::ZERO,
+    );
+
+    let png = encode_png(&RgbImage::from_pixel(64, 64, Rgb([245, 245, 245])));
+    for (id, model) in [
+        ("load-got", OcrModelSelection::GotOcr2),
+        ("load-pix", OcrModelSelection::Pix2Tex),
+        ("load-trocr", OcrModelSelection::TrOcr),
+    ] {
+        coordinator
+            .recognize_page(CoordinatedPageRequest {
+                page_id: id.into(),
+                image_bytes: Arc::clone(&png),
+                model,
+                deadline: Duration::from_secs(5),
+                candidate_fallback: None,
+                fallback_consent: FallbackConsent::DisallowQualityChanging,
+                allow_page_cache: false,
+                cancel: CancelToken::new(),
+                stage_observer: None,
+            })
+            .expect("recognize");
+    }
+
+    // Loading trocr (110 MiB) alongside got (120 MiB) + pix (40 MiB) under 170 MiB cap
+    // must have notified the executor that LRU got was evicted.
+    assert_eq!(
+        *exec.evicted.lock().expect("evicted lock"),
+        vec![OcrModelSelection::GotOcr2]
+    );
+
+    // Refresh pix so trocr becomes the LRU model before tightening the cap.
+    coordinator
+        .recognize_page(CoordinatedPageRequest {
+            page_id: "touch-pix".into(),
+            image_bytes: Arc::clone(&png),
+            model: OcrModelSelection::Pix2Tex,
+            deadline: Duration::from_secs(5),
+            candidate_fallback: None,
+            fallback_consent: FallbackConsent::DisallowQualityChanging,
+            allow_page_cache: false,
+            cancel: CancelToken::new(),
+            stage_observer: None,
+        })
+        .expect("warm pix refresh");
+
+    // Tightening cap to 50 MiB via reconnect_with_limits must evict LRU trocr (110 MiB)
+    // and notify the executor while keeping fresher pix (40 MiB).
+    let receipt = coordinator
+        .reconnect_with_limits(CoordinatorLimits {
+            max_resident_bytes: 50 * MIB,
+            max_page_cache_bytes: 0,
+            max_concurrent_workers: 1,
+            max_request_deadline_ms: 5_000,
+            eviction_policy: EvictionPolicy::LruEvictIdle,
+        })
+        .expect("reconnect tighten");
+    assert_eq!(receipt.evicted_models, vec![OcrModelSelection::TrOcr]);
+    assert_eq!(
+        *exec.evicted.lock().expect("evicted lock"),
+        vec![OcrModelSelection::GotOcr2, OcrModelSelection::TrOcr]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 6 (env-gated): Real multi-model .focrq residency, eviction, refusal,
+// cancellation & reconnect proof (GOT-OCR2 + TrOCR + pix2tex)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(unix, feature = "native"))]
+#[test]
+fn real_weights_multi_model_coordinator_and_unix_daemon_residency_when_configured() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use franken_ocr::resident::{
+        LiveOcrBackend, artifact_size_bytes, serve_unix_socket_with_limits, try_recognize_unix,
+    };
+    use franken_ocr::resident_coordinator::{LiveModelInferenceExecutor, PageInferenceExecutor};
+
+    let Ok(got_path_str) = std::env::var("FOCR_AUDIT22_REAL_GOT") else {
+        eprintln!("skipping real-weight residency proof (FOCR_AUDIT22_REAL_GOT unset)");
+        return;
+    };
+    let Ok(trocr_path_str) = std::env::var("FOCR_AUDIT22_REAL_TROCR") else {
+        eprintln!("skipping real-weight residency proof (FOCR_AUDIT22_REAL_TROCR unset)");
+        return;
+    };
+    let Ok(pix_path_str) = std::env::var("FOCR_AUDIT22_REAL_PIX2TEX") else {
+        eprintln!("skipping real-weight residency proof (FOCR_AUDIT22_REAL_PIX2TEX unset)");
+        return;
+    };
+    let got_path = PathBuf::from(&got_path_str);
+    let trocr_path = PathBuf::from(&trocr_path_str);
+    let pix_path = PathBuf::from(&pix_path_str);
+    assert!(got_path.exists(), "missing {}", got_path.display());
+    assert!(trocr_path.exists(), "missing {}", trocr_path.display());
+    assert!(pix_path.exists(), "missing {}", pix_path.display());
+
+    let got_bytes = artifact_size_bytes(&got_path);
+    let trocr_bytes = artifact_size_bytes(&trocr_path);
+    let pix_bytes = artifact_size_bytes(&pix_path);
+
+    // Choose a tight cap: large enough for GOT + pix2tex (~891 MB) or TrOCR + pix2tex (~826 MB),
+    // strictly smaller than GOT + TrOCR (~1563 MB), forcing real LRU eviction!
+    let cap_bytes = got_bytes
+        .max(trocr_bytes)
+        .saturating_add(pix_bytes)
+        .saturating_add(64 * MIB);
+    assert!(
+        got_bytes + trocr_bytes > cap_bytes,
+        "cap {cap_bytes} must be strictly smaller than got ({got_bytes}) + trocr ({trocr_bytes})"
+    );
+
+    // Load real fixture images if provided, else use clean deterministic PNGs.
+    let read_or_synth = |env_var: &str, w: u32, h: u32| -> Arc<[u8]> {
+        if let Ok(p) = std::env::var(env_var)
+            && let Ok(bytes) = std::fs::read(&p)
+        {
+            return Arc::from(bytes);
+        }
+        encode_png(&RgbImage::from_pixel(w, h, Rgb([250, 250, 250])))
+    };
+    let text_png = read_or_synth("FOCR_AUDIT22_FIXTURE_TEXT", 320, 96);
+    let hw_png = read_or_synth("FOCR_AUDIT22_FIXTURE_HANDWRITING", 320, 96);
+    let formula_png = read_or_synth("FOCR_AUDIT22_FIXTURE_FORMULA", 256, 96);
+
+    // Bound generation length for fast deterministic verification.
+    franken_ocr::native_engine::set_decode_overrides(franken_ocr::native_engine::DecodeOverrides {
+        max_length: Some(32),
+        ..Default::default()
+    });
+
+    // Part A: ResidentCoordinator + LiveModelInferenceExecutor over real .focrq models!
+    let store = Arc::new(InMemoryModelStore::new(ModelStoreIdentity {
+        store_id: "audit22-real-weights-store".into(),
+        generation: 1,
+    }));
+
+    let mut paths = BTreeMap::new();
+    paths.insert(OcrModelSelection::GotOcr2, got_path.clone());
+    paths.insert(OcrModelSelection::TrOcr, trocr_path.clone());
+    paths.insert(OcrModelSelection::Pix2Tex, pix_path.clone());
+    let live_exec = Arc::new(LiveModelInferenceExecutor::new(paths));
+
+    let driver = Arc::new(SharedModelStoreDriver::new(
+        Arc::clone(&store) as Arc<dyn SharedModelStore>,
+        Arc::new(PolicyAdmissionController::default()),
+    ));
+    let coordinator = Arc::new(
+        ResidentCoordinator::with_executor(
+            driver,
+            CoordinatorLimits {
+                max_resident_bytes: cap_bytes,
+                max_page_cache_bytes: 8 * MIB,
+                max_concurrent_workers: 2,
+                max_request_deadline_ms: 120_000,
+                eviction_policy: EvictionPolicy::LruEvictIdle,
+            },
+            Arc::clone(&live_exec) as Arc<dyn PageInferenceExecutor>,
+        )
+        .expect("valid real-weight limits"),
+    );
+    register_profile(
+        &store,
+        &coordinator,
+        OcrModelSelection::GotOcr2,
+        None,
+        got_bytes,
+        Duration::ZERO,
+    );
+    register_profile(
+        &store,
+        &coordinator,
+        OcrModelSelection::TrOcr,
+        None,
+        trocr_bytes,
+        Duration::ZERO,
+    );
+    register_profile(
+        &store,
+        &coordinator,
+        OcrModelSelection::Pix2Tex,
+        None,
+        pix_bytes,
+        Duration::ZERO,
+    );
+
+    // 1. Concurrent requests for real GOT-OCR2 -> singleflight deduplication (1 load, 0 duplicates).
+    let barrier = Arc::new(Barrier::new(2));
+    let mut workers = Vec::new();
+    for idx in 0..2 {
+        let c = Arc::clone(&coordinator);
+        let b = Arc::clone(&barrier);
+        let img = Arc::clone(&text_png);
+        workers.push(std::thread::spawn(move || {
+            b.wait();
+            c.recognize_page(CoordinatedPageRequest {
+                page_id: format!("real-got-sf-{idx}"),
+                image_bytes: img,
+                model: OcrModelSelection::GotOcr2,
+                deadline: Duration::from_secs(90),
+                candidate_fallback: None,
+                fallback_consent: FallbackConsent::DisallowQualityChanging,
+                allow_page_cache: false,
+                cancel: CancelToken::new(),
+                stage_observer: None,
+            })
+        }));
+    }
+    let got_r0 = workers.remove(0).join().expect("t0").expect("got 0");
+    let got_r1 = workers.remove(0).join().expect("t1").expect("got 1");
+    assert_eq!(got_r0.document.markdown, got_r1.document.markdown);
+    assert!(
+        !got_r0.document.markdown.trim().is_empty(),
+        "real GOT-OCR2 must recognize non-empty text"
+    );
+    assert_eq!(coordinator.telemetry().total_model_loads, 1);
+    assert!(live_exec.contains_model(OcrModelSelection::GotOcr2));
+
+    // 2. Co-resident pix2tex alongside GOT-OCR2 (both fit under cap_bytes).
+    let pix_r = coordinator
+        .recognize_page(CoordinatedPageRequest {
+            page_id: "real-pix2tex".into(),
+            image_bytes: Arc::clone(&formula_png),
+            model: OcrModelSelection::Pix2Tex,
+            deadline: Duration::from_secs(60),
+            candidate_fallback: None,
+            fallback_consent: FallbackConsent::DisallowQualityChanging,
+            allow_page_cache: true,
+            cancel: CancelToken::new(),
+            stage_observer: None,
+        })
+        .expect("real pix2tex");
+    assert!(!pix_r.document.markdown.trim().is_empty());
+    assert!(live_exec.contains_model(OcrModelSelection::GotOcr2));
+    assert!(live_exec.contains_model(OcrModelSelection::Pix2Tex));
+    assert_eq!(live_exec.resident_handle_count(), 2);
+
+    // 3. Request real TrOCR -> MUST evict LRU GOT-OCR2 and physically drop its OcrModel!
+    let trocr_r = coordinator
+        .recognize_page(CoordinatedPageRequest {
+            page_id: "real-trocr".into(),
+            image_bytes: Arc::clone(&hw_png),
+            model: OcrModelSelection::TrOcr,
+            deadline: Duration::from_secs(90),
+            candidate_fallback: None,
+            fallback_consent: FallbackConsent::DisallowQualityChanging,
+            allow_page_cache: true,
+            cancel: CancelToken::new(),
+            stage_observer: None,
+        })
+        .expect("real trocr after LRU evicting got");
+    assert!(!trocr_r.document.markdown.trim().is_empty());
+    assert!(
+        !live_exec.contains_model(OcrModelSelection::GotOcr2),
+        "evicted GOT-OCR2 OcrModel handle must be physically dropped"
+    );
+    assert!(live_exec.contains_model(OcrModelSelection::TrOcr));
+    assert!(live_exec.contains_model(OcrModelSelection::Pix2Tex));
+    let snap_after_trocr = coordinator.telemetry();
+    assert!(snap_after_trocr.evictions >= 1);
+    assert!(snap_after_trocr.resident_bytes <= cap_bytes);
+
+    // 4. Mid-stage cancellation on real TrOCR before neural forward -> Cancelled & NOT cached!
+    let cancel_token = CancelToken::new();
+    let cancel_trigger = cancel_token.clone();
+    let uncached_png = encode_png(&RgbImage::from_pixel(120, 48, Rgb([235, 240, 245])));
+    let cancel_key = coordinator
+        .compute_page_cache_key(OcrModelSelection::TrOcr, &uncached_png)
+        .expect("cache key");
+    let cancel_err = coordinator
+        .recognize_page(CoordinatedPageRequest {
+            page_id: "real-cancel-inference".into(),
+            image_bytes: Arc::clone(&uncached_png),
+            model: OcrModelSelection::TrOcr,
+            deadline: Duration::from_secs(60),
+            candidate_fallback: None,
+            fallback_consent: FallbackConsent::DisallowQualityChanging,
+            allow_page_cache: true,
+            cancel: cancel_token,
+            stage_observer: Some(Arc::new(move |stage, step, _| {
+                if stage == OcrStage::Inference && step == 0 {
+                    cancel_trigger.cancel();
+                }
+            })),
+        })
+        .expect_err("mid-stage cancel must fail");
+    assert!(matches!(
+        cancel_err,
+        CoordinatorError::Cancelled {
+            stage: OcrStage::Inference,
+            partial_discarded: true
+        }
+    ));
+    assert!(
+        !coordinator.page_cache_contains(&cancel_key),
+        "cancelled page must NEVER be cached"
+    );
+
+    // 5. Touch pix2tex so TrOCR is LRU, then reconnect with tighter cap (pix2tex + 64 MiB):
+    //    evicts TrOCR immediately, keeps pix2tex warm, and refuses unconsented quality-changing
+    //    fallback (TrOCR -> pix2tex) unless explicitly consented!
+    let pix_touch = coordinator
+        .recognize_page(CoordinatedPageRequest {
+            page_id: "real-pix2tex-warm-touch".into(),
+            image_bytes: Arc::clone(&formula_png),
+            model: OcrModelSelection::Pix2Tex,
+            deadline: Duration::from_secs(60),
+            candidate_fallback: None,
+            fallback_consent: FallbackConsent::DisallowQualityChanging,
+            allow_page_cache: true,
+            cancel: CancelToken::new(),
+            stage_observer: None,
+        })
+        .expect("warm pix2tex touch");
+    assert!(pix_touch.visibility.warm_model_hit);
+    assert!(pix_touch.visibility.page_cache_hit);
+
+    let tight_cap = pix_bytes.saturating_add(64 * MIB);
+    let reconnect = coordinator
+        .reconnect_with_limits(CoordinatorLimits {
+            max_resident_bytes: tight_cap,
+            max_page_cache_bytes: 0,
+            max_concurrent_workers: 1,
+            max_request_deadline_ms: 30_000,
+            eviction_policy: EvictionPolicy::LruEvictIdle,
+        })
+        .expect("reconnect with tighter real cap");
+    assert_eq!(reconnect.evicted_models, vec![OcrModelSelection::TrOcr]);
+    assert!(!live_exec.contains_model(OcrModelSelection::TrOcr));
+    assert!(live_exec.contains_model(OcrModelSelection::Pix2Tex));
+
+    let unconsented = coordinator.recognize_page(CoordinatedPageRequest {
+        page_id: "real-unconsented-fallback".into(),
+        image_bytes: Arc::clone(&hw_png),
+        model: OcrModelSelection::TrOcr,
+        deadline: Duration::from_secs(30),
+        candidate_fallback: Some(OcrModelSelection::Pix2Tex),
+        fallback_consent: FallbackConsent::DisallowQualityChanging,
+        allow_page_cache: false,
+        cancel: CancelToken::new(),
+        stage_observer: None,
+    });
+    assert!(matches!(
+        unconsented,
+        Err(CoordinatorError::UnconsentedQualityFallback {
+            requested_model: "trocr",
+            candidate_fallback: "pix2tex",
+            ..
+        })
+    ));
+
+    let consented = coordinator
+        .recognize_page(CoordinatedPageRequest {
+            page_id: "real-consented-fallback".into(),
+            image_bytes: Arc::clone(&formula_png),
+            model: OcrModelSelection::TrOcr,
+            deadline: Duration::from_secs(30),
+            candidate_fallback: Some(OcrModelSelection::Pix2Tex),
+            fallback_consent: FallbackConsent::AllowQualityChanging {
+                fallback_model: OcrModelSelection::Pix2Tex,
+                reason: "caller explicitly accepted pix2tex under tight 140 MiB cap".into(),
+            },
+            allow_page_cache: false,
+            cancel: CancelToken::new(),
+            stage_observer: None,
+        })
+        .expect("consented fallback succeeds");
+    assert!(consented.visibility.fallback.fallback_used);
+    assert!(consented.visibility.fallback.quality_changing);
+    assert!(consented.visibility.fallback.caller_consented);
+    assert_eq!(consented.visibility.selected_model, "pix2tex");
+
+    // Part B: Real 0600 Unix-socket daemon with LiveOcrBackend & --max-resident-bytes!
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let sock = std::env::temp_dir().join(format!(
+        "focr-audit22-live-{}-{ts}.sock",
+        std::process::id()
+    ));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_sock = sock.clone();
+    let srv_shutdown = Arc::clone(&shutdown);
+    let server = std::thread::spawn(move || {
+        serve_unix_socket_with_limits(
+            &srv_sock,
+            None,
+            3,
+            Some(cap_bytes),
+            Duration::from_secs(60),
+            srv_shutdown,
+            Arc::new(LiveOcrBackend),
+        )
+    });
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sock.exists());
+
+    let opts = serde_json::json!({ "decode": { "max_length": 24 } });
+    let u_got = try_recognize_unix(&sock, &got_path, &text_png, opts.clone()).expect("unix got");
+    assert!(!u_got.warm_model_hit);
+    assert!(!u_got.document.markdown.trim().is_empty());
+    let u_pix = try_recognize_unix(&sock, &pix_path, &formula_png, opts.clone()).expect("unix pix");
+    assert!(!u_pix.warm_model_hit);
+    assert_eq!(u_pix.resident_models, 2);
+    assert!(u_pix.resident_bytes <= cap_bytes);
+    let u_trocr =
+        try_recognize_unix(&sock, &trocr_path, &hw_png, opts.clone()).expect("unix trocr");
+    assert!(!u_trocr.warm_model_hit);
+    assert_eq!(
+        u_trocr.cache_evictions, 1,
+        "unix daemon must LRU-evict got-ocr2"
+    );
+    assert!(u_trocr.resident_bytes <= cap_bytes);
+    let u_pix_warm =
+        try_recognize_unix(&sock, &pix_path, &formula_png, opts).expect("unix pix warm");
+    assert!(
+        u_pix_warm.warm_model_hit,
+        "pix2tex must stay warm after GOT eviction"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    let daemon_stats = server.join().expect("daemon join").expect("daemon exit");
+    assert_eq!(daemon_stats.loads, 3);
+    assert_eq!(daemon_stats.warm_hits, 1);
+    assert_eq!(daemon_stats.evictions, 1);
+    assert!(daemon_stats.peak_resident_bytes <= cap_bytes);
+
+    franken_ocr::native_engine::set_decode_overrides(
+        franken_ocr::native_engine::DecodeOverrides::default(),
+    );
+    eprintln!(
+        "REAL_WEIGHTS_AUDIT22_PASS got_mib={} trocr_mib={} pix_mib={} cap_mib={} \
+         coord_evictions={} coord_peak_rss_mib={:?} unix_daemon_evictions={} unix_daemon_peak_mib={}",
+        got_bytes / MIB,
+        trocr_bytes / MIB,
+        pix_bytes / MIB,
+        cap_bytes / MIB,
+        coordinator.telemetry().evictions,
+        got_r0.visibility.process_peak_rss_bytes.map(|b| b / MIB),
+        daemon_stats.evictions,
+        daemon_stats.peak_resident_bytes / MIB,
+    );
+}

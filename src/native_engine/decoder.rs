@@ -1286,6 +1286,12 @@ pub(crate) fn gemv(x: &[f32], w: &[f32], n: usize, k: usize) -> Vec<f32> {
     debug_assert_eq!(x.len(), k);
     debug_assert_eq!(w.len(), n * k);
     let mut y = vec![0.0f32; n];
+    if n.saturating_mul(k) < 262_144 || n <= 64 {
+        for (o, slot) in y.iter_mut().enumerate() {
+            *slot = dot_f32(x, &w[o * k..o * k + k]);
+        }
+        return y;
+    }
     // Chunked parallelism keeps per-task work well above rayon's dispatch cost
     // even for the small projections; the huge lm_head row-splits across cores.
     y.par_chunks_mut(64).enumerate().for_each(|(blk, ys)| {
@@ -2221,13 +2227,25 @@ fn gemv_i8_prequant(xq: &[i8], a_scale: f32, qw: &QInt8) -> Vec<f32> {
     debug_assert_eq!(qw.w.len(), qw.expected_w_len());
     debug_assert_eq!(qw.scales.len(), n);
     let mut y = vec![0.0f32; n];
+    if n.saturating_mul(k) < 262_144 || n <= I8_GEMV_BLOCK {
+        let mut acc = [0i32; I8_GEMV_BLOCK];
+        for (blk, ys) in y.chunks_mut(I8_GEMV_BLOCK).enumerate() {
+            let base = blk * I8_GEMV_BLOCK;
+            let cnt = ys.len();
+            igemm_i8_block(qw, xq, 1, base, cnt, &mut acc[..cnt]);
+            for (j, slot) in ys.iter_mut().enumerate() {
+                *slot = acc[j] as f32 * a_scale * qw.scales[base + j];
+            }
+        }
+        return y;
+    }
     y.par_chunks_mut(I8_GEMV_BLOCK)
         .enumerate()
         .for_each(|(blk, ys)| {
             let base = blk * I8_GEMV_BLOCK;
             let cnt = ys.len();
-            let mut acc = vec![0i32; cnt];
-            igemm_i8_block(qw, xq, 1, base, cnt, &mut acc);
+            let mut acc = [0i32; I8_GEMV_BLOCK];
+            igemm_i8_block(qw, xq, 1, base, cnt, &mut acc[..cnt]);
             for (j, slot) in ys.iter_mut().enumerate() {
                 *slot = acc[j] as f32 * a_scale * qw.scales[base + j];
             }
@@ -3156,8 +3174,10 @@ impl DecoderWeightCacheI8 {
 
 /// One SwiGLU expert over a `[n_tok, hidden]` activation, int8 — `down(silu(gate·x)
 /// * (up·x))` via [`nn::linear_int8_dynamic`]. The int8 twin of [`moe::expert_mlp`].
-/// Kept int8-typed for the zoo decoders (`decoder_qwen2`); the Unlimited MLP
-/// caches route through the storage-dispatching [`expert_mlp_q`].
+/// Retained under `#[cfg(test)]` as the unfused reference oracle for fused
+/// `gate_up` SwiGLU verification; runtime paths route through fused `gate_up`
+/// or [`expert_mlp_q`].
+#[cfg(test)]
 pub(crate) fn expert_mlp_i8(x: &Mat, gate: &QInt8, up: &QInt8, down: &QInt8) -> FocrResult<Mat> {
     let mut g = nn::linear_int8_dynamic(x, gate, None)?;
     nn::silu(&mut g);

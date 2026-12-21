@@ -361,6 +361,34 @@ fn artifact_stamp(root: &Path) -> (u64, u64) {
     (mtime, meta.len())
 }
 
+/// Estimate the on-disk artifact footprint of `root` in bytes for byte-capped
+/// multi-model daemon residency accounting. Returns `0` for non-existent
+/// virtual paths (used by unit tests with synthetic backends).
+#[must_use]
+pub fn artifact_size_bytes(root: &Path) -> u64 {
+    let Ok(meta) = fs::metadata(root) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if meta.is_dir() {
+        let Ok(entries) = fs::read_dir(root) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            if let Ok(m) = entry.metadata()
+                && m.is_file()
+            {
+                total = total.saturating_add(m.len());
+            }
+        }
+        return total;
+    }
+    0
+}
+
 fn env_fingerprint() -> Value {
     // BTreeMap for a deterministic key order (std::env::vars() order is
     // unspecified); Value equality is content-based either way, but the wire
@@ -1648,6 +1676,9 @@ pub struct ResidentDaemonConfig {
     /// bounded LRU cache (defaults to `1`, e.g. `3` for `got-ocr2` + `onechart`
     /// + `smolvlm2`).
     pub max_resident_models: usize,
+    /// Optional hard ceiling on total resident model bytes held simultaneously
+    /// in the Unix-socket daemon LRU cache (`None` = count-only cap).
+    pub max_resident_bytes: Option<u64>,
 }
 
 /// Run the resident daemon according to `config`.
@@ -1665,14 +1696,20 @@ pub fn run_daemon_with_config(config: ResidentDaemonConfig) -> FocrResult<()> {
             "--max-resident-models must be at least 1".into(),
         ));
     }
+    if config.max_resident_bytes == Some(0) {
+        return Err(FocrError::Usage(
+            "--max-resident-bytes must be at least 1".into(),
+        ));
+    }
     #[cfg(unix)]
     if let Some(socket_path) = config.unix_socket {
         let shutdown = Arc::new(AtomicBool::new(false));
         let backend = Arc::new(LiveOcrBackend);
-        let _ = serve_unix_socket_with_backend(
+        let _ = serve_unix_socket_with_limits(
             &socket_path,
             config.default_model_root.as_deref(),
             config.max_resident_models,
+            config.max_resident_bytes,
             idle_period(),
             shutdown,
             backend,
@@ -1795,8 +1832,12 @@ pub struct ResidentCacheStats {
     pub loads: u64,
     pub warm_hits: u64,
     pub evictions: u64,
+    pub refusals: u64,
     pub resident_count: usize,
     pub max_resident_models: usize,
+    pub resident_bytes: u64,
+    pub peak_resident_bytes: u64,
+    pub max_resident_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1808,58 +1849,103 @@ struct ResidentModelKey {
 struct CachedModelEntry<H> {
     handle: H,
     stamp: (u64, u64),
+    bytes: u64,
     last_used_seq: u64,
 }
 
 /// Bounded LRU cache of hydrated resident model handles shared by one daemon
-/// process (enforcing `--max-resident-models N`).
+/// process (enforcing `--max-resident-models N` and optional `--max-resident-bytes B`).
 pub struct ResidentModelCache<H> {
     max_models: usize,
+    max_bytes: Option<u64>,
     seq: u64,
     entries: BTreeMap<ResidentModelKey, CachedModelEntry<H>>,
     loads: u64,
     warm_hits: u64,
     evictions: u64,
+    refusals: u64,
+    peak_resident_bytes: u64,
 }
 
 impl<H> ResidentModelCache<H> {
     /// Construct a bounded LRU cache holding at most `max_models.max(1)` models.
     #[must_use]
     pub fn new(max_models: usize) -> Self {
+        Self::with_limits(max_models, None)
+    }
+
+    /// Construct a bounded LRU cache enforcing both a model count ceiling
+    /// (`max_models.max(1)`) and an optional resident byte ceiling (`max_bytes`).
+    #[must_use]
+    pub fn with_limits(max_models: usize, max_bytes: Option<u64>) -> Self {
         Self {
             max_models: max_models.max(1),
+            max_bytes: max_bytes.map(|cap| cap.max(1)),
             seq: 0,
             entries: BTreeMap::new(),
             loads: 0,
             warm_hits: 0,
             evictions: 0,
+            refusals: 0,
+            peak_resident_bytes: 0,
         }
     }
 
-    /// Snapshot of cumulative loads, warm hits, evictions, and live count.
+    /// Total tracked resident bytes across all currently cached handles.
+    #[must_use]
+    pub fn resident_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .map(|entry| entry.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Snapshot of cumulative loads, warm hits, evictions, refusals, and residency.
     #[must_use]
     pub fn stats(&self) -> ResidentCacheStats {
         ResidentCacheStats {
             loads: self.loads,
             warm_hits: self.warm_hits,
             evictions: self.evictions,
+            refusals: self.refusals,
             resident_count: self.entries.len(),
             max_resident_models: self.max_models,
+            resident_bytes: self.resident_bytes(),
+            peak_resident_bytes: self.peak_resident_bytes,
+            max_resident_bytes: self.max_bytes,
         }
     }
 
     /// Retrieve an already-hydrated handle for `(model_root, fingerprint)` if
     /// its artifact stamp still matches, or hydrate via `loader` (evicting the
-    /// least-recently-used handle if the cache is at capacity).
+    /// least-recently-used handles to respect model count and byte caps).
     ///
     /// Returns `(&H, warm_hit)`.
     ///
     /// # Errors
-    /// Propagates errors from `loader`.
+    /// Propagates errors from `loader`, or returns [`FocrError::Timeout`] if a
+    /// single model's estimated bytes exceed `max_resident_bytes`.
     pub fn get_or_load(
         &mut self,
         model_root: &Path,
         fingerprint: &str,
+        loader: impl FnOnce(&Path) -> FocrResult<H>,
+    ) -> FocrResult<(&H, bool)> {
+        let estimated_bytes = artifact_size_bytes(model_root);
+        self.get_or_load_with_bytes(model_root, fingerprint, estimated_bytes, loader)
+    }
+
+    /// Byte-accounted twin of [`Self::get_or_load`]: refuses immediately without
+    /// evicting warm handles if `estimated_bytes` alone exceeds `max_bytes`, and
+    /// otherwise evicts LRU entries before hydrating the incoming handle.
+    ///
+    /// # Errors
+    /// Returns [`FocrError::Timeout`] on byte-cap refusal or propagates `loader` errors.
+    pub fn get_or_load_with_bytes(
+        &mut self,
+        model_root: &Path,
+        fingerprint: &str,
+        estimated_bytes: u64,
         loader: impl FnOnce(&Path) -> FocrResult<H>,
     ) -> FocrResult<(&H, bool)> {
         let canonical_model_root =
@@ -1890,7 +1976,23 @@ impl<H> ResidentModelCache<H> {
             return Ok((&entry.handle, true));
         }
 
-        while self.entries.len() >= self.max_models {
+        if let Some(cap) = self.max_bytes
+            && estimated_bytes > cap
+        {
+            self.refusals = self.refusals.saturating_add(1);
+            return Err(FocrError::Timeout(format!(
+                "resident daemon residency budget exceeded: model {} requires {} bytes > max_resident_bytes {} bytes",
+                canonical_model_root.display(),
+                estimated_bytes,
+                cap
+            )));
+        }
+
+        while self.entries.len() >= self.max_models
+            || self
+                .max_bytes
+                .is_some_and(|cap| self.resident_bytes().saturating_add(estimated_bytes) > cap)
+        {
             let victim = self
                 .entries
                 .iter()
@@ -1911,9 +2013,14 @@ impl<H> ResidentModelCache<H> {
             CachedModelEntry {
                 handle,
                 stamp,
+                bytes: estimated_bytes,
                 last_used_seq: self.seq,
             },
         );
+        let now_bytes = self.resident_bytes();
+        if now_bytes > self.peak_resident_bytes {
+            self.peak_resident_bytes = now_bytes;
+        }
         let entry = self.entries.get(&key).expect("just inserted");
         Ok((&entry.handle, false))
     }
@@ -1953,6 +2060,11 @@ pub trait ResidentWorkerBackend: Send + Sync {
 
     /// Stable model identifier for wire responses.
     fn model_id(&self, handle: &Self::Handle, model_root: &Path) -> String;
+
+    /// Estimated resident memory footprint (bytes) for byte-capped LRU admission.
+    fn estimate_resident_bytes(&self, model_root: &Path) -> u64 {
+        artifact_size_bytes(model_root)
+    }
 
     /// Optional opt-in raw token margin summary for the last single-image call.
     fn take_last_raw_token_margins(&self, _handle: &Self::Handle) -> Option<RawTokenMarginSummary> {
@@ -2034,9 +2146,12 @@ pub struct RegionBatchReply {
     pub model_id: String,
     pub warm_model_hit: bool,
     pub resident_models: usize,
+    pub resident_bytes: u64,
+    pub peak_resident_bytes: u64,
     pub cache_loads: u64,
     pub cache_warm_hits: u64,
     pub cache_evictions: u64,
+    pub cache_refusals: u64,
     pub regions: Vec<RegionBatchItem>,
 }
 
@@ -2047,9 +2162,12 @@ pub struct UnixOcrReply {
     pub model_id: String,
     pub warm_model_hit: bool,
     pub resident_models: usize,
+    pub resident_bytes: u64,
+    pub peak_resident_bytes: u64,
     pub cache_loads: u64,
     pub cache_warm_hits: u64,
     pub cache_evictions: u64,
+    pub cache_refusals: u64,
     pub raw_token_margins: Option<RawTokenMarginSummary>,
 }
 
@@ -2210,12 +2328,6 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
         .unwrap_or(false);
     crate::native_engine::set_include_raw_token_margins(include_raw_token_margins);
 
-    let include_raw_token_margins = options
-        .get("include_raw_token_margins")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    crate::native_engine::set_include_raw_token_margins(include_raw_token_margins);
-
     let img = match load_request_image(&request) {
         Ok(img) => img,
         Err(err) => {
@@ -2229,8 +2341,11 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
 
     match op {
         "ocr" => {
+            let estimated_bytes = backend.estimate_resident_bytes(&model_root);
             let outcome = cache
-                .get_or_load(&model_root, &fingerprint, |root| backend.hydrate(root))
+                .get_or_load_with_bytes(&model_root, &fingerprint, estimated_bytes, |root| {
+                    backend.hydrate(root)
+                })
                 .and_then(|(handle, warm_hit)| {
                     let doc = backend.recognize_image(handle, &model_root, img)?;
                     let model_id = backend.model_id(handle, &model_root);
@@ -2256,7 +2371,11 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
                             "loads": stats.loads,
                             "warm_hits": stats.warm_hits,
                             "evictions": stats.evictions,
+                            "refusals": stats.refusals,
                             "max_resident_models": stats.max_resident_models,
+                            "resident_bytes": stats.resident_bytes,
+                            "peak_resident_bytes": stats.peak_resident_bytes,
+                            "max_resident_bytes": stats.max_resident_bytes,
                         },
                         "markdown": doc.markdown,
                         "raw": doc.raw,
@@ -2293,8 +2412,11 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
                     }
                 }
             }
+            let estimated_bytes = backend.estimate_resident_bytes(&model_root);
             let outcome = cache
-                .get_or_load(&model_root, &fingerprint, |root| backend.hydrate(root))
+                .get_or_load_with_bytes(&model_root, &fingerprint, estimated_bytes, |root| {
+                    backend.hydrate(root)
+                })
                 .and_then(|(handle, warm_hit)| {
                     let docs = backend.recognize_regions_batch(handle, &model_root, crops)?;
                     let model_id = backend.model_id(handle, &model_root);
@@ -2345,7 +2467,11 @@ fn handle_unix_connection<B: ResidentWorkerBackend>(
                             "loads": stats.loads,
                             "warm_hits": stats.warm_hits,
                             "evictions": stats.evictions,
+                            "refusals": stats.refusals,
                             "max_resident_models": stats.max_resident_models,
+                            "resident_bytes": stats.resident_bytes,
+                            "peak_resident_bytes": stats.peak_resident_bytes,
+                            "max_resident_bytes": stats.max_resident_bytes,
                         },
                         "regions": regions_json,
                     });
@@ -2381,6 +2507,34 @@ pub fn serve_unix_socket_with_backend<B: ResidentWorkerBackend>(
     shutdown: Arc<AtomicBool>,
     backend: Arc<B>,
 ) -> FocrResult<ResidentCacheStats> {
+    serve_unix_socket_with_limits(
+        socket_path,
+        default_model_root,
+        max_resident_models,
+        None,
+        idle,
+        shutdown,
+        backend,
+    )
+}
+
+/// Bind a `0600` Unix domain socket at `socket_path` and serve `PROTOCOL = 9`
+/// multi-model LRU requests enforcing BOTH `max_resident_models` and optional
+/// `max_resident_bytes` until `idle` elapses or `shutdown` becomes `true`.
+///
+/// # Errors
+/// Returns bind or socket-permission errors.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub fn serve_unix_socket_with_limits<B: ResidentWorkerBackend>(
+    socket_path: &Path,
+    default_model_root: Option<&Path>,
+    max_resident_models: usize,
+    max_resident_bytes: Option<u64>,
+    idle: Duration,
+    shutdown: Arc<AtomicBool>,
+    backend: Arc<B>,
+) -> FocrResult<ResidentCacheStats> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
@@ -2398,7 +2552,8 @@ pub fn serve_unix_socket_with_backend<B: ResidentWorkerBackend>(
         .set_nonblocking(true)
         .map_err(|e| FocrError::Other(anyhow::anyhow!("unix socket nonblocking: {e}")))?;
 
-    let mut cache: ResidentModelCache<B::Handle> = ResidentModelCache::new(max_resident_models);
+    let mut cache: ResidentModelCache<B::Handle> =
+        ResidentModelCache::with_limits(max_resident_models, max_resident_bytes);
     let mut deadline = Instant::now() + idle;
 
     loop {
@@ -2541,9 +2696,18 @@ pub fn try_recognize_unix(
             .and_then(Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(0),
+        resident_bytes: stats
+            .get("resident_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        peak_resident_bytes: stats
+            .get("peak_resident_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         cache_loads: stats.get("loads").and_then(Value::as_u64).unwrap_or(0),
         cache_warm_hits: stats.get("warm_hits").and_then(Value::as_u64).unwrap_or(0),
         cache_evictions: stats.get("evictions").and_then(Value::as_u64).unwrap_or(0),
+        cache_refusals: stats.get("refusals").and_then(Value::as_u64).unwrap_or(0),
         raw_token_margins: reply
             .get("raw_token_margins")
             .and_then(|v| RawTokenMarginSummary::deserialize(v).ok()),
@@ -2650,9 +2814,18 @@ pub fn try_recognize_regions_batch_unix(
             .and_then(Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(0),
+        resident_bytes: stats
+            .get("resident_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        peak_resident_bytes: stats
+            .get("peak_resident_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         cache_loads: stats.get("loads").and_then(Value::as_u64).unwrap_or(0),
         cache_warm_hits: stats.get("warm_hits").and_then(Value::as_u64).unwrap_or(0),
         cache_evictions: stats.get("evictions").and_then(Value::as_u64).unwrap_or(0),
+        cache_refusals: stats.get("refusals").and_then(Value::as_u64).unwrap_or(0),
         regions: parsed_regions,
     })
 }

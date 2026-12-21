@@ -315,11 +315,20 @@ pub fn preprocess_image(img: &DynamicImage, img_size: usize) -> FocrResult<Vec<f
     Ok(out)
 }
 
-/// Linear projection supporting both high-precision f32 (`Linear`) and
-/// zero-copy per-output-channel symmetric int8 (`QInt8`).
+/// Linear projection supporting both high-precision row-major f32 (avoiding
+/// cold-load transpose copies and accelerating m=1 decode via parallel GEMV)
+/// and zero-copy per-output-channel symmetric int8 (`QInt8`).
 enum ProjW {
-    F32(Linear),
-    Int8 { w: QInt8, bias: Option<Vec<f32>> },
+    F32 {
+        w: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        out: usize,
+        in_: usize,
+    },
+    Int8 {
+        w: QInt8,
+        bias: Option<Vec<f32>>,
+    },
 }
 
 impl ProjW {
@@ -354,15 +363,47 @@ impl ProjW {
             let q = weights.qint8(w_name)?;
             Ok(Self::Int8 { w: q, bias })
         } else {
-            let w_f32 = weights.vec(w_name)?;
-            let lin = Linear::from_row_major(&w_f32, bias.unwrap_or_default(), out, in_)?;
-            Ok(Self::F32(lin))
+            let w = weights.vec(w_name)?;
+            if w.len() != out.saturating_mul(in_) {
+                return Err(FocrError::FormatMismatch(format!(
+                    "trocr: tensor {w_name:?} len {} != {out}*{in_}",
+                    w.len()
+                )));
+            }
+            Ok(Self::F32 { w, bias, out, in_ })
         }
     }
 
     fn apply(&self, x: &Mat) -> FocrResult<Mat> {
         match self {
-            Self::F32(lin) => lin.apply(x),
+            Self::F32 { w, bias, out, in_ } => {
+                if x.cols != *in_ {
+                    return Err(FocrError::FormatMismatch(format!(
+                        "trocr linear: input cols {} != expected in_features {in_}",
+                        x.cols
+                    )));
+                }
+                if x.rows == 1 {
+                    let mut y = super::decoder::gemv(x.row(0), w, *out, *in_);
+                    if let Some(b) = bias {
+                        for (v, &bv) in y.iter_mut().zip(b.iter()) {
+                            *v += bv;
+                        }
+                    }
+                    Ok(Mat::from_vec(1, *out, y))
+                } else {
+                    let mut y = super::decoder::linear_no_bias(x, w, *in_, *out)?;
+                    if let Some(b) = bias {
+                        for r in 0..y.rows {
+                            let row = y.row_mut(r);
+                            for (v, &bv) in row.iter_mut().zip(b.iter()) {
+                                *v += bv;
+                            }
+                        }
+                    }
+                    Ok(y)
+                }
+            }
             Self::Int8 { w, bias } => nn::linear_int8_dynamic(x, w, bias.as_deref()),
         }
     }
