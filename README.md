@@ -43,6 +43,12 @@ The installer detects your platform, resolves the latest published GitHub binary
 
 The exact-recipe artifact emits EOS on `page0590` and passes the complete 20-page corpus budget at aggregate normalized CER 0.19307925. The release does not claim the strict three-party OpenPGP certificate: the committed fail-closed finalizer requires three independently controlled registry-pinned signers and production audit receipts, which are not available in this release process. The local corpus, model-census, installer, and binary checks are evidence, not a substitute for that governance claim.
 
+### Skills
+
+The [focr skill](.claude/skills/focr/SKILL.md) for coding agents is in this repository. For whole folders of PDFs, the
+[bulk PDF skill](https://jeffreys-skills.md/skills/bulk-convert-huge-folder-of-pdfs-into-markdown?utm_source=github&utm_campaign=franken_ocr) on Jeffrey's Skills.md covers extraction, OCR and fixing OCR errors.
+It needs a paid subscription; focr works without it.
+
 ---
 
 ## TL;DR
